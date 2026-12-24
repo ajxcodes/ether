@@ -1,3 +1,4 @@
+mod edition;
 mod error;
 mod event;
 mod manifest;
@@ -5,6 +6,7 @@ mod runtime;
 mod sandbox;
 mod time;
 
+pub use edition::{build_edition, BuildEdition};
 pub use error::EtherError;
 pub use event::{LifecycleEvent, LifecycleEventKind};
 pub use manifest::{

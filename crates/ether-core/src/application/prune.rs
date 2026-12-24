@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
+use super::lifecycle;
 use crate::domain::{
-    format_iso8601_utc, is_sandbox_container_name, ministack_container_name,
-    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EtherError,
-    LifecycleEvent, LifecycleEventKind, NetworkId, PruneReport, SandboxId, MANAGED_LABEL,
+    is_sandbox_container_name, ministack_container_name, sandbox_id_from_container_name,
+    sandbox_label_filter, sandbox_network_name, EtherError, LifecycleEventKind, NetworkId,
+    PruneReport, SandboxId, MANAGED_LABEL,
 };
 use crate::ports::{Clock, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -54,7 +55,13 @@ impl<'a> PruneUseCase<'a> {
                             if let Some(id) = sandbox_id_from_container_name(trimmed) {
                                 if let Err(error) = runtime.stop_and_remove_container(trimmed).await
                                 {
-                                    self.emit_error(&id, start_ms, &error)?;
+                                    lifecycle::emit_error(
+                                        self.events,
+                                        self.clock,
+                                        &id,
+                                        start_ms,
+                                        &error,
+                                    )?;
                                     return Err(error);
                                 }
                                 ids.insert(id);
@@ -83,19 +90,19 @@ impl<'a> PruneUseCase<'a> {
                 if let Some(runtime) = self.runtime {
                     let filter = sandbox_label_filter(&id);
                     if let Err(error) = runtime.prune_by_label(&filter).await {
-                        self.emit_error(&id, start_ms, &error)?;
+                        lifecycle::emit_error(self.events, self.clock, &id, start_ms, &error)?;
                         return Err(error);
                     }
 
                     let container_name = ministack_container_name(&id);
                     if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
-                        self.emit_error(&id, start_ms, &error)?;
+                        lifecycle::emit_error(self.events, self.clock, &id, start_ms, &error)?;
                         return Err(error);
                     }
 
                     let network_name = sandbox_network_name(&id);
                     if let Err(error) = runtime.remove_network(&network_name).await {
-                        self.emit_error(&id, start_ms, &error)?;
+                        lifecycle::emit_error(self.events, self.clock, &id, start_ms, &error)?;
                         return Err(error);
                     }
                     networks.insert(network_name);
@@ -108,13 +115,14 @@ impl<'a> PruneUseCase<'a> {
         for id in &removed {
             self.repository.remove(id)?;
             let now_ms = self.clock.now_unix_millis();
-            let event = LifecycleEvent::new(
-                id.clone(),
+            lifecycle::emit(
+                self.events,
+                id,
                 LifecycleEventKind::SandboxPruned,
-                format_iso8601_utc(now_ms),
-            )
-            .with_duration_ms(now_ms.saturating_sub(start_ms));
-            self.events.emit(&event)?;
+                now_ms,
+                Some(now_ms.saturating_sub(start_ms)),
+                None,
+            )?;
         }
 
         let mut removed_networks = Vec::with_capacity(networks.len());
@@ -123,41 +131,17 @@ impl<'a> PruneUseCase<'a> {
         }
         Ok(PruneReport::from_parts(removed, removed_networks))
     }
-
-    fn emit_error(
-        &mut self,
-        id: &SandboxId,
-        start_ms: u64,
-        error: &EtherError,
-    ) -> Result<(), EtherError> {
-        let now_ms = self.clock.now_unix_millis();
-        let event = LifecycleEvent::new(
-            id.clone(),
-            LifecycleEventKind::SandboxError,
-            format_iso8601_utc(now_ms),
-        )
-        .with_duration_ms(now_ms.saturating_sub(start_ms))
-        .with_detail(error.to_string());
-        self.events.emit(&event)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::test_support::{
-        CallLog, FixedClock, RecordingEventSink, RecordingRepository, RecordingRuntime,
+        block_on, CallLog, FixedClock, RecordingEventSink, RecordingRepository, RecordingRuntime,
     };
     use crate::domain::{
         ContainerStatus, SandboxRecord, SandboxState, LEGACY_CONTAINER_PREFIX, MANAGED_LABEL,
     };
-
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(future)
-    }
 
     #[test]
     fn prune_all_removes_labeled_containers_networks_orphans_and_emits_pruned_events() {
@@ -185,7 +169,7 @@ mod tests {
         let mut events = RecordingEventSink::new(calls.clone());
         let clock = FixedClock::new(1_700_000_000_123);
 
-        let report = run_async(
+        let report = block_on(
             PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
                 .execute(PruneScope::All),
         )
@@ -245,7 +229,7 @@ mod tests {
         let mut events = RecordingEventSink::new(calls.clone());
         let clock = FixedClock::new(1_700_000_000_123);
 
-        let report = run_async(
+        let report = block_on(
             PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
                 .execute(PruneScope::Sandbox(sbx_2.clone())),
         )

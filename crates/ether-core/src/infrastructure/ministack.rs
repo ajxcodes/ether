@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::EtherError;
-use crate::infrastructure::socket::decode_chunked_body;
+use crate::infrastructure::socket::decode_response;
 use crate::ports::CloudProvisioner;
 
 const BACKOFF_BASE_MS: u64 = 25;
@@ -91,40 +91,13 @@ fn exchange(
         }
     }
 
-    let text = String::from_utf8_lossy(&raw);
-    let status_line = text.lines().next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| EtherError::Runtime("invalid ministack HTTP status line".to_string()))?;
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| {
-            EtherError::Runtime(
-                "invalid ministack HTTP response: missing header terminator".to_string(),
-            )
-        })?;
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let chunked = head.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-        })
-    });
-    let raw_body = &raw[header_end + 4..];
-    let decoded_body = if chunked {
-        decode_chunked_body(raw_body).map_err(|error| {
-            EtherError::Runtime(format!("invalid ministack HTTP response: {error}"))
-        })?
-    } else {
-        raw_body.to_vec()
-    };
-    let body = String::from_utf8_lossy(&decoded_body).into_owned();
-    Ok(HttpResponse { status, body })
+    let response = decode_response(&raw).map_err(|error| {
+        EtherError::Runtime(format!("invalid ministack HTTP response: {error}"))
+    })?;
+    Ok(HttpResponse {
+        status: response.status().as_u16(),
+        body: String::from_utf8_lossy(response.body()).into_owned(),
+    })
 }
 
 fn tcp_connect_probe(endpoint_url: &str) -> Result<bool, EtherError> {

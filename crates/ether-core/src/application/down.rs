@@ -1,6 +1,7 @@
+use super::lifecycle;
 use crate::domain::{
-    format_iso8601_utc, ministack_container_name, sandbox_network_name, EtherError, LifecycleEvent,
-    LifecycleEventKind, SandboxId, SandboxRecord, SandboxState,
+    ministack_container_name, sandbox_network_name, EtherError, LifecycleEventKind, SandboxId,
+    SandboxRecord, SandboxState,
 };
 use crate::ports::{Clock, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -40,11 +41,11 @@ impl<'a> DownUseCase<'a> {
 
         if let Some(runtime) = self.runtime {
             if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
-                self.emit_error(id, start_ms, &error)?;
+                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
                 return Err(error);
             }
             if let Err(error) = runtime.remove_network(&network_name).await {
-                self.emit_error(id, start_ms, &error)?;
+                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
                 return Err(error);
             }
         }
@@ -52,9 +53,7 @@ impl<'a> DownUseCase<'a> {
         let now_secs = self.clock.now_unix_secs();
         let mut record =
             existing.unwrap_or_else(|| SandboxRecord::new(id.clone(), SandboxState::Stopped));
-        record.state = SandboxState::Stopped;
-        record.started_at_unix_secs = None;
-        record.updated_at_unix_secs = Some(now_secs);
+        record.mark_stopped(now_secs);
         if record.container_name.is_none() {
             record.container_name = Some(container_name);
         }
@@ -64,32 +63,16 @@ impl<'a> DownUseCase<'a> {
         self.repository.save(&record)?;
 
         let now_ms = self.clock.now_unix_millis();
-        let event = LifecycleEvent::new(
-            record.id.clone(),
+        lifecycle::emit(
+            self.events,
+            &record.id,
             LifecycleEventKind::SandboxStopped,
-            format_iso8601_utc(now_ms),
-        )
-        .with_duration_ms(now_ms.saturating_sub(start_ms));
-        self.events.emit(&event)?;
+            now_ms,
+            Some(now_ms.saturating_sub(start_ms)),
+            None,
+        )?;
 
         Ok(record)
-    }
-
-    fn emit_error(
-        &mut self,
-        id: &SandboxId,
-        start_ms: u64,
-        error: &EtherError,
-    ) -> Result<(), EtherError> {
-        let now_ms = self.clock.now_unix_millis();
-        let event = LifecycleEvent::new(
-            id.clone(),
-            LifecycleEventKind::SandboxError,
-            format_iso8601_utc(now_ms),
-        )
-        .with_duration_ms(now_ms.saturating_sub(start_ms))
-        .with_detail(error.to_string());
-        self.events.emit(&event)
     }
 }
 
@@ -97,15 +80,8 @@ impl<'a> DownUseCase<'a> {
 mod tests {
     use super::*;
     use crate::application::test_support::{
-        CallLog, FixedClock, RecordingEventSink, RecordingRepository, RecordingRuntime,
+        block_on, CallLog, FixedClock, RecordingEventSink, RecordingRepository, RecordingRuntime,
     };
-
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(future)
-    }
 
     #[test]
     fn down_stops_removes_container_network_saves_stopped_and_emits_event() {
@@ -116,7 +92,7 @@ mod tests {
         let clock = FixedClock::new(1_700_000_000_123);
         let id = SandboxId::new("sbx-1").expect("valid sandbox id");
 
-        let record = run_async(
+        let record = block_on(
             DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock).execute(&id),
         )
         .expect("down succeeds");
@@ -135,5 +111,29 @@ mod tests {
         assert_eq!(recorded_events.len(), 1);
         assert_eq!(recorded_events[0].kind, LifecycleEventKind::SandboxStopped);
         assert!(recorded_events[0].duration_ms.is_some());
+    }
+
+    #[test]
+    fn down_clears_stale_container_id_and_marks_stopped() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let stale = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-stale", ministack_container_name(&id))
+            .with_timestamps(Some(1000), Some(1000));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![stale]);
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+
+        let record = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock).execute(&id),
+        )
+        .expect("down succeeds");
+
+        assert_eq!(record.state, SandboxState::Stopped);
+        assert_eq!(record.container_id, None);
+        let saved = repository.load(&id).expect("load").expect("record");
+        assert_eq!(saved.state, SandboxState::Stopped);
+        assert_eq!(saved.container_id, None);
     }
 }

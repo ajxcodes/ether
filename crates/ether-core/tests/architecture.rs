@@ -1,3 +1,5 @@
+#![deny(unused_must_use)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,4 +86,121 @@ fn core_manifest_has_no_cli_or_private_dependencies() {
         !manifest.contains("../private"),
         "ether-core must not reference private path dependencies"
     );
+}
+
+fn source_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn assert_layers_avoid_tokens(layers: &[&str], forbidden_tokens: &[&str], label: &str) {
+    let src_root = source_root();
+    for layer in layers {
+        let files = rust_files_recursively(&src_root.join(layer));
+        assert!(
+            !files.is_empty(),
+            "expected Rust sources under {}",
+            src_root.join(layer).display()
+        );
+        for file in files {
+            let contents = fs::read_to_string(&file).expect("read source file");
+            for token in forbidden_tokens {
+                assert!(
+                    !contents.contains(token),
+                    "{label}: {} must not contain forbidden token {token:?}",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn domain_layer_is_pure_and_has_no_io() {
+    assert_layers_avoid_tokens(
+        &["domain"],
+        &[
+            "crate::application",
+            "crate::ports",
+            "crate::infrastructure",
+            "crate::contract",
+            "std::fs",
+            "std::net",
+            "std::process",
+            "std::env",
+            "serde",
+            "tokio",
+            "async_trait",
+        ],
+        "domain layer",
+    );
+}
+
+#[test]
+fn ports_layer_depends_only_on_domain() {
+    assert_layers_avoid_tokens(
+        &["ports"],
+        &[
+            "crate::application",
+            "crate::infrastructure",
+            "crate::contract",
+            "std::fs",
+            "std::net",
+            "std::process",
+            "std::env",
+            "serde",
+            "tokio",
+        ],
+        "ports layer",
+    );
+}
+
+#[test]
+fn application_layer_depends_only_on_domain_and_ports() {
+    assert_layers_avoid_tokens(
+        &["application"],
+        &[
+            "crate::features",
+            "crate::contract",
+            "crate::infrastructure",
+            "std::fs",
+            "std::net",
+            "std::process",
+            "std::env",
+            "tokio::fs",
+            "tokio::net",
+            "serde",
+            "clap",
+            "ether_cli",
+            "presentation",
+            "println!",
+            "eprintln!",
+        ],
+        "application layer",
+    );
+}
+
+#[test]
+fn core_crate_has_no_cli_or_stdout_formatting() {
+    let files = rust_files_recursively(&source_root());
+    assert!(!files.is_empty(), "expected Rust sources under src");
+    for file in files {
+        let contents = fs::read_to_string(&file).expect("read source file");
+        for token in [
+            "clap",
+            "ether_cli",
+            "presentation",
+            "println!",
+            "print!",
+            "eprintln!",
+            "eprint!",
+            "std::io::stdout",
+            "std::io::stderr",
+        ] {
+            assert!(
+                !contents.contains(token),
+                "{} must not contain forbidden token {token:?}",
+                file.display()
+            );
+        }
+    }
 }

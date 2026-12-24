@@ -6,6 +6,7 @@ use crate::domain::{
     ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
     RuntimeStatus, SandboxId, VolumeMount,
 };
+use crate::infrastructure::json::string_field;
 use crate::infrastructure::runtime_client::{CommandOutput, CommandRunner};
 use crate::ports::ContainerRuntime;
 
@@ -152,10 +153,8 @@ fn is_missing_container_error(output: &CommandOutput) -> bool {
 fn extract_version(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        for key in ["Version", "version", "ServerVersion"] {
-            if let Some(version) = value.get(key).and_then(serde_json::Value::as_str) {
-                return Some(version.to_string());
-            }
+        if let Some(version) = string_field(&value, &["Version", "version", "ServerVersion"]) {
+            return Some(version.to_string());
         }
     }
     WslcVersion::parse_cli_output(trimmed).map(|version| version.to_string())
@@ -443,17 +442,10 @@ impl ContainerRuntime for WslcRuntime {
         }
         let value: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|_| EtherError::Runtime("invalid wslc inspect output".to_string()))?;
-        let id = value
-            .get("Id")
-            .or_else(|| value.get("id"))
-            .and_then(serde_json::Value::as_str)
+        let id = string_field(&value, &["Id", "id"])
             .unwrap_or(name_or_id)
             .to_string();
-        let raw_name = value
-            .get("Name")
-            .or_else(|| value.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(name_or_id);
+        let raw_name = string_field(&value, &["Name", "name"]).unwrap_or(name_or_id);
         let name = raw_name.trim_start_matches('/').to_string();
         let state_object = value.get("State");
         let running = value
@@ -526,24 +518,18 @@ impl ContainerRuntime for WslcRuntime {
             .ok_or_else(|| EtherError::Runtime("wslc ps output is not an array".to_string()))?;
         let mut containers = Vec::with_capacity(items.len());
         for item in items {
-            let id = item
-                .get("Id")
-                .or_else(|| item.get("id"))
-                .and_then(serde_json::Value::as_str)
+            let id = string_field(item, &["Id", "id"])
                 .ok_or_else(|| EtherError::Runtime("wslc ps entry missing Id".to_string()))?;
             let raw_name = item
                 .get("Names")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|names| names.first())
                 .and_then(serde_json::Value::as_str)
-                .or_else(|| item.get("Name").and_then(serde_json::Value::as_str))
-                .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+                .or_else(|| string_field(item, &["Name", "name"]))
                 .unwrap_or(id);
             let name = raw_name.trim_start_matches('/').to_string();
-            let state = item
-                .get("State")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| item.get("Status").and_then(serde_json::Value::as_str))
+            let state = string_field(item, &["State"])
+                .or_else(|| string_field(item, &["Status"]))
                 .unwrap_or("unknown")
                 .to_string();
             let running = state.eq_ignore_ascii_case("running")

@@ -59,7 +59,7 @@ impl<'a> StatusUseCase<'a> {
             let mut health = "stopped".to_string();
             let mut container_running = false;
             let mut container_state = "unknown".to_string();
-            let mut container_id = record.container_id.clone();
+            let mut container_id = None;
             let mut ports = record
                 .port
                 .map(|port| vec![PortBinding::new(MINISTACK_CONTAINER_PORT, port)])
@@ -95,7 +95,10 @@ impl<'a> StatusUseCase<'a> {
                         }
                     }
                     Ok(None) => {
+                        container_id = None;
                         container_state = "missing".to_string();
+                        state = SandboxState::Stopped;
+                        health = "stopped".to_string();
                     }
                     Err(_) => {
                         container_state = "unknown".to_string();
@@ -129,12 +132,23 @@ impl<'a> StatusUseCase<'a> {
             };
 
             if let Some(mut existing) = persisted {
-                if existing.state != report.state {
-                    existing.state = report.state;
-                    existing.updated_at_unix_secs = Some(self.clock.now_unix_secs());
-                    if report.container_id.is_some() {
-                        existing.container_id = report.container_id.clone();
+                if report.state == SandboxState::Stopped {
+                    let differs = existing.state != SandboxState::Stopped
+                        || existing.container_id != report.container_id
+                        || existing.started_at_unix_secs.is_some();
+                    if differs {
+                        existing.mark_stopped(self.clock.now_unix_secs());
+                        if let Some(container_id) = report.container_id.clone() {
+                            existing.container_id = Some(container_id);
+                        }
+                        self.repository.save(&existing)?;
                     }
+                } else if existing.state != report.state
+                    || existing.container_id != report.container_id
+                {
+                    existing.state = report.state;
+                    existing.container_id = report.container_id.clone();
+                    existing.updated_at_unix_secs = Some(self.clock.now_unix_secs());
                     self.repository.save(&existing)?;
                 }
             }
@@ -150,16 +164,10 @@ impl<'a> StatusUseCase<'a> {
 mod tests {
     use super::*;
     use crate::application::test_support::{
-        CallLog, FixedClock, RecordingCloudProvisioner, RecordingRepository, RecordingRuntime,
+        block_on, CallLog, FixedClock, RecordingCloudProvisioner, RecordingRepository,
+        RecordingRuntime,
     };
     use crate::domain::ContainerStatus;
-
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(future)
-    }
 
     fn running_record(id: &str, started_secs: u64) -> SandboxRecord {
         let sandbox_id = SandboxId::new(id).expect("valid sandbox id");
@@ -193,7 +201,7 @@ mod tests {
         let cloud = RecordingCloudProvisioner::new(calls.clone());
         let clock = FixedClock::new(1_120_000);
 
-        let reports = run_async(
+        let reports = block_on(
             StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
         )
         .expect("status succeeds");
@@ -224,7 +232,7 @@ mod tests {
         let cloud = RecordingCloudProvisioner::new(calls.clone()).with_healthy(false);
         let clock = FixedClock::new(1_120_000);
 
-        let reports = run_async(
+        let reports = block_on(
             StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
         )
         .expect("status succeeds");
@@ -244,7 +252,7 @@ mod tests {
         let cloud = RecordingCloudProvisioner::new(calls.clone());
         let clock = FixedClock::new(1_120_000);
 
-        let reports = run_async(
+        let reports = block_on(
             StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
         )
         .expect("status succeeds");
@@ -257,7 +265,7 @@ mod tests {
         let absent_calls = CallLog::new();
         let mut absent_repository = RecordingRepository::new(absent_calls.clone());
         let missing_id = SandboxId::new("sbx-missing").expect("valid sandbox id");
-        let absent = run_async(
+        let absent = block_on(
             StatusUseCase::new(None, &mut absent_repository, &cloud, &clock)
                 .execute(Some(&missing_id)),
         )
@@ -268,5 +276,34 @@ mod tests {
             .snapshot()
             .iter()
             .all(|call| call != "repo.save"));
+    }
+
+    #[test]
+    fn status_reconciles_externally_killed_container_and_clears_stale_container_id() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let container_name = ministack_container_name(&id);
+        let stale_record =
+            running_record("sbx-1", 1000).with_container("ctr-stale", container_name.clone());
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![stale_record]);
+        let runtime = RecordingRuntime::new(calls.clone()).with_inspect(None);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let clock = FixedClock::new(1_120_000);
+
+        let reports = block_on(
+            StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
+        )
+        .expect("status succeeds");
+
+        let report = &reports[0];
+        assert_eq!(report.state, SandboxState::Stopped);
+        assert_eq!(report.container_id, None);
+        assert_eq!(report.container_state, "missing");
+
+        let saved = repository.load(&id).expect("load").expect("record");
+        assert_eq!(saved.state, SandboxState::Stopped);
+        assert_eq!(saved.container_id, None);
+        assert_eq!(saved.started_at_unix_secs, None);
     }
 }
