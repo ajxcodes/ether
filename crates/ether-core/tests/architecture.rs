@@ -51,6 +51,27 @@ fn core_layers_do_not_import_infrastructure_io_or_serde() {
 }
 
 #[test]
+fn core_sources_do_not_reference_cli_or_presentation() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files = rust_files_recursively(&src_root);
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        src_root.display()
+    );
+    for file in files {
+        let contents = fs::read_to_string(&file).expect("read source file");
+        for token in ["ether_cli", "clap", "presentation"] {
+            assert!(
+                !contents.contains(token),
+                "{} must not contain forbidden token {token:?}",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn core_manifest_has_no_cli_or_private_dependencies() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path).expect("read core Cargo.toml");

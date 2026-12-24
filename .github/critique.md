@@ -26,7 +26,8 @@ This repository adheres to strict hexagonal architecture, open-core, and determi
 
 ## 4. Deterministic Output Contracts
 
-- CLI `--json` output is one compact line with fixed field order: `schema_version`, `command`, `worktree`, `edition`, `status`. No timestamps, paths, environment data, or unordered maps.
+- CLI `--json` output is one compact line with fixed field order: `schema_version`, `command`, `worktree`, `edition`, `status`. No timestamps, paths, environment data, or unordered maps. Stub subcommands report `status: "stub"`.
+- `ether doctor --json` is the sole exception to the stub envelope and emits one compact line with fixed field order: `schema_version` (`1`), `command` (`"doctor"`), `worktree`, `edition`, `status` (`ok` / `degraded` / `unavailable`), `engine`, `version`, `socket_path`, `rootless`, `arch` (`x86_64` / `aarch64`), `os`, and `warnings`. Unavailable runtimes are valid diagnostics and still exit 0.
 - JSONL lifecycle events use fixed key order (`schema_version`, `sandbox_id`, `kind`), compact serialization, one trailing newline per event, and snake_case kinds.
 - Application call ordering (event emission, runtime calls, repository persistence) is pinned by recording fakes.
 

@@ -1,0 +1,1172 @@
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::domain::{
+    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, Manifest, NetworkId,
+    PruneReport, RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus, SandboxId, SandboxRecord,
+};
+use crate::infrastructure::socket::SocketTransport;
+use crate::infrastructure::socket_detection::{DetectedRuntime, Endpoint, RuntimeProvider};
+use crate::ports::ContainerRuntime;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait CommandRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, EtherError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCommandRunner;
+
+impl SystemCommandRunner {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, EtherError> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| EtherError::Runtime(format!("failed to launch {program}: {error}")))?;
+        Ok(CommandOutput {
+            status_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut encoded = String::new();
+    for byte in input.as_bytes() {
+        let ch = *byte;
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(ch as char);
+        } else {
+            encoded.push_str(&format!("%{ch:02X}"));
+        }
+    }
+    encoded
+}
+
+fn http_request(method: &str, uri: &str, body: Vec<u8>) -> http::Request<Vec<u8>> {
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Connection", "close");
+    if !body.is_empty() {
+        builder = builder.header("Content-Type", "application/json");
+    }
+    builder
+        .body(body)
+        .expect("container engine request must be valid")
+}
+
+fn fallback_program_name(provider: RuntimeProvider) -> Option<&'static str> {
+    match provider {
+        RuntimeProvider::PodmanRootless
+        | RuntimeProvider::PodmanMachine
+        | RuntimeProvider::WslBridgePodman
+        | RuntimeProvider::WindowsNamedPipePodman => Some("podman"),
+        RuntimeProvider::DockerRootless
+        | RuntimeProvider::DockerDesktop
+        | RuntimeProvider::DockerSystem
+        | RuntimeProvider::OrbStack
+        | RuntimeProvider::Colima
+        | RuntimeProvider::WindowsNamedPipeDocker
+        | RuntimeProvider::WslBridgeDocker => Some("docker"),
+        RuntimeProvider::Override | RuntimeProvider::WslcNative => None,
+    }
+}
+
+fn parse_health_fields(value: &Value) -> Option<(Option<String>, Option<bool>)> {
+    let version = value
+        .get("Version")
+        .or_else(|| value.get("ServerVersion"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let rootless = value
+        .get("Rootless")
+        .or_else(|| value.get("rootless"))
+        .and_then(Value::as_bool);
+    if version.is_some() || rootless.is_some() {
+        Some((version, rootless))
+    } else {
+        None
+    }
+}
+
+fn parse_image_id(body: &[u8]) -> Option<String> {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(id) = value
+            .get("Id")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str)
+        {
+            return Some(id.to_string());
+        }
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if let Some(id) = value
+                .get("Id")
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
+            {
+                found = Some(id.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn parse_container_status(
+    value: &Value,
+    fallback_name: &str,
+) -> Result<ContainerStatus, EtherError> {
+    let id = value
+        .get("Id")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| EtherError::Runtime("inspect response missing Id".to_string()))?;
+    let raw_name = value
+        .get("Name")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_name);
+    let name = raw_name.trim_start_matches('/').to_string();
+    let state_object = value.get("State");
+    let running = state_object
+        .and_then(|state| state.get("Running"))
+        .and_then(Value::as_bool)
+        .or_else(|| value.get("Running").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let state = state_object
+        .and_then(|state| state.get("Status"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("Status").and_then(Value::as_str))
+        .or_else(|| state_object.and_then(Value::as_str))
+        .unwrap_or("unknown")
+        .to_string();
+    let exit_code = state_object
+        .and_then(|state| state.get("ExitCode"))
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
+    Ok(ContainerStatus::new(id, name, running, state, exit_code))
+}
+
+pub struct SocketContainerRuntime {
+    runtime: DetectedRuntime,
+    transport: Arc<dyn SocketTransport + Send + Sync>,
+    runner: Arc<dyn CommandRunner + Send + Sync>,
+}
+
+impl SocketContainerRuntime {
+    pub fn new(
+        runtime: DetectedRuntime,
+        transport: Arc<dyn SocketTransport + Send + Sync>,
+        runner: Arc<dyn CommandRunner + Send + Sync>,
+    ) -> Self {
+        Self {
+            runtime,
+            transport,
+            runner,
+        }
+    }
+
+    pub fn from_detected(
+        runtime: DetectedRuntime,
+        runner: Arc<dyn CommandRunner + Send + Sync>,
+    ) -> Result<Self, EtherError> {
+        let transport: Arc<dyn SocketTransport + Send + Sync> = match &runtime.endpoint {
+            Endpoint::UnixSocket(path) => {
+                #[cfg(unix)]
+                {
+                    Arc::new(crate::infrastructure::socket::UnixSocketTransport::new(
+                        path,
+                    ))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    return Err(EtherError::Runtime(
+                        "unix socket transport is unavailable on this platform".to_string(),
+                    ));
+                }
+            }
+            Endpoint::NamedPipe(pipe) => {
+                #[cfg(windows)]
+                {
+                    Arc::new(crate::infrastructure::socket::WindowsPipeTransport::new(
+                        pipe.clone(),
+                    ))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = pipe;
+                    return Err(EtherError::Runtime(
+                        "named pipe transport is unavailable on this platform".to_string(),
+                    ));
+                }
+            }
+            Endpoint::WslBridge { .. } => {
+                return Err(EtherError::Runtime(
+                    "WSL bridge transport is not supported".to_string(),
+                ))
+            }
+            Endpoint::WslcNative { .. } => {
+                return Err(EtherError::Runtime(
+                    "WslcRuntime must be used for WSLc endpoints".to_string(),
+                ))
+            }
+        };
+        Ok(Self {
+            runtime,
+            transport,
+            runner,
+        })
+    }
+
+    pub fn runtime(&self) -> &DetectedRuntime {
+        &self.runtime
+    }
+
+    fn probe_socket_version(&self) -> Option<(String, Option<bool>)> {
+        let ping = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/_ping", Vec::new()))
+            .ok()?;
+        if !ping.status().is_success() {
+            return None;
+        }
+        let version_response = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/version", Vec::new()))
+            .ok()?;
+        if !version_response.status().is_success() {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(version_response.body()).ok()?;
+        let version = value.get("Version").and_then(Value::as_str)?.to_string();
+        let rootless = value
+            .get("Rootless")
+            .or_else(|| value.get("rootless"))
+            .and_then(Value::as_bool);
+        Some((version, rootless))
+    }
+
+    fn unavailable_report(&self, warnings: Vec<String>) -> Result<RuntimeHealthReport, EtherError> {
+        RuntimeHealthReport::new(
+            RuntimeStatus::Unavailable,
+            self.runtime.provider.engine_name(),
+            None,
+            self.runtime.socket_path.clone(),
+            self.runtime.rootless,
+            self.runtime.arch.clone(),
+            self.runtime.os.clone(),
+            warnings,
+        )
+    }
+
+    fn lookup_network(&self, name: &str) -> Result<NetworkId, EtherError> {
+        let uri = format!("http://localhost/networks/{}", percent_encode(name));
+        let response = self
+            .transport
+            .exchange(http_request("GET", &uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("network lookup request failed".to_string()))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("network lookup failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid network lookup response".to_string()))?;
+        let id = value
+            .get("Id")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| EtherError::Runtime("network lookup response missing Id".to_string()))?;
+        NetworkId::new(id)
+    }
+
+    fn ensure_image_fallback(&self, image: &str) -> Result<ImageInfo, EtherError> {
+        let program = fallback_program_name(self.runtime.provider)
+            .ok_or_else(|| EtherError::Runtime("image pull request failed".to_string()))?;
+        let args = vec!["pull".to_string(), image.to_string()];
+        let output = self
+            .runner
+            .run(program, &args)
+            .map_err(|_| EtherError::Runtime("image pull command failed".to_string()))?;
+        if output.status_code == 0 {
+            Ok(ImageInfo::new(image, None))
+        } else {
+            Err(EtherError::Runtime("image pull command failed".to_string()))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for SocketContainerRuntime {
+    fn capabilities(&self) -> Result<RuntimeCapabilities, EtherError> {
+        RuntimeCapabilities::new(self.runtime.provider.engine_name(), None, false)
+    }
+
+    fn up(&mut self, _manifest: &Manifest) -> Result<SandboxRecord, EtherError> {
+        Err(EtherError::NotImplemented(
+            "socket runtime legacy up is not implemented".to_string(),
+        ))
+    }
+
+    fn down(&mut self, _id: &SandboxId) -> Result<SandboxRecord, EtherError> {
+        Err(EtherError::NotImplemented(
+            "socket runtime legacy down is not implemented".to_string(),
+        ))
+    }
+
+    fn list(&self) -> Result<Vec<SandboxRecord>, EtherError> {
+        Err(EtherError::NotImplemented(
+            "socket runtime legacy list is not implemented".to_string(),
+        ))
+    }
+
+    fn prune(&mut self) -> Result<PruneReport, EtherError> {
+        Err(EtherError::NotImplemented(
+            "socket runtime legacy prune is not implemented".to_string(),
+        ))
+    }
+
+    async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
+        let mut warnings = self.runtime.warnings.clone();
+        if let Some((version, rootless)) = self.probe_socket_version() {
+            let rootless = rootless.unwrap_or(self.runtime.rootless);
+            return RuntimeHealthReport::new(
+                RuntimeStatus::Ok,
+                self.runtime.provider.engine_name(),
+                Some(version),
+                self.runtime.socket_path.clone(),
+                rootless,
+                self.runtime.arch.clone(),
+                self.runtime.os.clone(),
+                warnings,
+            );
+        }
+
+        let Some(program) = fallback_program_name(self.runtime.provider) else {
+            warnings.push("container engine probe failed: socket probe failed".to_string());
+            return self.unavailable_report(warnings);
+        };
+
+        let args = vec![
+            "info".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        match self.runner.run(program, &args) {
+            Ok(output) if output.status_code == 0 => {
+                if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
+                    if let Some((version, rootless)) = parse_health_fields(&value) {
+                        warnings.push(format!("socket probe failed; used {program} info fallback"));
+                        let rootless = rootless.unwrap_or(self.runtime.rootless);
+                        return RuntimeHealthReport::new(
+                            RuntimeStatus::Degraded,
+                            self.runtime.provider.engine_name(),
+                            version,
+                            self.runtime.socket_path.clone(),
+                            rootless,
+                            self.runtime.arch.clone(),
+                            self.runtime.os.clone(),
+                            warnings,
+                        );
+                    }
+                }
+                warnings.push("container engine probe failed: info output was invalid".to_string());
+                self.unavailable_report(warnings)
+            }
+            Ok(_) | Err(_) => {
+                warnings.push("container engine probe failed: info command failed".to_string());
+                self.unavailable_report(warnings)
+            }
+        }
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
+        let uri = format!(
+            "http://localhost/images/create?fromImage={}",
+            percent_encode(image)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("POST", &uri, Vec::new()));
+        match response {
+            Ok(response) if response.status().is_success() => {
+                let id = parse_image_id(response.body());
+                Ok(ImageInfo::new(image, id))
+            }
+            _ => self.ensure_image_fallback(image),
+        }
+    }
+
+    async fn ensure_network(
+        &self,
+        name: &str,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<NetworkId, EtherError> {
+        let body = serde_json::json!({
+            "Name": name,
+            "Labels": labels,
+        });
+        let body = serde_json::to_vec(&body)
+            .map_err(|_| EtherError::Runtime("network create serialization failed".to_string()))?;
+        let response = self
+            .transport
+            .exchange(http_request(
+                "POST",
+                "http://localhost/networks/create",
+                body,
+            ))
+            .map_err(|_| EtherError::Runtime("network create request failed".to_string()))?;
+        if response.status().is_success() {
+            let value: Value = serde_json::from_slice(response.body())
+                .map_err(|_| EtherError::Runtime("invalid network create response".to_string()))?;
+            let id = value
+                .get("Id")
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    EtherError::Runtime("network create response missing Id".to_string())
+                })?;
+            return NetworkId::new(id);
+        }
+        let body_text = String::from_utf8_lossy(response.body()).to_lowercase();
+        if response.status().as_u16() == 409 || body_text.contains("already exists") {
+            return self.lookup_network(name);
+        }
+        Err(EtherError::Runtime("network create failed".to_string()))
+    }
+
+    async fn start_container(&self, spec: &ContainerSpec) -> Result<ContainerInstance, EtherError> {
+        let env: Vec<Value> = spec
+            .env
+            .iter()
+            .map(|(key, value)| Value::String(format!("{key}={value}")))
+            .collect();
+        let mounts: Vec<Value> = spec
+            .mounts
+            .iter()
+            .map(|mount| {
+                serde_json::json!({
+                    "Type": "bind",
+                    "Source": mount.source,
+                    "Target": mount.target,
+                    "ReadOnly": mount.readonly,
+                })
+            })
+            .collect();
+        let mut host_config = serde_json::Map::new();
+        host_config.insert("Mounts".to_string(), Value::Array(mounts));
+        if let Some(network) = &spec.network {
+            host_config.insert("NetworkMode".to_string(), Value::String(network.clone()));
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("Image".to_string(), Value::String(spec.image.clone()));
+        body.insert(
+            "Labels".to_string(),
+            serde_json::to_value(&spec.labels).map_err(|_| {
+                EtherError::Runtime("container create serialization failed".to_string())
+            })?,
+        );
+        if !env.is_empty() {
+            body.insert("Env".to_string(), Value::Array(env));
+        }
+        body.insert("HostConfig".to_string(), Value::Object(host_config));
+        if let Some(network) = &spec.network {
+            let mut endpoints = serde_json::Map::new();
+            endpoints.insert(network.clone(), Value::Object(serde_json::Map::new()));
+            let mut networking = serde_json::Map::new();
+            networking.insert("EndpointsConfig".to_string(), Value::Object(endpoints));
+            body.insert("NetworkingConfig".to_string(), Value::Object(networking));
+        }
+        let body = serde_json::to_vec(&Value::Object(body)).map_err(|_| {
+            EtherError::Runtime("container create serialization failed".to_string())
+        })?;
+
+        let create_uri = format!(
+            "http://localhost/containers/create?name={}",
+            percent_encode(&spec.name)
+        );
+        let create_response = self
+            .transport
+            .exchange(http_request("POST", &create_uri, body))
+            .map_err(|_| EtherError::Runtime("container create request failed".to_string()))?;
+        if !create_response.status().is_success() {
+            return Err(EtherError::Runtime("container create failed".to_string()));
+        }
+        let create_value: Value = serde_json::from_slice(create_response.body())
+            .map_err(|_| EtherError::Runtime("invalid container create response".to_string()))?;
+        let id = create_value
+            .get("Id")
+            .or_else(|| create_value.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| EtherError::Runtime("container create response missing Id".to_string()))?
+            .to_string();
+
+        let start_uri = format!("http://localhost/containers/{}/start", percent_encode(&id));
+        let start_response = self
+            .transport
+            .exchange(http_request("POST", &start_uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("container start request failed".to_string()))?;
+        if !start_response.status().is_success() {
+            return Err(EtherError::Runtime("container start failed".to_string()));
+        }
+
+        Ok(ContainerInstance::new(
+            id,
+            spec.name.clone(),
+            spec.image.clone(),
+        ))
+    }
+
+    async fn inspect_container(
+        &self,
+        name_or_id: &str,
+    ) -> Result<Option<ContainerStatus>, EtherError> {
+        let uri = format!(
+            "http://localhost/containers/{}/json",
+            percent_encode(name_or_id)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("GET", &uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("inspect container request failed".to_string()))?;
+        if response.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("inspect container failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid inspect response".to_string()))?;
+        parse_container_status(&value, name_or_id).map(Some)
+    }
+
+    async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
+        let encoded = percent_encode(name_or_id);
+        let stop_uri = format!("http://localhost/containers/{encoded}/stop");
+        let stop_response = self
+            .transport
+            .exchange(http_request("POST", &stop_uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("stop container request failed".to_string()))?;
+        if !(stop_response.status().is_success() || stop_response.status().as_u16() == 404) {
+            return Err(EtherError::Runtime("stop container failed".to_string()));
+        }
+
+        let delete_uri = format!("http://localhost/containers/{encoded}");
+        let delete_response = self
+            .transport
+            .exchange(http_request("DELETE", &delete_uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("remove container request failed".to_string()))?;
+        if delete_response.status().is_success() || delete_response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("remove container failed".to_string()))
+        }
+    }
+
+    async fn prune_by_label(&self, label_filter: &str) -> Result<PruneReport, EtherError> {
+        let filters = serde_json::json!({ "label": [label_filter] }).to_string();
+        let uri = format!(
+            "http://localhost/containers/prune?filters={}",
+            percent_encode(&filters)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("POST", &uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("prune containers request failed".to_string()))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("prune containers failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid prune response".to_string()))?;
+        let mut removed = Vec::new();
+        if let Some(items) = value.get("ContainersDeleted").and_then(Value::as_array) {
+            for item in items {
+                if let Some(name) = item.as_str() {
+                    let normalized = name.trim().trim_start_matches('/');
+                    if normalized.is_empty() {
+                        continue;
+                    }
+                    if let Ok(id) = SandboxId::new(normalized) {
+                        removed.push(id);
+                    }
+                }
+            }
+        }
+        Ok(PruneReport::new(removed))
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct RecordingCommandRunner {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCommand>>>,
+    outputs: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<Result<CommandOutput, EtherError>>>,
+    >,
+}
+
+#[cfg(test)]
+impl Default for RecordingCommandRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl RecordingCommandRunner {
+    pub fn new() -> Self {
+        Self {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            outputs: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+
+    pub fn push_output(&self, output: CommandOutput) {
+        self.outputs
+            .lock()
+            .expect("runner outputs mutex poisoned")
+            .push_back(Ok(output));
+    }
+
+    pub fn calls(&self) -> Vec<RecordedCommand> {
+        self.calls
+            .lock()
+            .expect("runner calls mutex poisoned")
+            .clone()
+    }
+}
+
+#[cfg(test)]
+impl CommandRunner for RecordingCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, EtherError> {
+        self.calls
+            .lock()
+            .expect("runner calls mutex poisoned")
+            .push(RecordedCommand {
+                program: program.to_string(),
+                args: args.to_vec(),
+            });
+        self.outputs
+            .lock()
+            .expect("runner outputs mutex poisoned")
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(EtherError::Runtime(
+                    "no scripted command output".to_string(),
+                ))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::domain::VolumeMount;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    }
+
+    struct MockTransport {
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        responses: Mutex<VecDeque<Result<http::Response<Vec<u8>>, EtherError>>>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<Result<http::Response<Vec<u8>>, EtherError>>) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn requests_handle(&self) -> Arc<Mutex<Vec<RecordedRequest>>> {
+            self.requests.clone()
+        }
+    }
+
+    impl SocketTransport for MockTransport {
+        fn exchange(
+            &self,
+            request: http::Request<Vec<u8>>,
+        ) -> Result<http::Response<Vec<u8>>, EtherError> {
+            self.requests
+                .lock()
+                .expect("requests mutex poisoned")
+                .push(RecordedRequest {
+                    method: request.method().to_string(),
+                    path: request
+                        .uri()
+                        .path_and_query()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_default(),
+                    body: request.body().clone(),
+                });
+            self.responses
+                .lock()
+                .expect("responses mutex poisoned")
+                .pop_front()
+                .unwrap_or_else(|| Err(EtherError::Socket("no scripted response".to_string())))
+        }
+    }
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(future)
+    }
+
+    fn response(status: u16, body: &[u8]) -> http::Response<Vec<u8>> {
+        http::Response::builder()
+            .status(status)
+            .body(body.to_vec())
+            .expect("valid http response")
+    }
+
+    fn json_response(status: u16, value: Value) -> http::Response<Vec<u8>> {
+        response(status, &serde_json::to_vec(&value).expect("json body"))
+    }
+
+    fn detected(
+        provider: RuntimeProvider,
+        endpoint: Endpoint,
+        socket_path: Option<&str>,
+        rootless: bool,
+        warnings: Vec<String>,
+    ) -> DetectedRuntime {
+        DetectedRuntime {
+            provider,
+            endpoint,
+            socket_path: socket_path.map(str::to_string),
+            rootless,
+            arch: "x86_64".to_string(),
+            os: "linux".to_string(),
+            warnings,
+        }
+    }
+
+    fn podman_detected(socket_path: &str) -> DetectedRuntime {
+        detected(
+            RuntimeProvider::PodmanRootless,
+            Endpoint::UnixSocket(PathBuf::from(socket_path)),
+            Some(socket_path),
+            true,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn probe_health_queries_ping_and_version_over_socket() {
+        let transport = MockTransport::new(vec![
+            Ok(response(200, b"OK")),
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Version": "5.2.1",
+                    "ApiVersion": "5.2.1",
+                    "Rootless": true,
+                    "Components": [{"Name": "Engine"}],
+                }),
+            )),
+        ]);
+        let requests = transport.requests_handle();
+        let runner = RecordingCommandRunner::new();
+        let runtime_detected = detected(
+            RuntimeProvider::PodmanRootless,
+            Endpoint::UnixSocket(PathBuf::from("/run/user/1000/podman/podman.sock")),
+            Some("/run/user/1000/podman/podman.sock"),
+            false,
+            vec!["detector warning".to_string()],
+        );
+        let runtime = SocketContainerRuntime::new(
+            runtime_detected,
+            Arc::new(transport),
+            Arc::new(runner.clone()),
+        );
+
+        let report = run_async(runtime.probe_health()).expect("health report");
+        assert_eq!(report.status, RuntimeStatus::Ok);
+        assert_eq!(report.engine, "podman");
+        assert_eq!(report.version.as_deref(), Some("5.2.1"));
+        assert_eq!(
+            report.socket_path.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+        assert!(report.rootless);
+        assert_eq!(report.arch, "x86_64");
+        assert_eq!(report.os, "linux");
+        assert_eq!(report.warnings, vec!["detector warning".to_string()]);
+        assert!(runner.calls().is_empty());
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                RecordedRequest {
+                    method: "GET".to_string(),
+                    path: "/_ping".to_string(),
+                    body: Vec::new(),
+                },
+                RecordedRequest {
+                    method: "GET".to_string(),
+                    path: "/version".to_string(),
+                    body: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_health_falls_back_to_podman_and_docker_info_commands() {
+        let podman_transport =
+            MockTransport::new(vec![Err(EtherError::Socket("unavailable".to_string()))]);
+        let podman_runner = RecordingCommandRunner::new();
+        podman_runner.push_output(CommandOutput {
+            status_code: 0,
+            stdout: r#"{"Version":"5.3.0","Rootless":true}"#.to_string(),
+            stderr: String::new(),
+        });
+        let podman = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(podman_transport),
+            Arc::new(podman_runner.clone()),
+        );
+        let report = run_async(podman.probe_health()).expect("podman fallback");
+        assert_eq!(report.status, RuntimeStatus::Degraded);
+        assert_eq!(report.engine, "podman");
+        assert_eq!(report.version.as_deref(), Some("5.3.0"));
+        assert!(report.rootless);
+        assert_eq!(
+            report.warnings,
+            vec!["socket probe failed; used podman info fallback".to_string()]
+        );
+        assert_eq!(
+            podman_runner.calls(),
+            vec![RecordedCommand {
+                program: "podman".to_string(),
+                args: vec![
+                    "info".to_string(),
+                    "--format".to_string(),
+                    "json".to_string(),
+                ],
+            }]
+        );
+
+        let docker_transport =
+            MockTransport::new(vec![Ok(response(200, b"OK")), Ok(response(500, b"boom"))]);
+        let docker_runner = RecordingCommandRunner::new();
+        docker_runner.push_output(CommandOutput {
+            status_code: 0,
+            stdout: r#"{"ServerVersion":"27.0.1","rootless":false}"#.to_string(),
+            stderr: String::new(),
+        });
+        let docker = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(docker_transport),
+            Arc::new(docker_runner.clone()),
+        );
+        let report = run_async(docker.probe_health()).expect("docker fallback");
+        assert_eq!(report.status, RuntimeStatus::Degraded);
+        assert_eq!(report.engine, "docker");
+        assert_eq!(report.version.as_deref(), Some("27.0.1"));
+        assert!(!report.rootless);
+        assert_eq!(
+            report.warnings,
+            vec!["socket probe failed; used docker info fallback".to_string()]
+        );
+        assert_eq!(
+            docker_runner.calls(),
+            vec![RecordedCommand {
+                program: "docker".to_string(),
+                args: vec![
+                    "info".to_string(),
+                    "--format".to_string(),
+                    "json".to_string(),
+                ],
+            }]
+        );
+
+        let failing_transport =
+            MockTransport::new(vec![Err(EtherError::Socket("unavailable".to_string()))]);
+        let failing_runner = RecordingCommandRunner::new();
+        failing_runner.push_output(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "daemon error".to_string(),
+        });
+        let failing = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(failing_transport),
+            Arc::new(failing_runner),
+        );
+        let report = run_async(failing.probe_health()).expect("unavailable report");
+        assert_eq!(report.status, RuntimeStatus::Unavailable);
+        assert_eq!(report.engine, "podman");
+        assert_eq!(report.version, None);
+        assert_eq!(
+            report.socket_path.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+        assert!(report.rootless);
+        assert_eq!(report.arch, "x86_64");
+        assert_eq!(report.os, "linux");
+        assert_eq!(
+            report.warnings,
+            vec!["container engine probe failed: info command failed".to_string()]
+        );
+    }
+
+    #[test]
+    fn container_runtime_requests_pin_docker_compatible_api_paths() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(
+                200,
+                serde_json::json!({"Id": "sha256:image", "status": "Downloaded"}),
+            )),
+            Ok(json_response(200, serde_json::json!({"Id": "net-123"}))),
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-123"}))),
+            Ok(response(204, b"")),
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Id": "ctr-123",
+                    "Name": "/sbx-1",
+                    "State": {"Running": true, "Status": "running", "ExitCode": 0},
+                }),
+            )),
+            Ok(json_response(
+                404,
+                serde_json::json!({"message": "No such container"}),
+            )),
+            Ok(response(204, b"")),
+            Ok(response(204, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runner = RecordingCommandRunner::new();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(runner),
+        );
+
+        let image = run_async(runtime.ensure_image("ghcr.io/example/demo:1")).expect("image");
+        assert_eq!(
+            image,
+            ImageInfo::new("ghcr.io/example/demo:1", Some("sha256:image".to_string()))
+        );
+
+        let mut labels = BTreeMap::new();
+        labels.insert("ether.sandbox".to_string(), "sbx-1".to_string());
+        let network = run_async(runtime.ensure_network("ether-net", &labels)).expect("network");
+        assert_eq!(network.as_str(), "net-123");
+
+        let mut spec_labels = BTreeMap::new();
+        spec_labels.insert("ether.sandbox".to_string(), "sbx-1".to_string());
+        let mut env = BTreeMap::new();
+        env.insert("KEY".to_string(), "VALUE".to_string());
+        let spec = ContainerSpec::new(
+            "sbx-1",
+            "ghcr.io/example/demo:1",
+            spec_labels,
+            env,
+            vec![VolumeMount::new("/tmp/src", "/workspace", true)],
+            Some("ether-net".to_string()),
+        )
+        .expect("spec");
+        let instance = run_async(runtime.start_container(&spec)).expect("start");
+        assert_eq!(
+            instance,
+            ContainerInstance::new("ctr-123", "sbx-1", "ghcr.io/example/demo:1")
+        );
+
+        let status = run_async(runtime.inspect_container("sbx-1"))
+            .expect("inspect")
+            .expect("container status");
+        assert_eq!(status.id, "ctr-123");
+        assert_eq!(status.name, "sbx-1");
+        assert!(status.running);
+        assert_eq!(status.state, "running");
+        assert_eq!(status.exit_code, Some(0));
+
+        assert_eq!(
+            run_async(runtime.inspect_container("missing")).expect("inspect missing"),
+            None
+        );
+
+        run_async(runtime.stop_and_remove_container("ctr-123")).expect("stop and remove");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(
+            (recorded[0].method.as_str(), recorded[0].path.as_str()),
+            (
+                "POST",
+                "/images/create?fromImage=ghcr.io%2Fexample%2Fdemo%3A1"
+            )
+        );
+        assert_eq!(
+            (recorded[1].method.as_str(), recorded[1].path.as_str()),
+            ("POST", "/networks/create")
+        );
+        let network_body: Value =
+            serde_json::from_slice(&recorded[1].body).expect("network body json");
+        assert_eq!(network_body["Name"], "ether-net");
+        assert_eq!(network_body["Labels"]["ether.sandbox"], "sbx-1");
+
+        assert_eq!(
+            (recorded[2].method.as_str(), recorded[2].path.as_str()),
+            ("POST", "/containers/create?name=sbx-1")
+        );
+        let create_body: Value =
+            serde_json::from_slice(&recorded[2].body).expect("create body json");
+        assert_eq!(create_body["Image"], "ghcr.io/example/demo:1");
+        assert_eq!(create_body["Labels"]["ether.sandbox"], "sbx-1");
+        assert_eq!(create_body["Env"], serde_json::json!(["KEY=VALUE"]));
+        assert_eq!(create_body["HostConfig"]["Mounts"][0]["Source"], "/tmp/src");
+        assert_eq!(
+            create_body["HostConfig"]["Mounts"][0]["Target"],
+            "/workspace"
+        );
+        assert_eq!(create_body["HostConfig"]["Mounts"][0]["ReadOnly"], true);
+        assert_eq!(create_body["HostConfig"]["NetworkMode"], "ether-net");
+        assert!(create_body["NetworkingConfig"]["EndpointsConfig"]
+            .get("ether-net")
+            .is_some());
+
+        assert_eq!(
+            (recorded[3].method.as_str(), recorded[3].path.as_str()),
+            ("POST", "/containers/ctr-123/start")
+        );
+        assert_eq!(
+            (recorded[4].method.as_str(), recorded[4].path.as_str()),
+            ("GET", "/containers/sbx-1/json")
+        );
+        assert_eq!(
+            (recorded[5].method.as_str(), recorded[5].path.as_str()),
+            ("GET", "/containers/missing/json")
+        );
+        assert_eq!(
+            (recorded[6].method.as_str(), recorded[6].path.as_str()),
+            ("POST", "/containers/ctr-123/stop")
+        );
+        assert_eq!(
+            (recorded[7].method.as_str(), recorded[7].path.as_str()),
+            ("DELETE", "/containers/ctr-123")
+        );
+    }
+
+    #[test]
+    fn prune_by_label_encodes_filter_and_maps_sandbox_names() {
+        let transport = MockTransport::new(vec![Ok(json_response(
+            200,
+            serde_json::json!({
+                "ContainersDeleted": ["/sbx-1", "bad name", "sbx-2"],
+                "SpaceReclaimed": 42,
+            }),
+        ))]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let report = run_async(runtime.prune_by_label("ether.sandbox=1")).expect("prune");
+        assert_eq!(
+            report
+                .removed
+                .iter()
+                .map(SandboxId::as_str)
+                .collect::<Vec<_>>(),
+            vec!["sbx-1", "sbx-2"]
+        );
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(
+            recorded[0].path,
+            "/containers/prune?filters=%7B%22label%22%3A%5B%22ether.sandbox%3D1%22%5D%7D"
+        );
+    }
+
+    #[test]
+    fn ensure_network_recovers_from_already_exists_and_stop_404_is_idempotent() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(
+                409,
+                serde_json::json!({"message": "network with name ether-net already exists"}),
+            )),
+            Ok(json_response(
+                200,
+                serde_json::json!({"Id": "net-existing"}),
+            )),
+            Ok(response(404, b"")),
+            Ok(response(404, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let mut labels = BTreeMap::new();
+        labels.insert("ether".to_string(), "true".to_string());
+        let network = run_async(runtime.ensure_network("ether-net", &labels)).expect("network");
+        assert_eq!(network.as_str(), "net-existing");
+
+        run_async(runtime.stop_and_remove_container("ctr-gone")).expect("idempotent remove");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("POST", "/networks/create"),
+                ("GET", "/networks/ether-net"),
+                ("POST", "/containers/ctr-gone/stop"),
+                ("DELETE", "/containers/ctr-gone"),
+            ]
+        );
+    }
+}
