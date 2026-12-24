@@ -1,7 +1,7 @@
 use ether_core::{
     ministack_container_name, sandbox_network_name, DatabaseEnvBindings, EtherCliError,
-    EtherCliResponse, EtherManifest, InitOutcome, PruneReport, RuntimeHealthReport,
-    SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+    EtherCliResponse, EtherManifest, InitOutcome, MemcachedEnvBindings, PruneReport,
+    RedisEnvBindings, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
 };
 use serde::Serialize;
 
@@ -41,12 +41,30 @@ pub struct EnvData {
     pub mysql_password: Option<String>,
     #[serde(rename = "MYSQL_DATABASE", skip_serializing_if = "Option::is_none")]
     pub mysql_database: Option<String>,
+    #[serde(rename = "REDIS_URL", skip_serializing_if = "Option::is_none")]
+    pub redis_url: Option<String>,
+    #[serde(rename = "REDIS_HOST", skip_serializing_if = "Option::is_none")]
+    pub redis_host: Option<String>,
+    #[serde(rename = "REDIS_PORT", skip_serializing_if = "Option::is_none")]
+    pub redis_port: Option<String>,
+    #[serde(rename = "REDIS_PASSWORD", skip_serializing_if = "Option::is_none")]
+    pub redis_password: Option<String>,
+    #[serde(rename = "REDIS_TLS", skip_serializing_if = "Option::is_none")]
+    pub redis_tls: Option<String>,
+    #[serde(rename = "MEMCACHED_SERVERS", skip_serializing_if = "Option::is_none")]
+    pub memcached_servers: Option<String>,
+    #[serde(rename = "MEMCACHED_HOST", skip_serializing_if = "Option::is_none")]
+    pub memcached_host: Option<String>,
+    #[serde(rename = "MEMCACHED_PORT", skip_serializing_if = "Option::is_none")]
+    pub memcached_port: Option<String>,
 }
 
 impl EnvData {
     pub fn from_bindings(
         bindings: &SandboxEnvBindings,
         database: Option<&DatabaseEnvBindings>,
+        redis: Option<&RedisEnvBindings>,
+        memcached: Option<&MemcachedEnvBindings>,
     ) -> Self {
         let mut data = Self {
             aws_endpoint_url: bindings.aws_endpoint_url.clone(),
@@ -66,6 +84,14 @@ impl EnvData {
             mysql_user: None,
             mysql_password: None,
             mysql_database: None,
+            redis_url: None,
+            redis_host: None,
+            redis_port: None,
+            redis_password: None,
+            redis_tls: None,
+            memcached_servers: None,
+            memcached_host: None,
+            memcached_port: None,
         };
         if let Some(database) = database {
             for (key, value) in database.env_pairs() {
@@ -81,6 +107,28 @@ impl EnvData {
                     "MYSQL_USER" => data.mysql_user = Some(value),
                     "MYSQL_PASSWORD" => data.mysql_password = Some(value),
                     "MYSQL_DATABASE" => data.mysql_database = Some(value),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(redis) = redis {
+            for (key, value) in redis.env_pairs() {
+                match key {
+                    "REDIS_URL" => data.redis_url = Some(value),
+                    "REDIS_HOST" => data.redis_host = Some(value),
+                    "REDIS_PORT" => data.redis_port = Some(value),
+                    "REDIS_PASSWORD" => data.redis_password = Some(value),
+                    "REDIS_TLS" => data.redis_tls = Some(value),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(memcached) = memcached {
+            for (key, value) in memcached.env_pairs() {
+                match key {
+                    "MEMCACHED_SERVERS" => data.memcached_servers = Some(value),
+                    "MEMCACHED_HOST" => data.memcached_host = Some(value),
+                    "MEMCACHED_PORT" => data.memcached_port = Some(value),
                     _ => {}
                 }
             }
@@ -109,9 +157,48 @@ pub struct PostgresServiceData {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RedisServiceData {
+    pub engine: String,
+    pub engine_version: String,
+    pub node_type: String,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub cluster_mode: bool,
+    pub cluster_endpoints: Vec<String>,
+    pub num_node_groups: u16,
+    pub replicas_per_node_group: u16,
+    pub auth_token_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    pub local_dummy_credentials: bool,
+    pub transit_encryption_enabled: bool,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemcachedServiceData {
+    pub engine: String,
+    pub engine_version: String,
+    pub node_type: String,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub num_cache_nodes: u16,
+    pub endpoints: Vec<String>,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ServicesData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres: Option<PostgresServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis: Option<RedisServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memcached: Option<MemcachedServiceData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -192,7 +279,36 @@ impl UpData {
             )
             .ok()
         });
-        let services = record.database.as_ref().map(|database| {
+        let redis_bindings = record.redis.as_ref().and_then(|redis| {
+            let (token, local_dummy_credentials, tls) = match manifest.services().redis() {
+                Some(config) => (
+                    config.resolved_auth_token().map(str::to_string),
+                    config.local_dummy_credentials(),
+                    config.transit_encryption_enabled(),
+                ),
+                None => {
+                    let token = if redis.auth_token_enabled {
+                        Some("<redacted>".to_string())
+                    } else {
+                        None
+                    };
+                    (token, false, redis.transit_encryption_enabled)
+                }
+            };
+            RedisEnvBindings::new(
+                redis.engine,
+                redis.host.clone(),
+                redis.port,
+                token.as_deref(),
+                local_dummy_credentials,
+                tls,
+            )
+            .ok()
+        });
+        let memcached_bindings = record.memcached.as_ref().and_then(|memcached| {
+            MemcachedEnvBindings::new_from_endpoints(&memcached.endpoints).ok()
+        });
+        let postgres_service = record.database.as_ref().map(|database| {
             let (password, local_dummy_credentials) = match manifest.services().postgres() {
                 Some(postgres) => (
                     if postgres.local_dummy_credentials() {
@@ -204,26 +320,104 @@ impl UpData {
                 ),
                 None => ("<redacted>".to_string(), false),
             };
-            ServicesData {
-                postgres: Some(PostgresServiceData {
-                    engine: database.engine.as_str().to_string(),
-                    engine_version: database.engine_version.clone(),
-                    instance_class: database.instance_class.clone(),
-                    allocated_storage: database.allocated_storage,
-                    instance_identifier: database.instance_identifier.clone(),
-                    host: database.host.clone(),
-                    port: database.port,
-                    database: database.database.clone(),
-                    user: database.user.clone(),
-                    password,
-                    local_dummy_credentials,
-                    status: database.status.clone(),
-                    available: database.is_available(),
-                    extensions: database.extensions.clone(),
-                    init_sql_applied: database.init_sql_applied,
-                }),
+            PostgresServiceData {
+                engine: database.engine.as_str().to_string(),
+                engine_version: database.engine_version.clone(),
+                instance_class: database.instance_class.clone(),
+                allocated_storage: database.allocated_storage,
+                instance_identifier: database.instance_identifier.clone(),
+                host: database.host.clone(),
+                port: database.port,
+                database: database.database.clone(),
+                user: database.user.clone(),
+                password,
+                local_dummy_credentials,
+                status: database.status.clone(),
+                available: database.is_available(),
+                extensions: database.extensions.clone(),
+                init_sql_applied: database.init_sql_applied,
             }
         });
+        let redis_service = record.redis.as_ref().map(|redis| {
+            let (auth_token, local_dummy_credentials) = match manifest.services().redis() {
+                Some(config) => {
+                    let local_dummy_credentials = config.local_dummy_credentials();
+                    let auth_token = if redis.auth_token_enabled {
+                        if local_dummy_credentials {
+                            config
+                                .resolved_auth_token()
+                                .map(str::to_string)
+                                .or_else(|| Some("ether-local".to_string()))
+                        } else {
+                            Some("<redacted>".to_string())
+                        }
+                    } else {
+                        None
+                    };
+                    (auth_token, local_dummy_credentials)
+                }
+                None => {
+                    let auth_token = if redis.auth_token_enabled {
+                        Some("<redacted>".to_string())
+                    } else {
+                        None
+                    };
+                    (auth_token, false)
+                }
+            };
+            RedisServiceData {
+                engine: redis.engine.as_str().to_string(),
+                engine_version: redis.engine_version.clone(),
+                node_type: redis.node_type.clone(),
+                instance_identifier: redis.instance_identifier.clone(),
+                host: redis.host.clone(),
+                port: redis.port,
+                cluster_mode: redis.cluster_mode,
+                cluster_endpoints: redis
+                    .cluster_endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.authority())
+                    .collect(),
+                num_node_groups: redis.num_node_groups,
+                replicas_per_node_group: redis.replicas_per_node_group,
+                auth_token_enabled: redis.auth_token_enabled,
+                auth_token,
+                local_dummy_credentials,
+                transit_encryption_enabled: redis.transit_encryption_enabled,
+                status: redis.status.clone(),
+                available: redis.is_available(),
+            }
+        });
+        let memcached_service = record
+            .memcached
+            .as_ref()
+            .map(|memcached| MemcachedServiceData {
+                engine: memcached.engine.as_str().to_string(),
+                engine_version: memcached.engine_version.clone(),
+                node_type: memcached.node_type.clone(),
+                instance_identifier: memcached.instance_identifier.clone(),
+                host: memcached.host.clone(),
+                port: memcached.port,
+                num_cache_nodes: memcached.num_cache_nodes,
+                endpoints: memcached
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.authority())
+                    .collect(),
+                status: memcached.status.clone(),
+                available: memcached.is_available(),
+            });
+        let services =
+            if postgres_service.is_none() && redis_service.is_none() && memcached_service.is_none()
+            {
+                None
+            } else {
+                Some(ServicesData {
+                    postgres: postgres_service,
+                    redis: redis_service,
+                    memcached: memcached_service,
+                })
+            };
         Self {
             status: record.state.as_str().to_string(),
             worktree: worktree.map(str::to_string),
@@ -242,7 +436,12 @@ impl UpData {
             port: record.port.unwrap_or(0),
             seeded_buckets: record.seeded_buckets.clone(),
             seeded_tables: record.seeded_tables.clone(),
-            env: EnvData::from_bindings(bindings, database_bindings.as_ref()),
+            env: EnvData::from_bindings(
+                bindings,
+                database_bindings.as_ref(),
+                redis_bindings.as_ref(),
+                memcached_bindings.as_ref(),
+            ),
             image: image.clone(),
             nested: NestedData {
                 enabled: record.nested_containers,
@@ -259,7 +458,7 @@ impl UpData {
                 opensearch_dashboards: nested.opensearch_dashboards(),
                 lambda_executor: nested.lambda_executor().as_str().to_string(),
                 lambda_strict: nested.lambda_strict(),
-                elasticache_cluster_mode_real: nested.elasticache_cluster_mode_real(),
+                elasticache_cluster_mode_real: manifest.effective_elasticache_cluster_mode_real(),
                 ministack_rds_public_endpoint: nested.ministack_rds_public_endpoint(),
             },
             warnings: record.warnings.clone(),
@@ -290,6 +489,42 @@ pub struct StatusData {
     pub endpoint_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<DatabaseData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis: Option<RedisStatusData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memcached: Option<MemcachedStatusData>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RedisStatusData {
+    pub engine: String,
+    pub engine_version: String,
+    pub node_type: String,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub cluster_mode: bool,
+    pub cluster_endpoints: Vec<String>,
+    pub num_node_groups: u16,
+    pub replicas_per_node_group: u16,
+    pub auth_token_enabled: bool,
+    pub transit_encryption_enabled: bool,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemcachedStatusData {
+    pub engine: String,
+    pub engine_version: String,
+    pub node_type: String,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub num_cache_nodes: u16,
+    pub endpoints: Vec<String>,
+    pub status: String,
+    pub available: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -342,6 +577,37 @@ impl StatusData {
                 status: database.status.clone(),
                 available: database.available,
             }),
+            redis: report.redis.as_ref().map(|redis| RedisStatusData {
+                engine: redis.engine.clone(),
+                engine_version: redis.engine_version.clone(),
+                node_type: redis.node_type.clone(),
+                instance_identifier: redis.instance_identifier.clone(),
+                host: redis.host.clone(),
+                port: redis.port,
+                cluster_mode: redis.cluster_mode,
+                cluster_endpoints: redis.cluster_endpoints.clone(),
+                num_node_groups: redis.num_node_groups,
+                replicas_per_node_group: redis.replicas_per_node_group,
+                auth_token_enabled: redis.auth_token_enabled,
+                transit_encryption_enabled: redis.transit_encryption_enabled,
+                status: redis.status.clone(),
+                available: redis.available,
+            }),
+            memcached: report
+                .memcached
+                .as_ref()
+                .map(|memcached| MemcachedStatusData {
+                    engine: memcached.engine.clone(),
+                    engine_version: memcached.engine_version.clone(),
+                    node_type: memcached.node_type.clone(),
+                    instance_identifier: memcached.instance_identifier.clone(),
+                    host: memcached.host.clone(),
+                    port: memcached.port,
+                    num_cache_nodes: memcached.num_cache_nodes,
+                    endpoints: memcached.endpoints.clone(),
+                    status: memcached.status.clone(),
+                    available: memcached.available,
+                }),
         }
     }
 }
@@ -356,6 +622,10 @@ pub struct DownData {
     pub network_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rds_instance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis_instance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memcached_instance: Option<String>,
 }
 
 impl DownData {
@@ -377,6 +647,14 @@ impl DownData {
                 .database
                 .as_ref()
                 .map(|database| database.instance_identifier.clone()),
+            redis_instance: record
+                .redis
+                .as_ref()
+                .map(|redis| redis.instance_identifier.clone()),
+            memcached_instance: record
+                .memcached
+                .as_ref()
+                .map(|memcached| memcached.instance_identifier.clone()),
         }
     }
 }
@@ -389,6 +667,8 @@ pub struct PruneData {
     pub removed_networks: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_rds_instances: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_cache_instances: Vec<String>,
 }
 
 impl PruneData {
@@ -407,6 +687,7 @@ impl PruneData {
                 .map(|network| network.as_str().to_string())
                 .collect(),
             removed_rds_instances: report.removed_rds_instances.clone(),
+            removed_cache_instances: report.removed_cache_instances.clone(),
         }
     }
 }
@@ -463,6 +744,30 @@ pub fn render_up_human(data: &UpData) -> String {
             postgres.user
         ));
     }
+    if let Some(redis) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.redis.as_ref())
+    {
+        rendered.push_str(&format!(
+            "redis: {} {} {}:{} ({})\n",
+            redis.engine, redis.instance_identifier, redis.host, redis.port, redis.status
+        ));
+    }
+    if let Some(memcached) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.memcached.as_ref())
+    {
+        rendered.push_str(&format!(
+            "memcached: {} {} {}:{} ({})\n",
+            memcached.engine,
+            memcached.instance_identifier,
+            memcached.host,
+            memcached.port,
+            memcached.status
+        ));
+    }
     rendered
 }
 
@@ -494,6 +799,22 @@ pub fn render_status_human(data: &StatusData) -> String {
             database.status
         ));
     }
+    if let Some(redis) = &data.redis {
+        rendered.push_str(&format!(
+            "redis: {} {} {}:{} ({})\n",
+            redis.engine, redis.instance_identifier, redis.host, redis.port, redis.status
+        ));
+    }
+    if let Some(memcached) = &data.memcached {
+        rendered.push_str(&format!(
+            "memcached: {} {} {}:{} ({})\n",
+            memcached.engine,
+            memcached.instance_identifier,
+            memcached.host,
+            memcached.port,
+            memcached.status
+        ));
+    }
     rendered
 }
 
@@ -508,6 +829,12 @@ pub fn render_down_human(data: &DownData) -> String {
     );
     if let Some(rds_instance) = &data.rds_instance {
         rendered.push_str(&format!("rds_instance: {rds_instance}\n"));
+    }
+    if let Some(redis_instance) = &data.redis_instance {
+        rendered.push_str(&format!("redis_instance: {redis_instance}\n"));
+    }
+    if let Some(memcached_instance) = &data.memcached_instance {
+        rendered.push_str(&format!("memcached_instance: {memcached_instance}\n"));
     }
     rendered
 }
@@ -532,6 +859,12 @@ pub fn render_prune_human(data: &PruneData) -> String {
         rendered.push_str(&format!(
             "removed_rds_instances: {}\n",
             data.removed_rds_instances.join(", ")
+        ));
+    }
+    if !data.removed_cache_instances.is_empty() {
+        rendered.push_str(&format!(
+            "removed_cache_instances: {}\n",
+            data.removed_cache_instances.join(", ")
         ));
     }
     rendered

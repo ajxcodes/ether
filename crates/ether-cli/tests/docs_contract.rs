@@ -335,3 +335,43 @@ fn readme_documents_rds_postgres_mysql_pgvector_and_redaction() {
         assert!(readme.contains(token), "README.md must contain {token:?}");
     }
 }
+
+#[test]
+fn readme_documents_elasticache_redis_valkey_memcached_and_redaction() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "[services.redis]",
+        "[services.memcached]",
+        "valkey",
+        "memcached",
+        "node_type",
+        "cache.t3.micro",
+        "engine_version",
+        "auth_token",
+        "transit_encryption_enabled",
+        "cluster_mode",
+        "num_node_groups",
+        "replicas_per_node_group",
+        "num_cache_nodes",
+        "REDIS_URL",
+        "REDIS_HOST",
+        "REDIS_PORT",
+        "REDIS_PASSWORD",
+        "REDIS_TLS",
+        "MEMCACHED_SERVERS",
+        "MEMCACHED_HOST",
+        "MEMCACHED_PORT",
+        "CreateCacheCluster",
+        "DescribeCacheClusters",
+        "DeleteCacheCluster",
+        "CreateReplicationGroup",
+        "DescribeReplicationGroups",
+        "DeleteReplicationGroup",
+        "ELASTICACHE_BASE_PORT",
+        "ELASTICACHE_CLUSTER_MODE_REAL",
+        "removed_cache_instances",
+        "<redacted>",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+}

@@ -17,12 +17,14 @@ BIN="$REPO_ROOT/target/debug/ether"
 SANDBOX="$(mktemp -d)"
 PG_SANDBOX=""
 PGVECTOR_SANDBOX=""
+CACHE_SANDBOX=""
 
 cleanup() {
   status=$?
   set +e
-  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX"; do
+  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX"; do
     if [ -n "$sandbox_dir" ] && [ -d "$sandbox_dir" ] && [ -x "$BIN" ]; then
+      (cd "$sandbox_dir" && "$BIN" down --json >/dev/null 2>&1)
       (cd "$sandbox_dir" && "$BIN" prune --all --json >/dev/null 2>&1)
     fi
   done
@@ -32,6 +34,9 @@ cleanup() {
   fi
   if [ -n "$PGVECTOR_SANDBOX" ]; then
     rm -rf "$PGVECTOR_SANDBOX"
+  fi
+  if [ -n "$CACHE_SANDBOX" ]; then
+    rm -rf "$CACHE_SANDBOX"
   fi
   if command -v docker >/dev/null 2>&1; then
     local container_names=""
@@ -44,6 +49,10 @@ cleanup() {
     fi
     if grep -Eq 'ether-.*-postgres' <<<"$container_names"; then
       echo "orphaned ether RDS containers remain" >&2
+      status=1
+    fi
+    if grep -Eq 'ministack-elasticache|ether-.*-(redis|memcached)' <<<"$container_names"; then
+      echo "orphaned ether ElastiCache containers remain" >&2
       status=1
     fi
     if grep -q '^ether-net-' <<<"$network_names"; then
@@ -501,5 +510,140 @@ PY
     exit 1
   fi
 fi
+
+echo "==> ElastiCache Redis and Memcached provision, smoke, status, down, and prune"
+CACHE_SANDBOX="$(mktemp -d)"
+cd "$CACHE_SANDBOX"
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "defaultcache"
+startup_timeout_ms = 60000
+
+[cloud.ministack]
+port = 4566
+elasticache_base_port = 16539
+
+[services.redis]
+enabled = true
+
+[services.memcached]
+enabled = true
+TOML
+run_capture cache-up up.json timeout 180 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+assert data["status"] == "RUNNING", data
+redis = data["services"]["redis"]
+memcached = data["services"]["memcached"]
+assert redis["engine"] == "redis", redis
+assert redis["instance_identifier"] == "ether-defaultcache-redis", redis
+assert redis["host"] == "127.0.0.1" and redis["port"] == 16539, redis
+assert redis["cluster_mode"] is False and redis["cluster_endpoints"] == [], redis
+assert redis["status"] == "available" and redis["available"] is True, redis
+assert memcached["engine"] == "memcached", memcached
+assert memcached["instance_identifier"] == "ether-defaultcache-memcached", memcached
+assert memcached["host"] == "127.0.0.1" and memcached["port"] == 16540, memcached
+assert memcached["endpoints"] == ["127.0.0.1:16540"], memcached
+assert memcached["status"] == "available" and memcached["available"] is True, memcached
+env = data["env"]
+assert env["REDIS_URL"] == "redis://127.0.0.1:16539/0", env
+assert env["REDIS_HOST"] == "127.0.0.1" and env["REDIS_PORT"] == "16539", env
+assert env["MEMCACHED_SERVERS"] == "127.0.0.1:16540", env
+assert env["MEMCACHED_HOST"] == "127.0.0.1" and env["MEMCACHED_PORT"] == "16540", env
+keys = list(env.keys())
+expected_tail = [
+    "REDIS_URL", "REDIS_HOST", "REDIS_PORT",
+    "MEMCACHED_SERVERS", "MEMCACHED_HOST", "MEMCACHED_PORT",
+]
+assert keys[-len(expected_tail):] == expected_tail, keys
+PY
+python3 - "$CACHE_SANDBOX/.ether/sandboxes/defaultcache.json" <<'PY'
+import json, sys
+
+checkpoint = json.load(open(sys.argv[1], encoding="utf-8"))
+assert checkpoint["redis"]["instance_identifier"] == "ether-defaultcache-redis", checkpoint
+assert checkpoint["memcached"]["instance_identifier"] == "ether-defaultcache-memcached", checkpoint
+PY
+docker inspect ether-sandbox-defaultcache-ministack > inspect-cache.json
+python3 - inspect-cache.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+for expected in [
+    "DOCKER_NETWORK=ether-net-defaultcache",
+    "ELASTICACHE_BASE_PORT=16539",
+    "ELASTICACHE_CLUSTER_MODE_REAL=0",
+]:
+    assert expected in env, (expected, sorted(env))
+assert any(item.startswith("SERVICES=") and "elasticache" in item for item in env), sorted(env)
+PY
+run_capture cache-redis redis.out python3 "$REPO_ROOT/scripts/redis-smoke.py" \
+  --host 127.0.0.1 --port 16539 --key ether:smoke --value ok
+grep -q '^ok$' redis.out
+run_capture cache-memcached memcached.out python3 "$REPO_ROOT/scripts/memcached-smoke.py" \
+  --host 127.0.0.1 --port 16540 --key ether:smoke --value ok
+grep -q '^ok$' memcached.out
+run_capture cache-status status.json "$BIN" status --json
+python3 - status.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "status", resp
+assert resp["data"]["redis"]["instance_identifier"] == "ether-defaultcache-redis", resp["data"]
+assert resp["data"]["redis"]["status"] == "available", resp["data"]
+assert resp["data"]["memcached"]["instance_identifier"] == "ether-defaultcache-memcached", resp["data"]
+assert resp["data"]["memcached"]["status"] == "available", resp["data"]
+PY
+run_capture cache-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["status"] == "STOPPED", resp["data"]
+assert resp["data"]["redis_instance"] == "ether-defaultcache-redis", resp["data"]
+assert resp["data"]["memcached_instance"] == "ether-defaultcache-memcached", resp["data"]
+PY
+run_capture cache-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "defaultcache" in resp["data"]["removed_sandboxes"], resp["data"]
+removed = set(resp["data"]["removed_cache_instances"])
+assert {"ether-defaultcache-redis", "ether-defaultcache-memcached"} <= removed, resp["data"]
+PY
+if docker ps -a --format '{{.Names}}' | grep -Eq 'ether-sandbox-defaultcache|ministack-elasticache.*defaultcache|ether-defaultcache-(redis|memcached)'; then
+  echo "orphaned cache smoke container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -Eq '^ether-net-defaultcache$'; then
+  echo "orphaned cache smoke network remains" >&2
+  exit 1
+fi
+python3 - <<'PY'
+import socket
+import time
+
+for port in (16539, 16540):
+    for _ in range(20):
+        sock = socket.socket()
+        sock.settimeout(1)
+        try:
+            sock.connect(("127.0.0.1", port))
+        except OSError:
+            break
+        finally:
+            sock.close()
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"cache host port {port} is still accepting connections")
+PY
 
 echo "Container smoke passed"

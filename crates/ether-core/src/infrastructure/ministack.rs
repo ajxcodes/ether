@@ -4,7 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::{
-    DatabaseEngine, EtherError, ExecuteSqlRequest, RdsInstance, RdsProvisionRequest,
+    CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest, DatabaseEngine, EtherError,
+    ExecuteSqlRequest, RdsInstance, RdsProvisionRequest,
 };
 use crate::infrastructure::socket::decode_response;
 use crate::ports::CloudProvisioner;
@@ -124,6 +125,7 @@ fn exchange_with_timeout(
 }
 
 const RDS_API_VERSION: &str = "2014-10-31";
+const ELASTICACHE_API_VERSION: &str = "2015-02-02";
 
 fn form_encode_component(value: &str) -> String {
     let mut encoded = String::new();
@@ -170,6 +172,31 @@ fn rds_call(
         RDS_REQUEST_TIMEOUT,
     )
     .map_err(|error| EtherError::Runtime(format!("ministack RDS {action} request failed: {error}")))
+}
+
+fn cache_call(
+    endpoint_url: &str,
+    action: &str,
+    params: &[(&str, &str)],
+) -> Result<HttpResponse, EtherError> {
+    let mut all_params: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 2);
+    all_params.push(("Action", action));
+    all_params.push(("Version", ELASTICACHE_API_VERSION));
+    all_params.extend_from_slice(params);
+    let body = form_encode_pairs(&all_params);
+    exchange_with_timeout(
+        endpoint_url,
+        "POST",
+        "/",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        body.as_bytes(),
+        RDS_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| {
+        EtherError::Runtime(format!(
+            "ministack ElastiCache {action} request failed: {error}"
+        ))
+    })
 }
 
 fn xml_unescape(value: &str) -> String {
@@ -264,6 +291,292 @@ fn is_rds_not_found(body: &str) -> bool {
     parse_rds_error(body)
         .map(|(code, _)| code == "DBInstanceNotFound" || code == "DBInstanceNotFoundFault")
         .unwrap_or(false)
+}
+
+fn cache_failure(action: &str, status: u16, body: &str, secret: Option<&str>) -> EtherError {
+    let (code, message) = parse_rds_error(body).unwrap_or_default();
+    let detail = match (code.is_empty(), message.is_empty()) {
+        (true, true) => format!("HTTP {status}"),
+        (false, true) => format!("HTTP {status} ({code})"),
+        (true, false) => format!("HTTP {status}: {message}"),
+        (false, false) => format!("HTTP {status} ({code}): {message}"),
+    };
+    let rendered = format!("ministack ElastiCache {action} failed: {detail}");
+    let secrets: Vec<&str> = secret.into_iter().collect();
+    EtherError::Runtime(redact_many(&rendered, &secrets))
+}
+
+fn cache_error_code(body: &str) -> Option<String> {
+    parse_rds_error(body).map(|(code, _)| code)
+}
+
+fn is_cache_cluster_not_found(body: &str) -> bool {
+    matches!(
+        cache_error_code(body).as_deref(),
+        Some("CacheClusterNotFound" | "CacheClusterNotFoundFault")
+    )
+}
+
+fn is_replication_group_not_found(body: &str) -> bool {
+    matches!(
+        cache_error_code(body).as_deref(),
+        Some("ReplicationGroupNotFound" | "ReplicationGroupNotFoundFault")
+    )
+}
+
+fn is_cache_cluster_already_exists(body: &str) -> bool {
+    matches!(
+        cache_error_code(body).as_deref(),
+        Some("CacheClusterAlreadyExists" | "CacheClusterAlreadyExistsFault")
+    )
+}
+
+fn is_replication_group_already_exists(body: &str) -> bool {
+    matches!(
+        cache_error_code(body).as_deref(),
+        Some("ReplicationGroupAlreadyExists" | "ReplicationGroupAlreadyExistsFault")
+    )
+}
+
+fn bool_tag(block: &str, tag: &str) -> bool {
+    extract_tag(block, tag)
+        .map(|value| value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn optional_bool_tag(block: &str, tag: &str) -> Option<bool> {
+    extract_tag(block, tag).map(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn parse_cache_endpoint_xml(block: &str) -> CacheEndpoint {
+    let host = extract_tag(block, "Address")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let port = extract_tag(block, "Port")
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    CacheEndpoint::new(host, port)
+}
+
+fn parse_cache_engine(engine_raw: &str, identifier: &str) -> Result<CacheEngine, EtherError> {
+    CacheEngine::parse(engine_raw.trim()).map_err(|_| {
+        EtherError::Runtime(format!(
+            "ministack ElastiCache returned unsupported engine {engine_raw:?} for instance {identifier}"
+        ))
+    })
+}
+
+fn parse_cache_cluster(block: &str) -> Result<CacheInstance, EtherError> {
+    let identifier = extract_tag(block, "CacheClusterId").unwrap_or_default();
+    let engine_raw = extract_tag(block, "Engine").unwrap_or_default();
+    let engine = parse_cache_engine(&engine_raw, &identifier)?;
+    let mut endpoints: Vec<CacheEndpoint> = Vec::new();
+    for node in extract_tag_blocks(block, "CacheNode") {
+        if let Some(endpoint_block) = extract_tag(&node, "Endpoint") {
+            endpoints.push(parse_cache_endpoint_xml(&endpoint_block));
+        }
+    }
+    if endpoints.is_empty() {
+        if let Some(endpoint_block) = extract_tag(block, "Endpoint") {
+            endpoints.push(parse_cache_endpoint_xml(&endpoint_block));
+        }
+    }
+    Ok(CacheInstance {
+        instance_identifier: identifier,
+        engine,
+        engine_version: extract_tag(block, "EngineVersion").unwrap_or_default(),
+        node_type: extract_tag(block, "CacheNodeType").unwrap_or_default(),
+        status: extract_tag(block, "CacheClusterStatus").unwrap_or_default(),
+        auth_token_enabled: bool_tag(block, "AuthTokenEnabled"),
+        transit_encryption_enabled: bool_tag(block, "TransitEncryptionEnabled"),
+        cluster_mode: false,
+        endpoints,
+        configuration_endpoint: None,
+        arn: extract_tag(block, "ARN").filter(|value| !value.is_empty()),
+        num_node_groups: 1,
+        replicas_per_node_group: 0,
+        num_cache_nodes: extract_tag(block, "NumCacheNodes")
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .unwrap_or(0),
+    })
+}
+
+fn parse_replication_group(block: &str) -> Result<CacheInstance, EtherError> {
+    let identifier = extract_tag(block, "ReplicationGroupId").unwrap_or_default();
+    let engine_raw = extract_tag(block, "Engine").unwrap_or_default();
+    let engine = parse_cache_engine(&engine_raw, &identifier)?;
+    let endpoints: Vec<CacheEndpoint> = extract_tag_blocks(block, "NodeGroup")
+        .iter()
+        .filter_map(|node_group| extract_tag(node_group, "PrimaryEndpoint"))
+        .map(|endpoint_block| parse_cache_endpoint_xml(&endpoint_block))
+        .collect();
+    let configuration_endpoint = extract_tag(block, "ConfigurationEndpoint")
+        .map(|endpoint_block| parse_cache_endpoint_xml(&endpoint_block));
+    let cluster_mode =
+        match extract_tag(block, "ClusterMode").map(|value| value.trim().to_ascii_lowercase()) {
+            Some(value) if value == "enabled" || value == "true" => true,
+            Some(value) if value == "disabled" || value == "false" => false,
+            _ => optional_bool_tag(block, "ClusterEnabled").unwrap_or(true),
+        };
+    let num_node_groups = extract_tag(block, "NumNodeGroups")
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(endpoints.len() as u16);
+    let replicas_per_node_group = extract_tag(block, "ReplicasPerNodeGroup")
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(CacheInstance {
+        instance_identifier: identifier,
+        engine,
+        engine_version: extract_tag(block, "EngineVersion").unwrap_or_default(),
+        node_type: extract_tag(block, "CacheNodeType").unwrap_or_default(),
+        status: extract_tag(block, "Status").unwrap_or_default(),
+        auth_token_enabled: bool_tag(block, "AuthTokenEnabled"),
+        transit_encryption_enabled: bool_tag(block, "TransitEncryptionEnabled"),
+        cluster_mode,
+        endpoints,
+        configuration_endpoint,
+        arn: extract_tag(block, "ARN").filter(|value| !value.is_empty()),
+        num_node_groups,
+        replicas_per_node_group,
+        num_cache_nodes: 0,
+    })
+}
+
+fn parse_cache_clusters(body: &str) -> Result<Vec<CacheInstance>, EtherError> {
+    extract_tag_blocks(body, "CacheCluster")
+        .iter()
+        .map(|block| parse_cache_cluster(block))
+        .collect()
+}
+
+fn parse_replication_groups(body: &str) -> Result<Vec<CacheInstance>, EtherError> {
+    extract_tag_blocks(body, "ReplicationGroup")
+        .iter()
+        .map(|block| parse_replication_group(block))
+        .collect()
+}
+
+fn pending_cache_instance(request: &CacheProvisionRequest) -> CacheInstance {
+    CacheInstance {
+        instance_identifier: request.instance_identifier.clone(),
+        engine: request.engine,
+        engine_version: request.engine_version.clone(),
+        node_type: request.node_type.clone(),
+        status: "creating".to_string(),
+        auth_token_enabled: request.auth_token.is_some(),
+        transit_encryption_enabled: request.transit_encryption_enabled,
+        cluster_mode: request.cluster_mode,
+        endpoints: Vec::new(),
+        configuration_endpoint: None,
+        arn: None,
+        num_node_groups: if request.cluster_mode {
+            request.num_node_groups
+        } else {
+            1
+        },
+        replicas_per_node_group: if request.cluster_mode {
+            request.replicas_per_node_group
+        } else {
+            0
+        },
+        num_cache_nodes: request.num_cache_nodes,
+    }
+}
+
+fn cache_endpoint_present(endpoint: &CacheEndpoint) -> bool {
+    !endpoint.host.trim().is_empty() && endpoint.port > 0
+}
+
+fn cache_required_endpoints_present(
+    instance: &CacheInstance,
+    request: &CacheProvisionRequest,
+) -> bool {
+    if request.cluster_mode {
+        instance
+            .configuration_endpoint
+            .as_ref()
+            .is_some_and(cache_endpoint_present)
+            && instance.endpoints.iter().any(cache_endpoint_present)
+    } else {
+        instance.endpoints.iter().any(cache_endpoint_present)
+    }
+}
+
+fn evaluate_cache_wait(
+    described: Option<CacheInstance>,
+    request: &CacheProvisionRequest,
+) -> Result<(Option<CacheInstance>, String), EtherError> {
+    match described {
+        Some(instance) => {
+            let status = instance.status.clone();
+            let lower = status.to_ascii_lowercase();
+            if matches!(lower.as_str(), "failed" | "create-failed" | "deleting") {
+                return Err(EtherError::Runtime(format!(
+                    "ElastiCache instance {} entered status {status}",
+                    request.instance_identifier
+                )));
+            }
+            if lower == "available" && cache_required_endpoints_present(&instance, request) {
+                Ok((Some(instance), status))
+            } else {
+                Ok((None, status))
+            }
+        }
+        None => Ok((None, "missing".to_string())),
+    }
+}
+
+fn describe_cache_cluster_direct(
+    endpoint_url: &str,
+    identifier: &str,
+) -> Result<Option<CacheInstance>, EtherError> {
+    let response = cache_call(
+        endpoint_url,
+        "DescribeCacheClusters",
+        &[("CacheClusterId", identifier)],
+    )?;
+    if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+        let instances = parse_cache_clusters(&response.body)?;
+        return Ok(instances
+            .into_iter()
+            .find(|instance| instance.instance_identifier == identifier));
+    }
+    if is_cache_cluster_not_found(&response.body) {
+        return Ok(None);
+    }
+    Err(cache_failure(
+        "DescribeCacheClusters",
+        response.status,
+        &response.body,
+        None,
+    ))
+}
+
+fn describe_replication_group_direct(
+    endpoint_url: &str,
+    identifier: &str,
+) -> Result<Option<CacheInstance>, EtherError> {
+    let response = cache_call(
+        endpoint_url,
+        "DescribeReplicationGroups",
+        &[("ReplicationGroupId", identifier)],
+    )?;
+    if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+        let groups = parse_replication_groups(&response.body)?;
+        return Ok(groups
+            .into_iter()
+            .find(|group| group.instance_identifier == identifier));
+    }
+    if is_replication_group_not_found(&response.body) {
+        return Ok(None);
+    }
+    Err(cache_failure(
+        "DescribeReplicationGroups",
+        response.status,
+        &response.body,
+        None,
+    ))
 }
 
 fn parse_db_instance(block: &str) -> Result<RdsInstance, EtherError> {
@@ -907,6 +1220,225 @@ impl CloudProvisioner for HttpMinistackClient {
         );
         result
     }
+
+    fn ensure_cache_instance(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        if request.cluster_mode {
+            if let Some(existing) =
+                describe_replication_group_direct(endpoint_url, &request.instance_identifier)?
+            {
+                return Ok(existing);
+            }
+            let description = format!("ether {}", request.instance_identifier);
+            let num_node_groups = request.num_node_groups.to_string();
+            let replicas = request.replicas_per_node_group.to_string();
+            let transit = if request.transit_encryption_enabled {
+                "true"
+            } else {
+                "false"
+            };
+            let mut params: Vec<(&str, &str)> = vec![
+                ("ReplicationGroupId", request.instance_identifier.as_str()),
+                ("ReplicationGroupDescription", description.as_str()),
+                ("Engine", request.engine.as_str()),
+                ("EngineVersion", request.engine_version.as_str()),
+                ("CacheNodeType", request.node_type.as_str()),
+                ("NumNodeGroups", num_node_groups.as_str()),
+                ("ReplicasPerNodeGroup", replicas.as_str()),
+                ("TransitEncryptionEnabled", transit),
+            ];
+            if request.transit_encryption_enabled {
+                params.push(("TransitEncryptionMode", "required"));
+            }
+            if let Some(token) = request.auth_token.as_deref() {
+                params.push(("AuthToken", token));
+            }
+            let response = cache_call(endpoint_url, "CreateReplicationGroup", &params)?;
+            if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+                let groups = parse_replication_groups(&response.body)?;
+                if let Some(group) = groups
+                    .into_iter()
+                    .find(|group| group.instance_identifier == request.instance_identifier)
+                {
+                    return Ok(group);
+                }
+                return Ok(pending_cache_instance(request));
+            }
+            if is_replication_group_already_exists(&response.body) {
+                if let Some(existing) =
+                    describe_replication_group_direct(endpoint_url, &request.instance_identifier)?
+                {
+                    return Ok(existing);
+                }
+            }
+            return Err(cache_failure(
+                "CreateReplicationGroup",
+                response.status,
+                &response.body,
+                request.auth_token.as_deref(),
+            ));
+        }
+
+        if let Some(existing) =
+            describe_cache_cluster_direct(endpoint_url, &request.instance_identifier)?
+        {
+            return Ok(existing);
+        }
+        let port = request.port.to_string();
+        let num_cache_nodes = request.num_cache_nodes.to_string();
+        let transit = if request.transit_encryption_enabled {
+            "true"
+        } else {
+            "false"
+        };
+        let mut params: Vec<(&str, &str)> = vec![
+            ("CacheClusterId", request.instance_identifier.as_str()),
+            ("Engine", request.engine.as_str()),
+            ("EngineVersion", request.engine_version.as_str()),
+            ("CacheNodeType", request.node_type.as_str()),
+            ("NumCacheNodes", num_cache_nodes.as_str()),
+            ("Port", port.as_str()),
+            ("TransitEncryptionEnabled", transit),
+        ];
+        if let Some(token) = request.auth_token.as_deref() {
+            params.push(("AuthToken", token));
+        }
+        let response = cache_call(endpoint_url, "CreateCacheCluster", &params)?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            let clusters = parse_cache_clusters(&response.body)?;
+            if let Some(cluster) = clusters
+                .into_iter()
+                .find(|cluster| cluster.instance_identifier == request.instance_identifier)
+            {
+                return Ok(cluster);
+            }
+            return Ok(pending_cache_instance(request));
+        }
+        if is_cache_cluster_already_exists(&response.body) {
+            if let Some(existing) =
+                describe_cache_cluster_direct(endpoint_url, &request.instance_identifier)?
+            {
+                return Ok(existing);
+            }
+        }
+        Err(cache_failure(
+            "CreateCacheCluster",
+            response.status,
+            &response.body,
+            request.auth_token.as_deref(),
+        ))
+    }
+
+    fn wait_until_cache_available(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        let start = Instant::now();
+        let identifier = &request.instance_identifier;
+        for delay in backoff_delays_until_timeout(request.timeout_ms) {
+            let described = if request.cluster_mode {
+                describe_replication_group_direct(endpoint_url, identifier)?
+            } else {
+                describe_cache_cluster_direct(endpoint_url, identifier)?
+            };
+            let (ready, _status) = evaluate_cache_wait(described, request)?;
+            if let Some(instance) = ready {
+                return Ok(instance);
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= request.timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(request.timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        let described = if request.cluster_mode {
+            describe_replication_group_direct(endpoint_url, identifier)?
+        } else {
+            describe_cache_cluster_direct(endpoint_url, identifier)?
+        };
+        let (ready, status) = evaluate_cache_wait(described, request)?;
+        if let Some(instance) = ready {
+            return Ok(instance);
+        }
+        Err(EtherError::Runtime(format!(
+            "ElastiCache instance {identifier} did not become available within {}ms (last status: {status})",
+            request.timeout_ms
+        )))
+    }
+
+    fn describe_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<Option<CacheInstance>, EtherError> {
+        let response = cache_call(
+            endpoint_url,
+            "DescribeCacheClusters",
+            &[("CacheClusterId", identifier)],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            let clusters = parse_cache_clusters(&response.body)?;
+            return Ok(clusters
+                .into_iter()
+                .find(|cluster| cluster.instance_identifier == identifier));
+        }
+        if is_cache_cluster_not_found(&response.body) {
+            return describe_replication_group_direct(endpoint_url, identifier);
+        }
+        Err(cache_failure(
+            "DescribeCacheClusters",
+            response.status,
+            &response.body,
+            None,
+        ))
+    }
+
+    fn delete_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<bool, EtherError> {
+        let response = cache_call(
+            endpoint_url,
+            "DeleteCacheCluster",
+            &[("CacheClusterId", identifier)],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            return Ok(true);
+        }
+        if is_cache_cluster_not_found(&response.body) {
+            let response = cache_call(
+                endpoint_url,
+                "DeleteReplicationGroup",
+                &[("ReplicationGroupId", identifier)],
+            )?;
+            if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+                return Ok(true);
+            }
+            if is_replication_group_not_found(&response.body) {
+                return Ok(false);
+            }
+            return Err(cache_failure(
+                "DeleteReplicationGroup",
+                response.status,
+                &response.body,
+                None,
+            ));
+        }
+        Err(cache_failure(
+            "DeleteCacheCluster",
+            response.status,
+            &response.body,
+            None,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1508,5 +2040,534 @@ mod tests {
         assert!(message.contains("InternalFailure"), "{message}");
         assert!(message.contains("500"), "{message}");
         assert!(!message.contains("super-secret"), "{message}");
+    }
+
+    fn cache_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>"
+        )
+    }
+
+    fn cache_cluster_xml(
+        identifier: &str,
+        engine: &str,
+        status: &str,
+        endpoint: Option<(&str, u16)>,
+        num_nodes: u16,
+    ) -> String {
+        let nodes = match endpoint {
+            Some((address, port)) => format!(
+                "<CacheNode><Endpoint><Address>{address}</Address><Port>{port}</Port></Endpoint></CacheNode>"
+            ),
+            None => String::new(),
+        };
+        format!(
+            "<CacheCluster><CacheClusterId>{identifier}</CacheClusterId><CacheClusterStatus>{status}</CacheClusterStatus><Engine>{engine}</Engine><EngineVersion>7.0.12</EngineVersion><CacheNodeType>cache.t3.micro</CacheNodeType><NumCacheNodes>{num_nodes}</NumCacheNodes><ARN>arn:aws:elasticache:us-east-1:000000000000:cluster:{identifier}</ARN><TransitEncryptionEnabled>false</TransitEncryptionEnabled><CacheNodes>{nodes}</CacheNodes></CacheCluster>"
+        )
+    }
+
+    fn describe_cache_clusters_response(cluster_xml: &str) -> String {
+        format!(
+            "<DescribeCacheClustersResponse><DescribeCacheClustersResult><CacheClusters>{cluster_xml}</CacheClusters></DescribeCacheClustersResult></DescribeCacheClustersResponse>"
+        )
+    }
+
+    fn replication_group_xml(identifier: &str, engine: &str, status: &str) -> String {
+        format!(
+            "<ReplicationGroup><ReplicationGroupId>{identifier}</ReplicationGroupId><Status>{status}</Status><Engine>{engine}</Engine><EngineVersion>8.0</EngineVersion><CacheNodeType>cache.t3.micro</CacheNodeType><ClusterEnabled>true</ClusterEnabled><ClusterMode>enabled</ClusterMode><AuthTokenEnabled>true</AuthTokenEnabled><TransitEncryptionEnabled>true</TransitEncryptionEnabled><ARN>arn:aws:elasticache:us-east-1:000000000000:replicationgroup:{identifier}</ARN><ConfigurationEndpoint><Address>172.18.0.10</Address><Port>6379</Port></ConfigurationEndpoint><NodeGroups><NodeGroup><PrimaryEndpoint><Address>172.18.0.11</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup><NodeGroup><PrimaryEndpoint><Address>172.18.0.12</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup><NodeGroup><PrimaryEndpoint><Address>172.18.0.13</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup></NodeGroups></ReplicationGroup>"
+        )
+    }
+
+    fn describe_replication_groups_response(group_xml: &str) -> String {
+        format!(
+            "<DescribeReplicationGroupsResponse><DescribeReplicationGroupsResult><ReplicationGroups>{group_xml}</ReplicationGroups></DescribeReplicationGroupsResult></DescribeReplicationGroupsResponse>"
+        )
+    }
+
+    fn standalone_cache_request(
+        engine: CacheEngine,
+        identifier: &str,
+        port: u16,
+    ) -> CacheProvisionRequest {
+        CacheProvisionRequest {
+            service: engine.service_name().to_string(),
+            instance_identifier: identifier.to_string(),
+            engine,
+            engine_version: engine.default_engine_version().to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            port,
+            auth_token: None,
+            local_dummy_credentials: true,
+            transit_encryption_enabled: false,
+            cluster_mode: false,
+            num_node_groups: 1,
+            replicas_per_node_group: 0,
+            num_cache_nodes: 1,
+            elasticache_base_port: 16379,
+            fallback_host_port: 16379,
+            timeout_ms: 200,
+        }
+    }
+
+    #[test]
+    fn ministack_elasticache_ensure_creates_describes_waits_and_is_idempotent() {
+        let description_calls = Arc::new(AtomicUsize::new(0));
+        let description_counter = description_calls.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeCacheClusters") {
+                let count = description_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    return (400, cache_error_xml("CacheClusterNotFound", "not found"));
+                }
+                return (
+                    200,
+                    describe_cache_clusters_response(&cache_cluster_xml(
+                        "ether-sbx-1-redis",
+                        "redis",
+                        "available",
+                        Some(("cache-internal", 6379)),
+                        1,
+                    )),
+                );
+            }
+            if request.body.contains("Action=CreateCacheCluster") {
+                return (
+                    200,
+                    format!(
+                        "<CreateCacheClusterResponse><CreateCacheClusterResult>{}</CreateCacheClusterResult></CreateCacheClusterResponse>",
+                        cache_cluster_xml(
+                            "ether-sbx-1-redis",
+                            "redis",
+                            "creating",
+                            None,
+                            1
+                        )
+                    ),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let request = standalone_cache_request(CacheEngine::Redis, "ether-sbx-1-redis", 6379);
+
+        let created = client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect("ensure creates");
+        assert_eq!(created.instance_identifier, "ether-sbx-1-redis");
+        let available = client
+            .wait_until_cache_available(&endpoint, &request)
+            .expect("wait available");
+        assert_eq!(available.status, "available");
+        assert_eq!(
+            available
+                .resolve_endpoints(&request, &[])
+                .expect("resolve")
+                .primary,
+            CacheEndpoint::new("127.0.0.1", 16379)
+        );
+        let existing = client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect("ensure idempotent");
+        assert_eq!(existing.status, "available");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        let bodies: Vec<&str> = recorded
+            .iter()
+            .map(|request| request.body.as_str())
+            .collect();
+        assert!(
+            bodies[0].contains("Action=DescribeCacheClusters"),
+            "{bodies:?}"
+        );
+        let creates: Vec<&&str> = bodies
+            .iter()
+            .filter(|body| body.contains("Action=CreateCacheCluster"))
+            .collect();
+        assert_eq!(creates.len(), 1, "{bodies:?}");
+        for token in [
+            "Action=CreateCacheCluster",
+            "CacheClusterId=ether-sbx-1-redis",
+            "Engine=redis",
+            "EngineVersion=7.0.12",
+            "CacheNodeType=cache.t3.micro",
+            "NumCacheNodes=1",
+            "Port=6379",
+            "TransitEncryptionEnabled=false",
+        ] {
+            assert!(
+                creates[0].contains(token),
+                "missing {token}: {}",
+                creates[0]
+            );
+        }
+        assert!(!creates[0].contains("AuthToken="), "{}", creates[0]);
+        assert!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("Action=DescribeCacheClusters"))
+                .count()
+                >= 3
+        );
+
+        let (memcached_port, memcached_requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeCacheClusters") {
+                return (400, cache_error_xml("CacheClusterNotFound", "not found"));
+            }
+            if request.body.contains("Action=CreateCacheCluster") {
+                return (
+                    200,
+                    format!(
+                        "<CreateCacheClusterResponse><CreateCacheClusterResult>{}</CreateCacheClusterResult></CreateCacheClusterResponse>",
+                        cache_cluster_xml(
+                            "ether-sbx-1-memcached",
+                            "memcached",
+                            "creating",
+                            None,
+                            2
+                        )
+                    ),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let mut memcached_request =
+            standalone_cache_request(CacheEngine::Memcached, "ether-sbx-1-memcached", 11211);
+        memcached_request.num_cache_nodes = 2;
+        client
+            .ensure_cache_instance(
+                &format!("http://localhost:{memcached_port}"),
+                &memcached_request,
+            )
+            .expect("memcached create");
+        let recorded = memcached_requests.lock().expect("requests").clone();
+        let create = recorded
+            .iter()
+            .find(|request| request.body.contains("Action=CreateCacheCluster"))
+            .expect("memcached create body");
+        for token in ["Engine=memcached", "Port=11211", "NumCacheNodes=2"] {
+            assert!(
+                create.body.contains(token),
+                "missing {token}: {}",
+                create.body
+            );
+        }
+        assert!(!create.body.contains("AuthToken="));
+    }
+
+    #[test]
+    fn ministack_elasticache_cluster_mode_uses_replication_group_and_parses_endpoints() {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let describe_counter = describe_calls.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeReplicationGroups") {
+                let count = describe_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    return (
+                        400,
+                        cache_error_xml("ReplicationGroupNotFoundFault", "not found"),
+                    );
+                }
+                return (
+                    200,
+                    describe_replication_groups_response(&replication_group_xml(
+                        "ether-sbx-1-redis",
+                        "valkey",
+                        "available",
+                    )),
+                );
+            }
+            if request.body.contains("Action=CreateReplicationGroup") {
+                return (
+                    200,
+                    format!(
+                        "<CreateReplicationGroupResponse><CreateReplicationGroupResult>{}</CreateReplicationGroupResult></CreateReplicationGroupResponse>",
+                        replication_group_xml("ether-sbx-1-redis", "valkey", "creating")
+                    ),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let mut request = standalone_cache_request(CacheEngine::Valkey, "ether-sbx-1-redis", 6379);
+        request.engine_version = "8.0".to_string();
+        request.cluster_mode = true;
+        request.num_node_groups = 3;
+        request.replicas_per_node_group = 1;
+        request.transit_encryption_enabled = true;
+        request.auth_token = Some("cluster-secret".to_string());
+        request.local_dummy_credentials = false;
+        request.fallback_host_port = 16545;
+
+        client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect("cluster ensure");
+        let available = client
+            .wait_until_cache_available(&endpoint, &request)
+            .expect("cluster available");
+        assert_eq!(available.endpoints.len(), 3);
+        assert_eq!(
+            available.configuration_endpoint,
+            Some(CacheEndpoint::new("172.18.0.10", 6379))
+        );
+        let resolved = available
+            .resolve_endpoints(&request, &[])
+            .expect("cluster resolve");
+        assert_eq!(resolved.primary, CacheEndpoint::new("172.18.0.10", 6379));
+        assert_eq!(
+            resolved
+                .cluster_endpoints
+                .iter()
+                .map(CacheEndpoint::authority)
+                .collect::<Vec<_>>(),
+            vec![
+                "172.18.0.11:6379".to_string(),
+                "172.18.0.12:6379".to_string(),
+                "172.18.0.13:6379".to_string(),
+            ]
+        );
+        client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect("second ensure");
+        let recorded = requests.lock().expect("requests").clone();
+        let bodies: Vec<&str> = recorded
+            .iter()
+            .map(|request| request.body.as_str())
+            .collect();
+        assert!(bodies[0].contains("Action=DescribeReplicationGroups"));
+        let creates: Vec<&&str> = bodies
+            .iter()
+            .filter(|body| body.contains("Action=CreateReplicationGroup"))
+            .collect();
+        assert_eq!(creates.len(), 1, "{bodies:?}");
+        for token in [
+            "Action=CreateReplicationGroup",
+            "ReplicationGroupId=ether-sbx-1-redis",
+            "Engine=valkey",
+            "EngineVersion=8.0",
+            "CacheNodeType=cache.t3.micro",
+            "NumNodeGroups=3",
+            "ReplicasPerNodeGroup=1",
+            "TransitEncryptionEnabled=true",
+            "AuthToken=cluster-secret",
+        ] {
+            assert!(
+                creates[0].contains(token),
+                "missing {token}: {}",
+                creates[0]
+            );
+        }
+    }
+
+    #[test]
+    fn ministack_elasticache_already_exists_falls_back_and_delete_is_idempotent() {
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let describe_counter = describe_calls.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeCacheClusters") {
+                let count = describe_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    return (400, cache_error_xml("CacheClusterNotFound", "not found"));
+                }
+                return (
+                    200,
+                    describe_cache_clusters_response(&cache_cluster_xml(
+                        "ether-sbx-1-redis",
+                        "redis",
+                        "available",
+                        Some(("cache-internal", 6379)),
+                        1,
+                    )),
+                );
+            }
+            if request.body.contains("Action=CreateCacheCluster") {
+                return (
+                    400,
+                    cache_error_xml("CacheClusterAlreadyExists", "already exists"),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let request = standalone_cache_request(CacheEngine::Redis, "ether-sbx-1-redis", 6379);
+        let instance = client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect("already exists falls back");
+        assert_eq!(instance.status, "available");
+        let recorded = requests.lock().expect("requests").clone();
+        let actions: Vec<&str> = recorded
+            .iter()
+            .map(|request| {
+                if request.body.contains("Action=CreateCacheCluster") {
+                    "create"
+                } else {
+                    "describe"
+                }
+            })
+            .collect();
+        assert_eq!(actions, vec!["describe", "create", "describe"]);
+
+        let group_describes = Arc::new(AtomicUsize::new(0));
+        let group_counter = group_describes.clone();
+        let (group_port, _) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeReplicationGroups") {
+                let count = group_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    return (
+                        400,
+                        cache_error_xml("ReplicationGroupNotFoundFault", "not found"),
+                    );
+                }
+                return (
+                    200,
+                    describe_replication_groups_response(&replication_group_xml(
+                        "ether-sbx-1-rg",
+                        "redis",
+                        "available",
+                    )),
+                );
+            }
+            if request.body.contains("Action=CreateReplicationGroup") {
+                return (
+                    400,
+                    cache_error_xml("ReplicationGroupAlreadyExists", "exists"),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let mut cluster_request =
+            standalone_cache_request(CacheEngine::Redis, "ether-sbx-1-rg", 6379);
+        cluster_request.cluster_mode = true;
+        cluster_request.num_node_groups = 3;
+        let group = client
+            .ensure_cache_instance(&format!("http://localhost:{group_port}"), &cluster_request)
+            .expect("replication group fallback");
+        assert_eq!(group.status, "available");
+
+        let (delete_port, delete_requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DeleteCacheCluster") {
+                if request.body.contains("CacheClusterId=cluster-ok") {
+                    return (200, "<DeleteCacheClusterResponse/>".to_string());
+                }
+                return (400, cache_error_xml("CacheClusterNotFound", "not found"));
+            }
+            if request.body.contains("Action=DeleteReplicationGroup") {
+                if request.body.contains("ReplicationGroupId=rg-delete") {
+                    return (200, "<DeleteReplicationGroupResponse/>".to_string());
+                }
+                return (
+                    400,
+                    cache_error_xml("ReplicationGroupNotFoundFault", "not found"),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let delete_endpoint = format!("http://localhost:{delete_port}");
+        assert!(client
+            .delete_cache_instance(&delete_endpoint, "cluster-ok")
+            .expect("cluster delete"));
+        assert!(client
+            .delete_cache_instance(&delete_endpoint, "rg-delete")
+            .expect("replication group delete"));
+        assert!(!client
+            .delete_cache_instance(&delete_endpoint, "both-missing")
+            .expect("absent delete"));
+        let recorded = delete_requests.lock().expect("requests").clone();
+        assert!(recorded
+            .iter()
+            .any(|request| request.body.contains("CacheClusterId=cluster-ok")));
+        assert!(recorded
+            .iter()
+            .any(|request| request.body.contains("ReplicationGroupId=rg-delete")));
+    }
+
+    #[test]
+    fn ministack_elasticache_errors_do_not_echo_auth_token() {
+        let token = "super-secret-token";
+        let (port, _) = spawn_server(move |request, _| {
+            if request.body.contains("Action=DescribeCacheClusters") {
+                if request.body.contains("CacheClusterId=describe-error") {
+                    return (500, cache_error_xml("InternalFailure", "describe failed"));
+                }
+                return (400, cache_error_xml("CacheClusterNotFound", "not found"));
+            }
+            if request.body.contains("Action=DescribeReplicationGroups") {
+                return (
+                    400,
+                    cache_error_xml("ReplicationGroupNotFoundFault", "not found"),
+                );
+            }
+            if request.body.contains("Action=CreateCacheCluster") {
+                return (
+                    400,
+                    cache_error_xml(
+                        "InternalFailure",
+                        "echo AuthToken=super-secret-token and super-secret-token",
+                    ),
+                );
+            }
+            if request.body.contains("Action=CreateReplicationGroup") {
+                return (
+                    400,
+                    cache_error_xml(
+                        "InternalFailure",
+                        "echo AuthToken=super-secret-token and super-secret-token",
+                    ),
+                );
+            }
+            if request.body.contains("Action=DeleteCacheCluster") {
+                return (500, cache_error_xml("InternalFailure", "delete failed"));
+            }
+            (404, "unhandled".to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let mut request = standalone_cache_request(CacheEngine::Redis, "ether-sbx-1-redis", 6379);
+        request.transit_encryption_enabled = true;
+        request.auth_token = Some(token.to_string());
+        request.local_dummy_credentials = false;
+        let error = client
+            .ensure_cache_instance(&endpoint, &request)
+            .expect_err("create fails");
+        let message = error.to_string();
+        assert!(matches!(error, EtherError::Runtime(_)));
+        assert!(message.contains("CreateCacheCluster"), "{message}");
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("InternalFailure"), "{message}");
+        assert!(!message.contains(token), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+
+        let mut cluster_request = request.clone();
+        cluster_request.instance_identifier = "ether-sbx-1-rg".to_string();
+        cluster_request.cluster_mode = true;
+        cluster_request.num_node_groups = 3;
+        let error = client
+            .ensure_cache_instance(&endpoint, &cluster_request)
+            .expect_err("cluster create fails");
+        let message = error.to_string();
+        assert!(matches!(error, EtherError::Runtime(_)));
+        assert!(message.contains("CreateReplicationGroup"), "{message}");
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("InternalFailure"), "{message}");
+        assert!(!message.contains(token), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+
+        let error = client
+            .describe_cache_instance(&endpoint, "describe-error")
+            .expect_err("describe fails");
+        let message = error.to_string();
+        assert!(message.contains("DescribeCacheClusters"), "{message}");
+        assert!(message.contains("500"), "{message}");
+        assert!(message.contains("InternalFailure"), "{message}");
+
+        let error = client
+            .delete_cache_instance(&endpoint, "delete-error")
+            .expect_err("delete fails");
+        let message = error.to_string();
+        assert!(message.contains("DeleteCacheCluster"), "{message}");
+        assert!(message.contains("500"), "{message}");
+        assert!(message.contains("InternalFailure"), "{message}");
     }
 }

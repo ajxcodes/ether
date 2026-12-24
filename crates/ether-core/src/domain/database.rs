@@ -244,11 +244,14 @@ pub fn rds_instance_identifier(
     if let Some(override_id) = override_id {
         return validate_instance_identifier(override_id);
     }
+    Ok(generate_service_instance_identifier(sandbox_id, "postgres"))
+}
 
+pub(crate) fn generate_service_instance_identifier(sandbox_id: &SandboxId, suffix: &str) -> String {
     let normalized = sandbox_id.as_str().to_ascii_lowercase().replace('_', "-");
-    let full = format!("ether-{normalized}-postgres");
+    let full = format!("ether-{normalized}-{suffix}");
     if full.len() <= 63 {
-        return Ok(full);
+        return full;
     }
 
     let hash = fnv1a_32(sandbox_id.as_str().as_bytes());
@@ -256,10 +259,17 @@ pub fn rds_instance_identifier(
     while truncated.ends_with('-') {
         truncated.pop();
     }
-    Ok(format!("{truncated}-{hash:08x}"))
+    format!("{truncated}-{hash:08x}")
 }
 
 pub(crate) fn validate_instance_identifier(raw: &str) -> Result<String, EtherError> {
+    validate_instance_identifier_for(RDS_INSTANCE_IDENTIFIER_FIELD, raw)
+}
+
+pub(crate) fn validate_instance_identifier_for(
+    field: &str,
+    raw: &str,
+) -> Result<String, EtherError> {
     let mut bytes = raw.bytes();
     let valid = match bytes.next() {
         Some(first) if first.is_ascii_lowercase() => {
@@ -271,7 +281,7 @@ pub(crate) fn validate_instance_identifier(raw: &str) -> Result<String, EtherErr
     };
     if !valid {
         return Err(EtherError::InvalidManifest(format!(
-            "{RDS_INSTANCE_IDENTIFIER_FIELD} must match ^[a-z][a-z0-9-]{{0,62}}$ (got {raw:?})"
+            "{field} must match ^[a-z][a-z0-9-]{{0,62}}$ (got {raw:?})"
         )));
     }
     Ok(raw.to_string())

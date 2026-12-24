@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{EtherError, PortBinding, RdsInstanceRecord};
+use super::{CacheInstanceRecord, CacheStatusReport, EtherError, PortBinding, RdsInstanceRecord};
 
 macro_rules! define_managed_label {
     ($key:literal, $value:literal) => {
@@ -145,6 +145,8 @@ pub struct SandboxRecord {
     pub nested_containers: bool,
     pub runtime_socket: Option<String>,
     pub database: Option<RdsInstanceRecord>,
+    pub redis: Option<CacheInstanceRecord>,
+    pub memcached: Option<CacheInstanceRecord>,
 }
 
 impl SandboxRecord {
@@ -167,6 +169,8 @@ impl SandboxRecord {
             nested_containers: false,
             runtime_socket: None,
             database: None,
+            redis: None,
+            memcached: None,
         }
     }
 
@@ -227,6 +231,16 @@ impl SandboxRecord {
         self
     }
 
+    pub fn with_redis(mut self, redis: Option<CacheInstanceRecord>) -> Self {
+        self.redis = redis;
+        self
+    }
+
+    pub fn with_memcached(mut self, memcached: Option<CacheInstanceRecord>) -> Self {
+        self.memcached = memcached;
+        self
+    }
+
     pub fn with_timestamps(
         mut self,
         started_at_unix_secs: Option<u64>,
@@ -258,6 +272,8 @@ pub struct SandboxStatusReport {
     pub ports: Vec<PortBinding>,
     pub endpoint_url: Option<String>,
     pub database: Option<DatabaseStatusReport>,
+    pub redis: Option<CacheStatusReport>,
+    pub memcached: Option<CacheStatusReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

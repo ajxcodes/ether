@@ -12,6 +12,7 @@ pub struct DownUseCase<'a> {
     clock: &'a dyn Clock,
     cloud: Option<&'a dyn CloudProvisioner>,
     db_instance_identifier: Option<String>,
+    cache_instance_identifiers: Vec<String>,
 }
 
 impl<'a> DownUseCase<'a> {
@@ -28,6 +29,7 @@ impl<'a> DownUseCase<'a> {
             clock,
             cloud: None,
             db_instance_identifier: None,
+            cache_instance_identifiers: Vec::new(),
         }
     }
 
@@ -38,6 +40,11 @@ impl<'a> DownUseCase<'a> {
 
     pub fn with_db_instance(mut self, identifier: Option<String>) -> Self {
         self.db_instance_identifier = identifier;
+        self
+    }
+
+    pub fn with_cache_instances(mut self, identifiers: Vec<String>) -> Self {
+        self.cache_instance_identifiers = identifiers;
         self
     }
 
@@ -66,6 +73,20 @@ impl<'a> DownUseCase<'a> {
             .and_then(|record| record.database.as_ref())
             .map(|database| database.instance_identifier.clone())
             .or_else(|| self.db_instance_identifier.clone());
+        let mut cache_identifiers: Vec<String> = Vec::new();
+        if let Some(record) = existing.as_ref() {
+            if let Some(redis) = &record.redis {
+                cache_identifiers.push(redis.instance_identifier.clone());
+            }
+            if let Some(memcached) = &record.memcached {
+                cache_identifiers.push(memcached.instance_identifier.clone());
+            }
+        }
+        for identifier in &self.cache_instance_identifiers {
+            if !cache_identifiers.contains(identifier) {
+                cache_identifiers.push(identifier.clone());
+            }
+        }
 
         if let (Some(cloud), Some(identifier)) = (self.cloud, db_identifier.as_deref()) {
             if let Err(error) = cloud.delete_db_instance(&endpoint, identifier) {
@@ -97,6 +118,40 @@ impl<'a> DownUseCase<'a> {
             }
         }
 
+        if let Some(cloud) = self.cloud {
+            for identifier in &cache_identifiers {
+                if let Err(error) = cloud.delete_cache_instance(&endpoint, identifier) {
+                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                    return Err(error);
+                }
+                if let Some(runtime) = self.runtime {
+                    let statuses = match runtime.list_containers().await {
+                        Ok(statuses) => statuses,
+                        Err(error) => {
+                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                            return Err(error);
+                        }
+                    };
+                    let mut nested_error: Option<EtherError> = None;
+                    for status in statuses {
+                        if status.name.contains(identifier) {
+                            if let Err(error) =
+                                runtime.stop_and_remove_container(&status.name).await
+                            {
+                                if nested_error.is_none() {
+                                    nested_error = Some(error);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(error) = nested_error {
+                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
         if let Some(runtime) = self.runtime {
             if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
                 lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
@@ -114,6 +169,12 @@ impl<'a> DownUseCase<'a> {
         record.mark_stopped(now_secs);
         if let Some(database) = record.database.as_mut() {
             database.mark_deleted();
+        }
+        if let Some(redis) = record.redis.as_mut() {
+            redis.mark_deleted();
+        }
+        if let Some(memcached) = record.memcached.as_mut() {
+            memcached.mark_deleted();
         }
         if record.container_name.is_none() {
             record.container_name = Some(container_name);
@@ -340,6 +401,173 @@ mod tests {
         let recorded_calls = calls.snapshot();
         assert!(
             recorded_calls.contains(&"cloud.delete_db_instance:ether-sbx-1-postgres".to_string())
+        );
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.starts_with("runtime.remove_network")));
+        assert!(!recorded_calls.iter().any(|call| call == "repo.save"));
+        let persisted = repository.load(&id).expect("load").expect("record");
+        assert_eq!(persisted, original);
+    }
+
+    use crate::domain::{CacheEndpoint, CacheEngine, CacheInstanceRecord};
+
+    fn cache_record(
+        service: &str,
+        engine: CacheEngine,
+        identifier: &str,
+        port: u16,
+        status: &str,
+    ) -> CacheInstanceRecord {
+        CacheInstanceRecord {
+            service: service.to_string(),
+            engine,
+            engine_version: engine.default_engine_version().to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            instance_identifier: identifier.to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            endpoints: vec![CacheEndpoint::new("127.0.0.1", port)],
+            cluster_mode: false,
+            cluster_endpoints: Vec::new(),
+            num_node_groups: 1,
+            replicas_per_node_group: 0,
+            num_cache_nodes: 1,
+            auth_token_enabled: false,
+            transit_encryption_enabled: false,
+            status: status.to_string(),
+            nested_container_name: None,
+        }
+    }
+
+    #[test]
+    fn down_deletes_cache_instances_and_marks_records_deleted() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                16379,
+                "available",
+            )))
+            .with_memcached(Some(cache_record(
+                "memcached",
+                CacheEngine::Memcached,
+                "ether-sbx-1-memcached",
+                16380,
+                "available",
+            )));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "nested-redis",
+                "ministack-elasticache-ether-sbx-1-redis",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "nested-memcached",
+                "ministack-elasticache-ether-sbx-1-memcached",
+                true,
+                "running",
+                None,
+            ),
+        ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let stopped = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_cache_instances(vec![
+                    "ether-sbx-1-redis".to_string(),
+                    "ether-sbx-1-memcached".to_string(),
+                ])
+                .execute(&id),
+        )
+        .expect("down succeeds");
+        assert_eq!(
+            calls.snapshot(),
+            vec![
+                "cloud.delete_cache_instance:ether-sbx-1-redis".to_string(),
+                "runtime.list_containers".to_string(),
+                "runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-redis"
+                    .to_string(),
+                "cloud.delete_cache_instance:ether-sbx-1-memcached".to_string(),
+                "runtime.list_containers".to_string(),
+                "runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-memcached"
+                    .to_string(),
+                "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string(),
+                "runtime.remove_network:ether-net-sbx-1".to_string(),
+                "repo.save".to_string(),
+                "events.emit:SANDBOX_STOPPED".to_string(),
+            ]
+        );
+        assert_eq!(stopped.redis.expect("redis").status, "deleted");
+        assert_eq!(stopped.memcached.expect("memcached").status, "deleted");
+        let saved = repository.load(&id).expect("load").expect("record");
+        assert_eq!(saved.redis.expect("redis").status, "deleted");
+        assert_eq!(saved.memcached.expect("memcached").status, "deleted");
+    }
+
+    #[test]
+    fn down_emits_sandbox_error_when_cache_delete_fails() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let original = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                16379,
+                "available",
+            )));
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![original.clone()]);
+        let runtime = RecordingRuntime::new(calls.clone());
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_cache_delete_error("cache delete failed");
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let result = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .execute(&id),
+        );
+        assert!(result.is_err());
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        assert!(last
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !detail.is_empty()));
+        assert!(!recorded_events
+            .iter()
+            .any(|event| event.kind == LifecycleEventKind::SandboxStopped));
+        let recorded_calls = calls.snapshot();
+        assert!(
+            recorded_calls.contains(&"cloud.delete_cache_instance:ether-sbx-1-redis".to_string())
         );
         assert!(!recorded_calls
             .iter()

@@ -1,4 +1,7 @@
-use crate::domain::{EtherError, ExecuteSqlRequest, RdsInstance, RdsProvisionRequest};
+use crate::domain::{
+    CacheInstance, CacheProvisionRequest, EtherError, ExecuteSqlRequest, RdsInstance,
+    RdsProvisionRequest,
+};
 
 pub trait CloudProvisioner: Send + Sync {
     fn probe_health(&self, endpoint_url: &str) -> Result<bool, EtherError>;
@@ -62,5 +65,49 @@ pub trait CloudProvisioner: Send + Sync {
         _password: &str,
     ) -> Result<(), EtherError> {
         self.execute_db_sql(endpoint_url, request)
+    }
+
+    fn ensure_cache_instance(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented(
+            "ensure_cache_instance".to_string(),
+        ))
+    }
+
+    fn wait_until_cache_available(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented(
+            "wait_until_cache_available".to_string(),
+        ))
+    }
+
+    fn describe_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<Option<CacheInstance>, EtherError> {
+        let _ = (endpoint_url, identifier);
+        Err(EtherError::NotImplemented(
+            "describe_cache_instance".to_string(),
+        ))
+    }
+
+    fn delete_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, identifier);
+        Err(EtherError::NotImplemented(
+            "delete_cache_instance".to_string(),
+        ))
     }
 }

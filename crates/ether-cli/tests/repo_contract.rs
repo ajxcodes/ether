@@ -300,3 +300,48 @@ fn container_smoke_covers_rds_postgres_pgvector_and_orphan_cleanup() {
         "container-smoke job must set ETHER_SMOKE_FULL_IMAGE: {container_smoke}"
     );
 }
+
+#[test]
+fn container_smoke_covers_elasticache_redis_valkey_memcached_and_orphan_cleanup() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "services.redis",
+        "services.memcached",
+        "REDIS_URL",
+        "MEMCACHED_SERVERS",
+        "redis-smoke.py",
+        "memcached-smoke.py",
+        "ELASTICACHE_BASE_PORT",
+        "ELASTICACHE_CLUSTER_MODE_REAL",
+        "DOCKER_NETWORK",
+        "removed_cache_instances",
+        "ministack-elasticache",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/redis-smoke.py").is_file(),
+        "scripts/redis-smoke.py must exist"
+    );
+    let redis_smoke = read_repo_file("scripts/redis-smoke.py");
+    for token in ["RESP", "SET", "GET"] {
+        assert!(
+            redis_smoke.contains(token),
+            "scripts/redis-smoke.py must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/memcached-smoke.py").is_file(),
+        "scripts/memcached-smoke.py must exist"
+    );
+    let memcached_smoke = read_repo_file("scripts/memcached-smoke.py");
+    for token in ["STORED", "VALUE", "END", "set", "get"] {
+        assert!(
+            memcached_smoke.contains(token),
+            "scripts/memcached-smoke.py must contain {token:?}"
+        );
+    }
+}

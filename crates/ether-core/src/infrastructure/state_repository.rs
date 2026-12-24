@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    DatabaseEngine, EtherError, RdsInstanceRecord, SandboxId, SandboxRecord, SandboxState,
+    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EtherError, RdsInstanceRecord,
+    SandboxId, SandboxRecord, SandboxState,
 };
 use crate::infrastructure::state_paths::sandbox_state_path;
 use crate::ports::SandboxStateRepository;
@@ -34,6 +35,114 @@ struct SandboxRecordDto {
     runtime_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     database: Option<RdsInstanceRecordDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redis: Option<CacheInstanceRecordDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memcached: Option<CacheInstanceRecordDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheEndpointDto {
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheInstanceRecordDto {
+    service: String,
+    engine: String,
+    engine_version: String,
+    node_type: String,
+    instance_identifier: String,
+    host: String,
+    port: u16,
+    endpoints: Vec<CacheEndpointDto>,
+    cluster_mode: bool,
+    cluster_endpoints: Vec<CacheEndpointDto>,
+    num_node_groups: u16,
+    replicas_per_node_group: u16,
+    num_cache_nodes: u16,
+    auth_token_enabled: bool,
+    transit_encryption_enabled: bool,
+    status: String,
+    nested_container_name: Option<String>,
+}
+
+impl CacheEndpointDto {
+    fn from_endpoint(endpoint: &CacheEndpoint) -> Self {
+        Self {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+        }
+    }
+
+    fn into_endpoint(self) -> CacheEndpoint {
+        CacheEndpoint::new(self.host, self.port)
+    }
+}
+
+impl CacheInstanceRecordDto {
+    fn from_record(record: &CacheInstanceRecord) -> Self {
+        Self {
+            service: record.service.clone(),
+            engine: record.engine.as_str().to_string(),
+            engine_version: record.engine_version.clone(),
+            node_type: record.node_type.clone(),
+            instance_identifier: record.instance_identifier.clone(),
+            host: record.host.clone(),
+            port: record.port,
+            endpoints: record
+                .endpoints
+                .iter()
+                .map(CacheEndpointDto::from_endpoint)
+                .collect(),
+            cluster_mode: record.cluster_mode,
+            cluster_endpoints: record
+                .cluster_endpoints
+                .iter()
+                .map(CacheEndpointDto::from_endpoint)
+                .collect(),
+            num_node_groups: record.num_node_groups,
+            replicas_per_node_group: record.replicas_per_node_group,
+            num_cache_nodes: record.num_cache_nodes,
+            auth_token_enabled: record.auth_token_enabled,
+            transit_encryption_enabled: record.transit_encryption_enabled,
+            status: record.status.clone(),
+            nested_container_name: record.nested_container_name.clone(),
+        }
+    }
+
+    fn into_record(self) -> Result<CacheInstanceRecord, EtherError> {
+        let engine = CacheEngine::parse(&self.engine)
+            .map_err(|error| EtherError::State(format!("invalid checkpoint engine: {error}")))?;
+        Ok(CacheInstanceRecord {
+            service: self.service,
+            engine,
+            engine_version: self.engine_version,
+            node_type: self.node_type,
+            instance_identifier: self.instance_identifier,
+            host: self.host,
+            port: self.port,
+            endpoints: self
+                .endpoints
+                .into_iter()
+                .map(CacheEndpointDto::into_endpoint)
+                .collect(),
+            cluster_mode: self.cluster_mode,
+            cluster_endpoints: self
+                .cluster_endpoints
+                .into_iter()
+                .map(CacheEndpointDto::into_endpoint)
+                .collect(),
+            num_node_groups: self.num_node_groups,
+            replicas_per_node_group: self.replicas_per_node_group,
+            num_cache_nodes: self.num_cache_nodes,
+            auth_token_enabled: self.auth_token_enabled,
+            transit_encryption_enabled: self.transit_encryption_enabled,
+            status: self.status,
+            nested_container_name: self.nested_container_name,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,6 +231,14 @@ impl SandboxRecordDto {
                 .database
                 .as_ref()
                 .map(RdsInstanceRecordDto::from_record),
+            redis: record
+                .redis
+                .as_ref()
+                .map(CacheInstanceRecordDto::from_record),
+            memcached: record
+                .memcached
+                .as_ref()
+                .map(CacheInstanceRecordDto::from_record),
         }
     }
 
@@ -145,6 +262,14 @@ impl SandboxRecordDto {
         record.runtime_socket = self.runtime_socket;
         record.database = match self.database {
             Some(database) => Some(database.into_record()?),
+            None => None,
+        };
+        record.redis = match self.redis {
+            Some(redis) => Some(redis.into_record()?),
+            None => None,
+        };
+        record.memcached = match self.memcached {
+            Some(memcached) => Some(memcached.into_record()?),
             None => None,
         };
         Ok(record)
@@ -401,5 +526,113 @@ mod tests {
             .expect("load legacy")
             .expect("legacy record");
         assert_eq!(loaded.database, None);
+    }
+
+    #[test]
+    fn file_repository_round_trips_cache_records_and_loads_legacy_checkpoint() {
+        use crate::domain::{CacheEndpoint, CacheEngine, CacheInstanceRecord};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let id = SandboxId::new("sbx-1").expect("id");
+        let redis = CacheInstanceRecord {
+            service: "redis".to_string(),
+            engine: CacheEngine::Valkey,
+            engine_version: "8.0".to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            instance_identifier: "ether-sbx-1-redis".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 16379,
+            endpoints: vec![CacheEndpoint::new("127.0.0.1", 16379)],
+            cluster_mode: false,
+            cluster_endpoints: Vec::new(),
+            num_node_groups: 1,
+            replicas_per_node_group: 0,
+            num_cache_nodes: 1,
+            auth_token_enabled: false,
+            transit_encryption_enabled: false,
+            status: "available".to_string(),
+            nested_container_name: Some("ministack-elasticache-ether-sbx-1-redis".to_string()),
+        };
+        let memcached = CacheInstanceRecord {
+            service: "memcached".to_string(),
+            engine: CacheEngine::Memcached,
+            engine_version: "1.6.17".to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            instance_identifier: "ether-sbx-1-memcached".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 16380,
+            endpoints: vec![CacheEndpoint::new("127.0.0.1", 16380)],
+            cluster_mode: false,
+            cluster_endpoints: Vec::new(),
+            num_node_groups: 1,
+            replicas_per_node_group: 0,
+            num_cache_nodes: 1,
+            auth_token_enabled: false,
+            transit_encryption_enabled: false,
+            status: "available".to_string(),
+            nested_container_name: None,
+        };
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_redis(Some(redis.clone()))
+            .with_memcached(Some(memcached.clone()));
+
+        repository.save(&record).expect("save record");
+        let path = dir.path().join(".ether/sandboxes/sbx-1.json");
+        let raw = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(raw.contains("\"redis\":{"), "{raw}");
+        assert!(raw.contains("\"memcached\":{"), "{raw}");
+        let redis_start = raw.find("\"redis\":").expect("redis key");
+        let redis_slice = &raw[redis_start..];
+        let mut cursor = 0usize;
+        for key in [
+            "\"service\":",
+            "\"engine\":",
+            "\"engine_version\":",
+            "\"node_type\":",
+            "\"instance_identifier\":",
+            "\"host\":",
+            "\"port\":",
+            "\"endpoints\":",
+            "\"cluster_mode\":",
+            "\"cluster_endpoints\":",
+            "\"num_node_groups\":",
+            "\"replicas_per_node_group\":",
+            "\"num_cache_nodes\":",
+            "\"auth_token_enabled\":",
+            "\"transit_encryption_enabled\":",
+            "\"status\":",
+            "\"nested_container_name\":",
+        ] {
+            let position = redis_slice[cursor..]
+                .find(key)
+                .unwrap_or_else(|| panic!("missing cache key {key} in {redis_slice}"));
+            cursor += position + key.len();
+        }
+        assert_eq!(repository.load(&id).expect("load"), Some(record));
+
+        let no_cache =
+            SandboxRecord::new(SandboxId::new("sbx-2").expect("id"), SandboxState::Running);
+        repository.save(&no_cache).expect("save no cache");
+        let raw = fs::read_to_string(dir.path().join(".ether/sandboxes/sbx-2.json"))
+            .expect("read no-cache checkpoint");
+        assert!(!raw.contains("\"redis\""), "{raw}");
+        assert!(!raw.contains("\"memcached\""), "{raw}");
+
+        let legacy_dir = tempfile::tempdir().expect("legacy dir");
+        let legacy_path = legacy_dir.path().join(".ether/sandboxes/sbx-1.json");
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("create dir");
+        fs::write(
+            &legacy_path,
+            "{\"schema_version\":1,\"id\":\"sbx-1\",\"state\":\"RUNNING\",\"container_id\":null,\"container_name\":null,\"network_id\":null,\"network_name\":null,\"endpoint_url\":null,\"port\":null,\"image\":null,\"started_at_unix_secs\":null,\"updated_at_unix_secs\":null,\"seeded_buckets\":[],\"seeded_tables\":[]}",
+        )
+        .expect("write legacy");
+        let legacy_repository = FileSandboxStateRepository::new(legacy_dir.path());
+        let loaded = legacy_repository
+            .load(&id)
+            .expect("load legacy")
+            .expect("legacy record");
+        assert_eq!(loaded.redis, None);
+        assert_eq!(loaded.memcached, None);
     }
 }

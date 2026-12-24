@@ -5,11 +5,12 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::domain::{
-    CloudConfig, EtherError, EtherManifest, Manifest, MiniStackConfig, NestedContainerConfig,
-    PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
+    CloudConfig, EtherError, EtherManifest, Manifest, MemcachedConfig, MiniStackConfig,
+    NestedContainerConfig, PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
     DEFAULT_DATABASE_ENGINE, DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR,
     DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES,
-    DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT, DEFAULT_STARTUP_TIMEOUT_MS,
+    DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT, DEFAULT_REDIS_ENGINE,
+    DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +121,8 @@ struct ServicesDto {
     postgres: Option<PostgresDto>,
     #[serde(default)]
     redis: Option<RedisDto>,
+    #[serde(default)]
+    memcached: Option<MemcachedDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +165,41 @@ struct RedisDto {
     image: Option<String>,
     #[serde(default)]
     port: Option<i64>,
+    #[serde(default = "default_redis_engine")]
+    engine: String,
+    #[serde(default)]
+    engine_version: Option<String>,
+    #[serde(default)]
+    node_type: Option<String>,
+    #[serde(default)]
+    instance_identifier: Option<String>,
+    #[serde(default)]
+    auth_token: Option<String>,
+    #[serde(default)]
+    transit_encryption_enabled: bool,
+    #[serde(default)]
+    cluster_mode: bool,
+    #[serde(default)]
+    num_node_groups: Option<i64>,
+    #[serde(default)]
+    replicas_per_node_group: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemcachedDto {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    port: Option<i64>,
+    #[serde(default)]
+    engine_version: Option<String>,
+    #[serde(default)]
+    node_type: Option<String>,
+    #[serde(default)]
+    num_cache_nodes: Option<i64>,
+    #[serde(default)]
+    instance_identifier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +258,10 @@ fn default_database_engine() -> String {
     DEFAULT_DATABASE_ENGINE.to_string()
 }
 
+fn default_redis_engine() -> String {
+    DEFAULT_REDIS_ENGINE.to_string()
+}
+
 impl EtherManifestDto {
     fn try_into_domain(self) -> Result<EtherManifest, EtherError> {
         let sandbox = SandboxConfig::new(
@@ -275,10 +317,34 @@ impl EtherManifestDto {
             None => None,
         };
         let redis = match self.services.redis {
-            Some(dto) => Some(RedisConfig::new(dto.enabled, dto.image, dto.port)?),
+            Some(dto) => Some(RedisConfig::from_parts(
+                dto.enabled,
+                dto.image,
+                dto.port,
+                dto.engine,
+                dto.engine_version,
+                dto.node_type,
+                dto.instance_identifier,
+                dto.auth_token,
+                dto.transit_encryption_enabled,
+                dto.cluster_mode,
+                dto.num_node_groups,
+                dto.replicas_per_node_group,
+            )?),
             None => None,
         };
-        let services = ServicesConfig::new(postgres, redis);
+        let memcached = match self.services.memcached {
+            Some(dto) => Some(MemcachedConfig::from_parts(
+                dto.enabled,
+                dto.port,
+                dto.engine_version,
+                dto.node_type,
+                dto.num_cache_nodes,
+                dto.instance_identifier,
+            )?),
+            None => None,
+        };
+        let services = ServicesConfig::new(postgres, redis).with_memcached(memcached);
 
         let sink = match self.sink {
             Some(dto) => Some(SinkConfig::new(
@@ -622,5 +688,84 @@ mod tests {
         let error =
             FileManifestLoader::load_ether_manifest(unknown.path()).expect_err("unknown field");
         assert!(matches!(error, EtherError::ManifestParse(_)));
+    }
+
+    #[test]
+    fn loads_redis_valkey_and_memcached_options_and_rejects_invalid_values() {
+        let file = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.redis]\nenabled = true\n\
+             engine = \"valkey\"\nengine_version = \"8.0\"\nnode_type = \"cache.t3.small\"\n\
+             port = 6380\ninstance_identifier = \"custom-redis\"\n\
+             auth_token = \"token-123\"\ntransit_encryption_enabled = true\n\
+             cluster_mode = true\nnum_node_groups = 3\nreplicas_per_node_group = 1\n\
+             \n[services.memcached]\nport = 11212\nengine_version = \"1.6.18\"\n\
+             node_type = \"cache.t3.micro\"\nnum_cache_nodes = 3\n\
+             instance_identifier = \"custom-memcached\"\n",
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(file.path()).expect("valid");
+        let redis = manifest.services().redis().expect("redis config");
+        assert_eq!(redis.engine(), crate::domain::CacheEngine::Valkey);
+        assert_eq!(redis.engine_version(), "8.0");
+        assert_eq!(redis.node_type(), "cache.t3.small");
+        assert_eq!(redis.port(), Some(6380));
+        assert_eq!(redis.engine_port(), 6380);
+        assert_eq!(redis.instance_identifier(), Some("custom-redis"));
+        assert_eq!(redis.auth_token(), Some("token-123"));
+        assert!(redis.transit_encryption_enabled());
+        assert!(redis.cluster_mode());
+        assert_eq!(redis.num_node_groups(), 3);
+        assert_eq!(redis.replicas_per_node_group(), 1);
+        assert!(!redis.local_dummy_credentials());
+
+        let memcached = manifest.services().memcached().expect("memcached config");
+        assert!(memcached.enabled());
+        assert_eq!(memcached.port(), Some(11212));
+        assert_eq!(memcached.engine_port(), 11212);
+        assert_eq!(memcached.engine_version(), "1.6.18");
+        assert_eq!(memcached.node_type(), "cache.t3.micro");
+        assert_eq!(memcached.num_cache_nodes(), 3);
+        assert_eq!(memcached.instance_identifier(), Some("custom-memcached"));
+
+        let omitted = write_manifest("[sandbox]\nname = \"demo\"\n");
+        let manifest = FileManifestLoader::load_ether_manifest(omitted.path()).expect("omitted");
+        assert!(manifest.services().redis().is_none());
+        assert!(manifest.services().memcached().is_none());
+
+        for (body, field) in [
+            (
+                "[services.redis]\nenabled = true\nengine = \"bogus\"\n",
+                "[services.redis].engine",
+            ),
+            ("[services.redis]\nport = 0\n", "[services.redis].port"),
+            (
+                "[services.redis]\ncluster_mode = true\nnum_node_groups = 2\n",
+                "[services.redis].num_node_groups",
+            ),
+            (
+                "[services.redis]\nauth_token = \"token\"\ntransit_encryption_enabled = false\n",
+                "transit_encryption_enabled",
+            ),
+            (
+                "[services.memcached]\nnum_cache_nodes = 0\n",
+                "[services.memcached].num_cache_nodes",
+            ),
+        ] {
+            let manifest_text = format!("[sandbox]\nname = \"demo\"\n\n{body}");
+            let file = write_manifest(&manifest_text);
+            let error =
+                FileManifestLoader::load_ether_manifest(file.path()).expect_err("invalid config");
+            assert!(matches!(error, EtherError::InvalidManifest(_)), "{error}");
+            assert!(error.to_string().contains(field), "{error}");
+        }
+
+        for unknown in [
+            "[sandbox]\nname = \"demo\"\n\n[services.redis]\nbogus = true\n",
+            "[sandbox]\nname = \"demo\"\n\n[services.memcached]\nauth_token = \"x\"\n",
+        ] {
+            let file = write_manifest(unknown);
+            let error =
+                FileManifestLoader::load_ether_manifest(file.path()).expect_err("unknown key");
+            assert!(matches!(error, EtherError::ManifestParse(_)), "{error}");
+        }
     }
 }

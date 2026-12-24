@@ -1,7 +1,7 @@
 use crate::domain::{
-    ministack_container_name, ministack_endpoint_url, DatabaseStatusReport, EtherError,
-    PortBinding, SandboxId, SandboxRecord, SandboxState, SandboxStatusReport,
-    MINISTACK_CONTAINER_PORT,
+    ministack_container_name, ministack_endpoint_url, CacheInstanceRecord, CacheStatusReport,
+    DatabaseStatusReport, EtherError, PortBinding, SandboxId, SandboxRecord, SandboxState,
+    SandboxStatusReport, MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, SandboxStateRepository};
 
@@ -157,6 +157,9 @@ impl<'a> StatusUseCase<'a> {
                 }
             };
 
+            let redis = reconcile_cache(record.redis.as_ref(), self.cloud, endpoint.as_deref());
+            let memcached =
+                reconcile_cache(record.memcached.as_ref(), self.cloud, endpoint.as_deref());
             let report = SandboxStatusReport {
                 sandbox_id: id,
                 state,
@@ -169,6 +172,8 @@ impl<'a> StatusUseCase<'a> {
                 ports,
                 endpoint_url: endpoint,
                 database,
+                redis,
+                memcached,
             };
 
             if let Some(mut existing) = persisted {
@@ -198,6 +203,56 @@ impl<'a> StatusUseCase<'a> {
 
         Ok(reports)
     }
+}
+
+fn reconcile_cache(
+    record: Option<&CacheInstanceRecord>,
+    cloud: &dyn CloudProvisioner,
+    endpoint: Option<&str>,
+) -> Option<CacheStatusReport> {
+    let record = record?;
+    let (status, available) = if record.status == "deleted" {
+        ("deleted".to_string(), false)
+    } else {
+        let describe_endpoint = endpoint
+            .map(str::to_string)
+            .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+        match cloud.describe_cache_instance(&describe_endpoint, &record.instance_identifier) {
+            Ok(Some(instance)) => {
+                let status = instance.status;
+                let available = status == "available";
+                (status, available)
+            }
+            Ok(None) => ("missing".to_string(), false),
+            Err(_) => ("unknown".to_string(), false),
+        }
+    };
+    Some(CacheStatusReport {
+        engine: record.engine.as_str().to_string(),
+        engine_version: record.engine_version.clone(),
+        node_type: record.node_type.clone(),
+        instance_identifier: record.instance_identifier.clone(),
+        host: record.host.clone(),
+        port: record.port,
+        endpoints: record
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.authority())
+            .collect(),
+        cluster_mode: record.cluster_mode,
+        cluster_endpoints: record
+            .cluster_endpoints
+            .iter()
+            .map(|endpoint| endpoint.authority())
+            .collect(),
+        num_node_groups: record.num_node_groups,
+        replicas_per_node_group: record.replicas_per_node_group,
+        num_cache_nodes: record.num_cache_nodes,
+        auth_token_enabled: record.auth_token_enabled,
+        transit_encryption_enabled: record.transit_encryption_enabled,
+        status,
+        available,
+    })
 }
 
 #[cfg(test)]
@@ -517,5 +572,193 @@ mod tests {
             .snapshot()
             .iter()
             .any(|call| call.starts_with("cloud.describe_db_instance")));
+    }
+
+    use crate::domain::{CacheEndpoint, CacheEngine, CacheInstance, CacheInstanceRecord};
+
+    fn cache_record(
+        service: &str,
+        engine: CacheEngine,
+        identifier: &str,
+        host: &str,
+        port: u16,
+        cluster_mode: bool,
+    ) -> CacheInstanceRecord {
+        let cluster_endpoints = if cluster_mode {
+            vec![
+                CacheEndpoint::new("172.18.0.11", 6379),
+                CacheEndpoint::new("172.18.0.12", 6379),
+                CacheEndpoint::new("172.18.0.13", 6379),
+            ]
+        } else {
+            Vec::new()
+        };
+        CacheInstanceRecord {
+            service: service.to_string(),
+            engine,
+            engine_version: engine.default_engine_version().to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            instance_identifier: identifier.to_string(),
+            host: host.to_string(),
+            port,
+            endpoints: if cluster_mode {
+                cluster_endpoints.clone()
+            } else {
+                vec![CacheEndpoint::new(host, port)]
+            },
+            cluster_mode,
+            cluster_endpoints,
+            num_node_groups: if cluster_mode { 3 } else { 1 },
+            replicas_per_node_group: if cluster_mode { 1 } else { 0 },
+            num_cache_nodes: if engine.is_memcached() { 2 } else { 1 },
+            auth_token_enabled: cluster_mode,
+            transit_encryption_enabled: cluster_mode,
+            status: "available".to_string(),
+            nested_container_name: None,
+        }
+    }
+
+    fn described_cache(status: &str) -> CacheInstance {
+        CacheInstance {
+            instance_identifier: "ether-sbx-1-redis".to_string(),
+            engine: CacheEngine::Redis,
+            engine_version: "7.0.12".to_string(),
+            node_type: "cache.t3.micro".to_string(),
+            status: status.to_string(),
+            auth_token_enabled: true,
+            transit_encryption_enabled: true,
+            cluster_mode: true,
+            endpoints: vec![CacheEndpoint::new("172.18.0.11", 6379)],
+            configuration_endpoint: Some(CacheEndpoint::new("172.18.0.10", 6379)),
+            arn: None,
+            num_node_groups: 3,
+            replicas_per_node_group: 1,
+            num_cache_nodes: 1,
+        }
+    }
+
+    #[test]
+    fn status_reports_cache_state_when_redis_and_memcached_configured() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Valkey,
+                "ether-sbx-1-redis",
+                "172.18.0.10",
+                6379,
+                true,
+            )))
+            .with_memcached(Some(cache_record(
+                "memcached",
+                CacheEngine::Memcached,
+                "ether-sbx-1-memcached",
+                "127.0.0.1",
+                16380,
+                false,
+            )));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_cache_describe_result(Some(described_cache("available")));
+        let clock = FixedClock::new(1_120_000);
+
+        let reports =
+            block_on(StatusUseCase::new(None, &mut repository, &cloud, &clock).execute(Some(&id)))
+                .expect("status succeeds");
+        let report = &reports[0];
+        let redis = report.redis.as_ref().expect("redis report");
+        assert_eq!(redis.engine, "valkey");
+        assert_eq!(redis.instance_identifier, "ether-sbx-1-redis");
+        assert_eq!(redis.host, "172.18.0.10");
+        assert_eq!(redis.port, 6379);
+        assert!(redis.cluster_mode);
+        assert_eq!(redis.cluster_endpoints.len(), 3);
+        assert_eq!(redis.num_node_groups, 3);
+        assert_eq!(redis.replicas_per_node_group, 1);
+        assert!(redis.auth_token_enabled);
+        assert!(redis.transit_encryption_enabled);
+        assert_eq!(redis.status, "available");
+        assert!(redis.available);
+        let memcached = report.memcached.as_ref().expect("memcached report");
+        assert_eq!(memcached.engine, "memcached");
+        assert_eq!(memcached.instance_identifier, "ether-sbx-1-memcached");
+        assert_eq!(memcached.host, "127.0.0.1");
+        assert_eq!(memcached.port, 16380);
+        assert_eq!(memcached.endpoints, vec!["127.0.0.1:16380".to_string()]);
+        assert_eq!(memcached.num_cache_nodes, 2);
+        assert_eq!(memcached.status, "available");
+        assert!(memcached.available);
+        let recorded_calls = calls.snapshot();
+        assert!(
+            recorded_calls.contains(&"cloud.describe_cache_instance:ether-sbx-1-redis".to_string())
+        );
+        assert!(recorded_calls
+            .contains(&"cloud.describe_cache_instance:ether-sbx-1-memcached".to_string()));
+
+        let missing_calls = CallLog::new();
+        let record =
+            SandboxRecord::new(id.clone(), SandboxState::Running).with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                "127.0.0.1",
+                16379,
+                false,
+            )));
+        let mut missing_repository =
+            RecordingRepository::new(missing_calls.clone()).with_records(vec![record]);
+        let missing_cloud =
+            RecordingCloudProvisioner::new(missing_calls.clone()).with_cache_describe_result(None);
+        let reports = block_on(
+            StatusUseCase::new(None, &mut missing_repository, &missing_cloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds when cache missing");
+        let redis = reports[0].redis.as_ref().expect("redis report");
+        assert_eq!(redis.status, "missing");
+        assert!(!redis.available);
+
+        let error_calls = CallLog::new();
+        let record =
+            SandboxRecord::new(id.clone(), SandboxState::Running).with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                "127.0.0.1",
+                16379,
+                false,
+            )));
+        let mut error_repository =
+            RecordingRepository::new(error_calls.clone()).with_records(vec![record]);
+        let reports = block_on(
+            StatusUseCase::new(None, &mut error_repository, &DescribeErrorCloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds when cache describe errors");
+        let redis = reports[0].redis.as_ref().expect("redis report");
+        assert_eq!(redis.status, "unknown");
+        assert!(!redis.available);
+
+        let plain_calls = CallLog::new();
+        let plain_record = running_record("sbx-1", 1000);
+        let mut plain_repository =
+            RecordingRepository::new(plain_calls.clone()).with_records(vec![plain_record]);
+        let plain_cloud = RecordingCloudProvisioner::new(plain_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(None, &mut plain_repository, &plain_cloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds without cache");
+        assert!(reports[0].redis.is_none());
+        assert!(reports[0].memcached.is_none());
+        assert!(!plain_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("cloud.describe_cache_instance")));
     }
 }

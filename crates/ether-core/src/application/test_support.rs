@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ExecuteSqlRequest, ImageInfo,
-    LifecycleEvent, LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport,
-    RdsInstance, RdsProvisionRequest, RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount,
-    RuntimeStatus, SandboxId, SandboxRecord, MINISTACK_SOCKET_TARGET,
+    CacheEndpoint, CacheInstance, CacheProvisionRequest, ContainerInstance, ContainerSpec,
+    ContainerStatus, EtherError, ExecuteSqlRequest, ImageInfo, LifecycleEvent, LifecycleEventKind,
+    NestedContainerSupport, NetworkId, PruneReport, RdsInstance, RdsProvisionRequest,
+    RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId,
+    SandboxRecord, MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -335,6 +336,12 @@ pub struct RecordingCloudProvisioner {
     rds_describe_result: Option<Option<RdsInstance>>,
     rds_sql_error: Option<String>,
     captured_rds_requests: Arc<Mutex<Vec<RdsProvisionRequest>>>,
+    cache_instance: Option<CacheInstance>,
+    cache_ready_error: Option<String>,
+    cache_ensure_error: Option<String>,
+    cache_delete_error: Option<String>,
+    cache_describe_result: Option<Option<CacheInstance>>,
+    captured_cache_requests: Arc<Mutex<Vec<CacheProvisionRequest>>>,
 }
 
 impl RecordingCloudProvisioner {
@@ -352,6 +359,12 @@ impl RecordingCloudProvisioner {
             rds_describe_result: None,
             rds_sql_error: None,
             captured_rds_requests: Arc::new(Mutex::new(Vec::new())),
+            cache_instance: None,
+            cache_ready_error: None,
+            cache_ensure_error: None,
+            cache_delete_error: None,
+            cache_describe_result: None,
+            captured_cache_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -410,6 +423,87 @@ impl RecordingCloudProvisioner {
             .lock()
             .expect("captured rds requests mutex poisoned")
             .clone()
+    }
+
+    pub fn with_cache_instance(mut self, instance: CacheInstance) -> Self {
+        self.cache_instance = Some(instance);
+        self
+    }
+
+    pub fn with_cache_ready_error(mut self, error: impl Into<String>) -> Self {
+        self.cache_ready_error = Some(error.into());
+        self
+    }
+
+    pub fn with_cache_ensure_error(mut self, error: impl Into<String>) -> Self {
+        self.cache_ensure_error = Some(error.into());
+        self
+    }
+
+    pub fn with_cache_delete_error(mut self, error: impl Into<String>) -> Self {
+        self.cache_delete_error = Some(error.into());
+        self
+    }
+
+    pub fn with_cache_describe_result(mut self, result: Option<CacheInstance>) -> Self {
+        self.cache_describe_result = Some(result);
+        self
+    }
+
+    pub fn captured_cache_requests(&self) -> Vec<CacheProvisionRequest> {
+        self.captured_cache_requests
+            .lock()
+            .expect("captured cache requests mutex poisoned")
+            .clone()
+    }
+
+    fn cache_instance_for(&self, request: &CacheProvisionRequest) -> CacheInstance {
+        if let Some(instance) = &self.cache_instance {
+            return instance.clone();
+        }
+        let port = request.engine.default_port();
+        let (endpoints, configuration_endpoint) = if request.cluster_mode {
+            (
+                vec![
+                    CacheEndpoint::new("172.18.0.11", port),
+                    CacheEndpoint::new("172.18.0.12", port),
+                    CacheEndpoint::new("172.18.0.13", port),
+                ],
+                Some(CacheEndpoint::new("172.18.0.10", port)),
+            )
+        } else {
+            (
+                vec![CacheEndpoint::new("cache-internal", request.port)],
+                None,
+            )
+        };
+        CacheInstance {
+            instance_identifier: request.instance_identifier.clone(),
+            engine: request.engine,
+            engine_version: request.engine_version.clone(),
+            node_type: request.node_type.clone(),
+            status: "available".to_string(),
+            auth_token_enabled: request.auth_token.is_some(),
+            transit_encryption_enabled: request.transit_encryption_enabled,
+            cluster_mode: request.cluster_mode,
+            endpoints,
+            configuration_endpoint,
+            arn: Some(format!(
+                "arn:aws:elasticache:us-east-1:000000000000:cluster:{}",
+                request.instance_identifier
+            )),
+            num_node_groups: if request.cluster_mode {
+                request.num_node_groups
+            } else {
+                1
+            },
+            replicas_per_node_group: if request.cluster_mode {
+                request.replicas_per_node_group
+            } else {
+                0
+            },
+            num_cache_nodes: request.num_cache_nodes,
+        }
     }
 
     fn rds_instance_for(&self, request: &RdsProvisionRequest) -> RdsInstance {
@@ -547,6 +641,70 @@ impl CloudProvisioner for RecordingCloudProvisioner {
             return Err(EtherError::Runtime(error.clone()));
         }
         Ok(())
+    }
+
+    fn ensure_cache_instance(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        let _ = endpoint_url;
+        self.calls.push(format!(
+            "cloud.ensure_cache_instance:{}",
+            request.instance_identifier
+        ));
+        self.captured_cache_requests
+            .lock()
+            .expect("captured cache requests mutex poisoned")
+            .push(request.clone());
+        if let Some(error) = &self.cache_ensure_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.cache_instance_for(request))
+    }
+
+    fn wait_until_cache_available(
+        &self,
+        endpoint_url: &str,
+        request: &CacheProvisionRequest,
+    ) -> Result<CacheInstance, EtherError> {
+        let _ = endpoint_url;
+        self.calls.push(format!(
+            "cloud.wait_until_cache_available:{}",
+            request.instance_identifier
+        ));
+        if let Some(error) = &self.cache_ready_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.cache_instance_for(request))
+    }
+
+    fn describe_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<Option<CacheInstance>, EtherError> {
+        let _ = endpoint_url;
+        self.calls
+            .push(format!("cloud.describe_cache_instance:{identifier}"));
+        if let Some(configured) = &self.cache_describe_result {
+            return Ok(configured.clone());
+        }
+        Ok(self.cache_instance.clone())
+    }
+
+    fn delete_cache_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = endpoint_url;
+        self.calls
+            .push(format!("cloud.delete_cache_instance:{identifier}"));
+        if let Some(error) = &self.cache_delete_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(true)
     }
 }
 

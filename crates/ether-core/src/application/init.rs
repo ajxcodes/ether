@@ -44,7 +44,24 @@ init_tables = []
 # [services.redis]
 # enabled = true
 # image = \"redis:7\"
+# engine = \"redis\"
+# engine_version = \"7.0.12\"
+# node_type = \"cache.t3.micro\"
 # port = 6379
+# instance_identifier = \"ether-ether-redis\"
+# auth_token = \"ether-local\"
+# transit_encryption_enabled = false
+# cluster_mode = false
+# num_node_groups = 3
+# replicas_per_node_group = 0
+#
+# [services.memcached]
+# enabled = true
+# engine_version = \"1.6.17\"
+# node_type = \"cache.t3.micro\"
+# port = 11211
+# num_cache_nodes = 1
+# instance_identifier = \"ether-ether-memcached\"
 #
 # Forward-compatible event sink configuration (Phase 4).
 # [sink]

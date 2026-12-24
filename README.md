@@ -103,14 +103,17 @@ Example envelope with all `init` data fields (`manifest`, `gitignore`,
 Example envelope with all `up` data fields (`status`, `worktree`, `edition`,
 `manifest_source`, `container_id`, `container_name`, `network_name`,
 `endpoint_url`, `port`, `seeded_buckets`, `seeded_tables`, `env`, `image`,
-`nested`, `warnings`, and optional `services` appended last only when
-`[services.postgres]` is enabled). The `env` object key order starts with
-`AWS_ENDPOINT_URL`, `AWS_DEFAULT_REGION`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID` and, when a database is
-provisioned, appends `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`,
-`PGPASSWORD`, `PGDATABASE` for Postgres/Aurora PostgreSQL or `DATABASE_URL`,
-`MYSQL_HOST`, `MYSQL_TCP_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`,
-`MYSQL_DATABASE` for MySQL/MariaDB. The `nested` object key order is `enabled`,
+`nested`, `warnings`, and optional `services` appended last only when a service
+record exists (`postgres`, `redis`, and `memcached` in that fixed key order).
+The `env` object key order starts with `AWS_ENDPOINT_URL`,
+`AWS_DEFAULT_REGION`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID`; when a database is provisioned it
+appends `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE` for Postgres/Aurora PostgreSQL or `DATABASE_URL`, `MYSQL_HOST`,
+`MYSQL_TCP_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` for
+MySQL/MariaDB; then Redis/Valkey appends `REDIS_URL`, `REDIS_HOST`,
+`REDIS_PORT` and optionally `REDIS_PASSWORD` and `REDIS_TLS`; then Memcached
+appends `MEMCACHED_SERVERS`, `MEMCACHED_HOST`, `MEMCACHED_PORT`. The `nested` object key order is `enabled`,
 `runtime_socket`, `full_image`, `image`, `docker_network`, `ministack_hostname`,
 `services`, `rds_base_port`, `elasticache_base_port`, `opensearch_base_port`,
 `opensearch_dataplane`, `opensearch_dashboards`, `lambda_executor`,
@@ -134,6 +137,19 @@ URL password segment is percent-encoded `%3Credacted%3E`. Example:
 {"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":[],"seeded_tables":[],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether","DATABASE_URL":"postgres://ether:ether-local@127.0.0.1:15532/ether","PGHOST":"127.0.0.1","PGPORT":"15532","PGUSER":"ether","PGPASSWORD":"ether-local","PGDATABASE":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15532,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[],"services":{"postgres":{"engine":"postgres","engine_version":"16","instance_class":"db.t3.micro","allocated_storage":20,"instance_identifier":"ether-ether-postgres","host":"127.0.0.1","port":15532,"database":"ether","user":"ether","password":"ether-local","local_dummy_credentials":true,"status":"available","available":true,"extensions":[],"init_sql_applied":false}}},"error":null}
 ```
 
+With `[services.redis]` enabled, `up --json` appends `services.redis` with fixed
+field order `engine`, `engine_version`, `node_type`, `instance_identifier`,
+`host`, `port`, `cluster_mode`, `cluster_endpoints`, `num_node_groups`,
+`replicas_per_node_group`, `auth_token_enabled`, optional `auth_token`,
+`local_dummy_credentials`, `transit_encryption_enabled`, `status`, `available`.
+The local dummy token `ether-local` is emitted for TLS without a custom token;
+a custom `auth_token` is emitted as `<redacted>` and its `REDIS_URL` uses the
+percent-encoded `%3Credacted%3E` password segment. With
+`[services.memcached]` enabled, `up --json` appends `services.memcached` with
+fixed field order `engine`, `engine_version`, `node_type`,
+`instance_identifier`, `host`, `port`, `num_cache_nodes`, `endpoints`,
+`status`, `available`.
+
 ### `status --json`
 
 Example envelope with all `status` data fields (`status`, `worktree`,
@@ -148,9 +164,13 @@ Example envelope with all `status` data fields (`status`, `worktree`,
 When the checkpoint stores a database record, `status --json` appends optional
 `data.database` with `engine`, `engine_version`, `instance_class`,
 `allocated_storage`, `instance_identifier`, `host`, `port`, `database`, `user`,
-`status` (`available`, `missing`, `unknown`, or `deleted`), and `available` as
-the last data field. Workspaces without `[services.postgres]` omit the key and
-keep the byte-identical shape above.
+`status` (`available`, `missing`, `unknown`, or `deleted`), and `available`.
+When cache records exist, `status --json` appends optional `data.redis` and
+`data.memcached` after `database`; Redis reports `cluster_mode`,
+`cluster_endpoints`, `num_node_groups`, `replicas_per_node_group`,
+`auth_token_enabled`, and `transit_encryption_enabled`, Memcached reports
+`num_cache_nodes` and `endpoints`, and neither exposes secrets. Workspaces
+without cache services omit these keys and keep the byte-identical shape above.
 
 ### `down --json`
 
@@ -163,10 +183,14 @@ Example envelope with all `down` data fields (`status`, `worktree`, `edition`,
 
 When a database record is present, `down --json` appends optional
 `data.rds_instance` with the deleted RDS instance identifier; the checkpoint
-`database.status` becomes `deleted`. Cleanup deletes the RDS instance through
-`DeleteDBInstance` while MiniStack is still running, verifies no nested RDS
-container remains, then removes the sandbox container and network. Failures
-emit `SANDBOX_ERROR` and keep the resource retryable.
+`database.status` becomes `deleted`. Cache records append optional
+`redis_instance` and `memcached_instance` after `rds_instance` and mark their
+checkpoint records `deleted`. Cleanup deletes the RDS instance through
+`DeleteDBInstance` and cache resources through `DeleteCacheCluster` or
+`DeleteReplicationGroup` while MiniStack is still running, verifies no nested
+RDS or ElastiCache (`ministack-elasticache`) container remains, then removes the
+sandbox container and network. Failures emit `SANDBOX_ERROR` and keep the
+resource retryable.
 
 ### `prune --json`
 
@@ -178,8 +202,12 @@ Example envelope with all `prune` data fields (`worktree`, `edition`,
 ```
 
 When RDS instances were cleaned up, `prune --all --json` appends optional
-`data.removed_rds_instances` after `removed_networks`; the key is omitted when
-empty so no-database workspaces keep the shape above.
+`data.removed_rds_instances` after `removed_networks`; cache cleanup appends
+optional `data.removed_cache_instances` after `removed_rds_instances`. Both keys
+are omitted when empty so no-service workspaces keep the shape above. Pending
+cache clusters and replication groups are deleted before runtime pruning,
+already-deleted records still verify and remove nested ElastiCache containers,
+and cleanup failures emit `SANDBOX_ERROR` while keeping retryable checkpoints.
 
 ### Error envelope
 
@@ -275,11 +303,17 @@ MiniStack receives these nested-container environment variables:
   `OPENSEARCH_DATAPLANE`, `OPENSEARCH_DASHBOARDS`, `LAMBDA_EXECUTOR`,
   `LAMBDA_STRICT`, `ELASTICACHE_CLUSTER_MODE_REAL`, and
   `MINISTACK_RDS_PUBLIC_ENDPOINT`, serialized deterministically as decimal ports,
-  `0`/`1` flags, and `local`/`docker` executors.
+  `0`/`1` flags, and `local`/`docker` executors. `ELASTICACHE_CLUSTER_MODE_REAL`
+  is `1` when `[cloud.ministack].elasticache_cluster_mode_real = true` or
+  `[services.redis].cluster_mode = true`; both cache services require nested
+  containers so `DOCKER_NETWORK` and `ELASTICACHE_BASE_PORT` are present.
 
 When the runtime cannot support nested containers (for example Windows
 named-pipe or WSLc), `ether up` emits a warning and starts MiniStack without a
-socket mount or nested env. Missing or inaccessible sockets surface actionable
+socket mount or nested env; enabling `[services.redis]` or
+`[services.memcached]` on an unsupported runtime fails with a clear `runtime`
+error naming `DOCKER_NETWORK` and cluster mode instead of provisioning an
+unreachable cache. Missing or inaccessible sockets surface actionable
 `runtime` or `socket_permission_denied` errors naming the socket path; fix access
 or set `[cloud.ministack].nested_containers = false`.
 - `[services.postgres]` provisions a real RDS database container through
@@ -328,8 +362,55 @@ or set `[cloud.ministack].nested_containers = false`.
     trusts a returned host port and preserves non-loopback addresses.
     `DOCKER_NETWORK` remains `ether-net-<sandbox>` in the MiniStack container
     environment.
-- `[services.redis]` (forward-compatible schema-only section): `enabled`
-  (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`).
+- `[services.redis]` provisions a real Redis or Valkey cache container through
+  MiniStack's local ElastiCache Query API using `CreateCacheCluster`,
+  `DescribeCacheClusters`, and `DeleteCacheCluster` for standalone caches, or
+  `CreateReplicationGroup`, `DescribeReplicationGroups`, and
+  `DeleteReplicationGroup` when `cluster_mode = true`. Enabling it requires
+  `[cloud.ministack].nested_containers = true` and automatically adds
+  `elasticache` to the MiniStack `SERVICES` list:
+  - `enabled` (boolean, default `true`).
+  - `image` (string, optional legacy field preserved for compatibility).
+  - `engine` (string, default `"redis"`; `redis` or `valkey`).
+  - `engine_version` (string, default `"7.0.12"` for Redis or `"8.0"` for
+    Valkey), `node_type` (string, default `"cache.t3.micro"`).
+  - `port` (integer, default `6379` for Redis/Valkey) in `1..=65535`.
+  - `instance_identifier` (string, optional): must match
+    `^[a-z][a-z0-9-]{0,62}$`; default is
+    `ether-<normalized-sandbox>-redis` (deterministic FNV-1a hash suffix when
+    longer than 63 characters).
+  - `auth_token` (string, optional): 1 to 128 printable ASCII non-whitespace
+    characters; requires `transit_encryption_enabled = true`. TLS without a
+    custom token uses the local dummy `ether-local`; custom tokens are redacted
+    as `<redacted>` in JSON and `%3Credacted%3E` in `REDIS_URL` and never stored
+    in checkpoints or events.
+  - `transit_encryption_enabled` (boolean, default `false`): requests TLS and
+    changes the URL scheme to `rediss` with `REDIS_TLS=true`.
+  - `cluster_mode` (boolean, default `false`): enables real cluster mode via a
+    replication group with `ELASTICACHE_CLUSTER_MODE_REAL=1`,
+    `DOCKER_NETWORK`, and `DOCKER_NETWORK`-reachable `cluster_endpoints`.
+  - `num_node_groups` (integer, `3..=500`, default `3` when cluster mode is on;
+    invalid when cluster mode is off) and `replicas_per_node_group` (integer,
+    `0..=5`, default `0`; invalid when cluster mode is off).
+  - Host endpoint resolution checks discovered nested container published ports
+    first; otherwise standalone caches map the engine port to
+    `ELASTICACHE_BASE_PORT` (default `16379`, Memcached uses the next slot), and
+    cluster mode preserves MiniStack-reported node addresses.
+- `[services.memcached]` provisions a real Memcached container through the same
+  ElastiCache Query API (`CreateCacheCluster`, `DescribeCacheClusters`,
+  `DeleteCacheCluster`) with `Engine=memcached`. Enabling it requires
+  `[cloud.ministack].nested_containers = true`:
+  - `enabled` (boolean, default `true`).
+  - `port` (integer, default `11211`) in `1..=65535`.
+  - `engine_version` (string, default `"1.6.17"`) and `node_type` (string,
+    default `"cache.t3.micro"`).
+  - `num_cache_nodes` (integer, `1..=40`, default `1`).
+  - `instance_identifier` (string, optional): must match
+    `^[a-z][a-z0-9-]{0,62}$`; default is
+    `ether-<normalized-sandbox>-memcached`.
+  - Bindings expose `MEMCACHED_SERVERS` (comma-joined unique `host:port`),
+    `MEMCACHED_HOST`, and `MEMCACHED_PORT`; Memcached has no auth, TLS, or
+    cluster-mode fields.
 - `[sink]` (forward-compatible schema-only section): `enabled` (boolean, default
   `true`), `webhook_url` (string), `smtp_host` (string), `smtp_port` (integer,
   `1..=65535`), `smtp_from` (string), `smtp_to` (array of strings).
@@ -386,6 +467,37 @@ smtp_to = ["dev@example.invalid"]
 ```
 
 
+### ElastiCache Redis/Valkey and Memcached manifest example
+
+```toml
+[sandbox]
+name = "demo-cache"
+startup_timeout_ms = 60000
+
+[cloud.ministack]
+port = 4566
+elasticache_base_port = 16539
+
+[services.redis]
+enabled = true
+engine = "valkey"
+engine_version = "8.0"
+node_type = "cache.t3.micro"
+port = 6379
+auth_token = "ether-local"
+transit_encryption_enabled = true
+cluster_mode = true
+num_node_groups = 3
+replicas_per_node_group = 0
+
+[services.memcached]
+enabled = true
+engine_version = "1.6.17"
+node_type = "cache.t3.micro"
+port = 11211
+num_cache_nodes = 1
+```
+
 ### Postgres/pgvector manifest example
 
 ```toml
@@ -424,12 +536,18 @@ init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_sm
   `state`, `container_id`, `container_name`, `network_id`, `network_name`,
   `endpoint_url`, `port`, `image`, `started_at_unix_secs`,
   `updated_at_unix_secs`, `seeded_buckets`, `seeded_tables`, `warnings`,
-  `nested_containers`, `runtime_socket`, and optional `database` (fixed order
-  `service`, `engine`, `engine_version`, `instance_class`, `allocated_storage`,
+  `nested_containers`, `runtime_socket`, and optional `database`, `redis`, and
+  `memcached` records (the database record has fixed order `service`, `engine`,
+  `engine_version`, `instance_class`, `allocated_storage`,
   `instance_identifier`, `host`, `port`, `database`, `user`, `status`,
-  `nested_container_name`, `extensions`, `init_sql_applied`; no password is
-  persisted). The nested/warning/database fields are additive and default
-  cleanly when older checkpoints are loaded. `prune` removes the checkpoint.
+  `nested_container_name`, `extensions`, `init_sql_applied`; cache records use
+  `service`, `engine`, `engine_version`, `node_type`, `instance_identifier`,
+  `host`, `port`, `endpoints`, `cluster_mode`, `cluster_endpoints`,
+  `num_node_groups`, `replicas_per_node_group`, `num_cache_nodes`,
+  `auth_token_enabled`, `transit_encryption_enabled`, `status`,
+  `nested_container_name`). No password or `auth_token` is persisted. The
+  nested/warning/service fields are additive and default cleanly when older
+  checkpoints are loaded. `prune` removes the checkpoint.
 - Events: `.ether/sandboxes/<sandbox-id>.events.jsonl` is append-only JSONL.
   Each line is one compact object with fixed key order `schema_version`,
   `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
@@ -440,11 +558,14 @@ init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_sm
   `IMAGE_VERIFIED`, `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`,
   `SEED_COMPLETED`), then `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on
   `prune`. `status` emits no events and `prune` keeps the append-only event file.
-- RDS provisioning failures or seed errors emit `SANDBOX_ERROR` with redacted
-  detail, attempt best-effort `DeleteDBInstance` plus container/network cleanup,
-  persist a `FAILED` checkpoint, and never emit `SEED_COMPLETED`. `down` and
-  `prune` failures emit `SANDBOX_ERROR` and keep retryable checkpoints without
-  emitting `SANDBOX_STOPPED` or `SANDBOX_PRUNED`.
+- RDS and ElastiCache provisioning failures emit `SANDBOX_ERROR` with redacted
+  detail (including raw and form-encoded auth tokens), attempt best-effort
+  `DeleteDBInstance` and `DeleteCacheCluster`/`DeleteReplicationGroup` plus
+  container/network cleanup, persist a `FAILED` checkpoint, and never emit
+  `SEED_COMPLETED`. `down` and `prune` failures emit `SANDBOX_ERROR` and keep
+  retryable checkpoints without emitting `SANDBOX_STOPPED` or `SANDBOX_PRUNED`.
+  `prune --all` and `down` also verify and remove nested
+  `ministack-elasticache` containers and report `removed_cache_instances`.
 - Environment overrides: `ETHER_CONTAINER_SOCKET` selects an explicit container
   socket path; `DOCKER_HOST` participates in runtime endpoint detection.
 - Cargo features: `oss` is the default build edition; `pro` enables the
