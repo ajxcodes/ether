@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::domain::{EtherError, RuntimeHealthReport, RuntimeStatus};
+use crate::infrastructure::remediation::append_remediation_hints;
 use crate::infrastructure::runtime_client::{SocketContainerRuntime, SystemCommandRunner};
 use crate::infrastructure::socket_detection::{
     DetectedRuntime, Endpoint, SocketDetector, SystemEnvironment,
@@ -32,6 +33,8 @@ pub async fn diagnose_runtime() -> Result<RuntimeHealthReport, EtherError> {
     let outcome = detector.discover(&environment, None);
 
     let Some(detected) = outcome.selected else {
+        let mut warnings = outcome.warnings;
+        append_remediation_hints(&mut warnings, None);
         return RuntimeHealthReport::new(
             RuntimeStatus::Unavailable,
             "none",
@@ -40,7 +43,7 @@ pub async fn diagnose_runtime() -> Result<RuntimeHealthReport, EtherError> {
             false,
             outcome.arch,
             outcome.os,
-            outcome.warnings,
+            warnings,
         );
     };
 
@@ -68,8 +71,4 @@ pub async fn diagnose_runtime() -> Result<RuntimeHealthReport, EtherError> {
             unavailable_from_detected(&detected, "WSL bridge transport is not supported")
         }
     }
-}
-
-pub async fn detect_runtime_health() -> Result<RuntimeHealthReport, EtherError> {
-    diagnose_runtime().await
 }

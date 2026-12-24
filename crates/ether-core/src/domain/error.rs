@@ -18,6 +18,10 @@ pub enum EtherError {
     Event(String),
     #[error("socket transport error: {0}")]
     Socket(String),
+    #[error("port conflict: {0}")]
+    PortConflict(String),
+    #[error("socket permission denied: {0}")]
+    SocketPermissionDenied(String),
     #[error("not implemented: {0}")]
     NotImplemented(String),
     #[error("workspace error: {0}")]

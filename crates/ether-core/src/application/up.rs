@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
+use super::lifecycle;
 use crate::domain::{
-    format_iso8601_utc, managed_labels, ministack_container_name, ministack_endpoint_url,
-    sandbox_network_name, ContainerSpec, EtherError, EtherManifest, LifecycleEvent,
-    LifecycleEventKind, PortBinding, SandboxId, SandboxRecord, SandboxState,
-    MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
+    managed_labels, ministack_container_name, ministack_endpoint_url, sandbox_network_name,
+    ContainerSpec, EtherError, EtherManifest, LifecycleEventKind, PortBinding, SandboxId,
+    SandboxRecord, SandboxState, MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -190,25 +190,11 @@ impl<'a> UpUseCase<'a> {
         duration_ms: Option<u64>,
         detail: Option<String>,
     ) -> Result<(), EtherError> {
-        let mut event = LifecycleEvent::new(id.clone(), kind, format_iso8601_utc(timestamp_ms));
-        if let Some(duration_ms) = duration_ms {
-            event = event.with_duration_ms(duration_ms);
-        }
-        if let Some(detail) = detail {
-            event = event.with_detail(detail);
-        }
-        self.events.emit(&event)
+        lifecycle::emit(self.events, id, kind, timestamp_ms, duration_ms, detail)
     }
 
     fn fail_event(&mut self, id: &SandboxId, start_ms: u64, error: EtherError) -> EtherError {
-        let now_ms = self.clock.now_unix_millis();
-        let _ = self.emit_event(
-            id,
-            LifecycleEventKind::SandboxError,
-            now_ms,
-            Some(now_ms.saturating_sub(start_ms)),
-            Some(error.to_string()),
-        );
+        let _ = lifecycle::emit_error(self.events, self.clock, id, start_ms, &error);
         error
     }
 
@@ -239,8 +225,8 @@ fn elapsed_ms(clock: &dyn Clock, start_ms: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::application::test_support::{
-        CallLog, FixedClock, RecordingCloudProvisioner, RecordingEventSink, RecordingRepository,
-        RecordingRuntime,
+        block_on, CallLog, FixedClock, RecordingCloudProvisioner, RecordingEventSink,
+        RecordingRepository, RecordingRuntime,
     };
     use crate::domain::{
         CloudConfig, MiniStackConfig, SandboxConfig, ServicesConfig, LABEL_MANAGED_KEY,
@@ -266,13 +252,6 @@ mod tests {
         )
     }
 
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(future)
-    }
-
     #[test]
     fn up_orchestrates_image_network_container_health_seed_and_events() {
         let calls = CallLog::new();
@@ -290,7 +269,7 @@ mod tests {
         let network_name = sandbox_network_name(&id);
         let endpoint = ministack_endpoint_url(MINISTACK_CONTAINER_PORT);
 
-        let record = run_async(
+        let record = block_on(
             UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
                 .execute(&manifest),
         )
@@ -363,7 +342,7 @@ mod tests {
         let container_name = ministack_container_name(&id);
         let network_name = sandbox_network_name(&id);
 
-        let result = run_async(
+        let result = block_on(
             UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
                 .execute(&manifest),
         );

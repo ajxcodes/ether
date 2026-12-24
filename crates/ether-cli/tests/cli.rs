@@ -1,3 +1,5 @@
+#![deny(unused_must_use)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -645,6 +647,10 @@ fn doctor_json_reports_unavailable_schema_deterministically() {
     let expected_warnings = vec![
         format!("explicit container socket override is not a usable socket: {missing_string}"),
         "no supported container runtime endpoint detected".to_string(),
+        "hint: grant Docker socket access with: sudo usermod -aG docker \"$USER\" && newgrp docker"
+            .to_string(),
+        "hint: start the rootless Podman socket with: systemctl --user enable --now podman.socket"
+            .to_string(),
     ];
     let warnings_json = serde_json::to_string(&expected_warnings).expect("warnings json");
     let expected = format!(
@@ -682,7 +688,7 @@ fn doctor_human_output_is_deterministic() {
         );
     }
     let expected = format!(
-        "status: unavailable\nengine: none\nversion: none\nsocket_path: none\nrootless: false\narch: {}\nos: {}\nwarnings:\n  - explicit container socket override is not a usable socket: {missing_string}\n  - no supported container runtime endpoint detected\n",
+        "status: unavailable\nengine: none\nversion: none\nsocket_path: none\nrootless: false\narch: {}\nos: {}\nwarnings:\n  - explicit container socket override is not a usable socket: {missing_string}\n  - no supported container runtime endpoint detected\n  - hint: grant Docker socket access with: sudo usermod -aG docker \"$USER\" && newgrp docker\n  - hint: start the rootless Podman socket with: systemctl --user enable --now podman.socket\n",
         std::env::consts::ARCH,
         std::env::consts::OS,
     );
@@ -701,6 +707,7 @@ mod mock_support {
     pub struct MockState {
         pub alive: bool,
         pub port: u16,
+        pub port_conflict: bool,
     }
 
     fn reason_phrase(status: u16) -> &'static str {
@@ -765,6 +772,15 @@ mod mock_support {
             );
         }
         if method == "POST" && base.starts_with("/containers/") && base.ends_with("/start") {
+            let port_conflict = state.lock().expect("state mutex").port_conflict;
+            if port_conflict {
+                return (
+                    500,
+                    "application/json",
+                    "{\"message\":\"Bind for 127.0.0.1:4566 failed: port is already allocated\"}"
+                        .to_string(),
+                );
+            }
             state.lock().expect("state mutex").alive = true;
             return (204, "application/json", String::new());
         }
@@ -878,14 +894,21 @@ mod mock_support {
         let _ = stream.flush();
     }
 
-    pub fn spawn_mock_server(socket_path: &Path) -> (u16, Arc<Mutex<MockState>>) {
+    fn spawn_mock_server_with_options(
+        socket_path: &Path,
+        port_conflict: bool,
+    ) -> (u16, Arc<Mutex<MockState>>) {
         let tcp = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
         let port = tcp.local_addr().expect("local addr").port();
-        let state = Arc::new(Mutex::new(MockState { alive: false, port }));
+        let state = Arc::new(Mutex::new(MockState {
+            alive: false,
+            port,
+            port_conflict,
+        }));
 
         let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
         let unix_state = state.clone();
-        thread::spawn(move || {
+        let _ = thread::spawn(move || {
             for stream in unix.incoming() {
                 let Ok(mut stream) = stream else { break };
                 handle_stream(&mut stream, &unix_state);
@@ -893,7 +916,7 @@ mod mock_support {
         });
 
         let tcp_state = state.clone();
-        thread::spawn(move || {
+        let _ = thread::spawn(move || {
             for stream in tcp.incoming() {
                 let Ok(mut stream) = stream else { break };
                 handle_stream(&mut stream, &tcp_state);
@@ -901,6 +924,16 @@ mod mock_support {
         });
 
         (port, state)
+    }
+
+    pub fn spawn_mock_server(socket_path: &Path) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, false)
+    }
+
+    pub fn spawn_mock_server_with_port_conflict(
+        socket_path: &Path,
+    ) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, true)
     }
 }
 
@@ -1204,4 +1237,202 @@ fn status_and_prune_json_work_without_runtime_and_reconcile_checkpoints() {
     assert!(final_events
         .iter()
         .any(|event| event["kind"] == "SANDBOX_PRUNED"));
+}
+
+#[test]
+fn doctor_json_reports_unavailable_socket_remediation_hints() {
+    let missing = unique_temp_path("ether-cli-doctor-hints").join("podman.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let json_raw = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let report = parse_json(&json_raw);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["status"], "unavailable");
+    let warnings = report["data"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("sudo usermod -aG docker \"$USER\" && newgrp docker")));
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("systemctl --user enable --now podman.socket")));
+
+    let human = stdout(ether_with_env(&["doctor"], &env, &["DOCKER_HOST"]));
+    assert!(human.contains("sudo usermod -aG docker \"$USER\" && newgrp docker"));
+    assert!(human.contains("systemctl --user enable --now podman.socket"));
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reconciles_externally_killed_container_with_mock_runtime() {
+    let workspace = TempWorkspace::new("ether-cli-killed-container");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let _ = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    state.lock().expect("state mutex").alive = false;
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["status"], "STOPPED");
+    assert_eq!(status["data"]["container_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["container_state"], "missing");
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["state"], "STOPPED");
+    assert_eq!(checkpoint["container_id"], serde_json::Value::Null);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert!(prune["data"]["removed_sandboxes"]
+        .as_array()
+        .expect("removed sandboxes")
+        .iter()
+        .any(|value| value == "ether"));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_port_conflict_error_code() {
+    let workspace = TempWorkspace::new("ether-cli-port-conflict");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (_port, _state) = mock_support::spawn_mock_server_with_port_conflict(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = 4566\n",
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "port_conflict");
+    let message = value["error"]["message"]
+        .as_str()
+        .expect("error message string");
+    assert!(message.contains("4566"), "{message}");
+    assert!(message.contains("[cloud.ministack].port"), "{message}");
+    assert!(!workspace
+        .path()
+        .join(".ether/sandboxes/ether.json")
+        .exists());
+}
+
+#[cfg(unix)]
+fn permission_denied_socket(
+    workspace: &TempWorkspace,
+) -> Option<(PathBuf, std::os::unix::net::UnixListener)> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let socket_path = workspace.path().join("docker.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o000))
+        .expect("chmod permission denied socket");
+    if UnixStream::connect(&socket_path).is_ok() {
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        return None;
+    }
+    Some((socket_path, listener))
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_json_reports_permission_denied_socket_with_remediation_hint() {
+    let workspace = TempWorkspace::new("ether-cli-doctor-permission");
+    let Some((socket_path, _listener)) = permission_denied_socket(&workspace) else {
+        return;
+    };
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let report = parse_json(&raw);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["status"], "unavailable");
+    let warnings = report["data"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("container socket permission denied")));
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("sudo usermod -aG docker \"$USER\" && newgrp docker")));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_socket_permission_denied_code() {
+    let workspace = TempWorkspace::new("ether-cli-up-permission");
+    let Some((socket_path, _listener)) = permission_denied_socket(&workspace) else {
+        return;
+    };
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "socket_permission_denied");
 }

@@ -207,6 +207,13 @@ impl SandboxRecord {
         self.updated_at_unix_secs = updated_at_unix_secs;
         self
     }
+
+    pub fn mark_stopped(&mut self, now_unix_secs: u64) {
+        self.state = SandboxState::Stopped;
+        self.container_id = None;
+        self.started_at_unix_secs = None;
+        self.updated_at_unix_secs = Some(now_unix_secs);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

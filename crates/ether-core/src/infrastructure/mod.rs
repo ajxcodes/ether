@@ -1,8 +1,10 @@
 mod clock;
 mod doctor_runtime;
 mod events;
+mod json;
 mod manifest;
 mod ministack;
+mod remediation;
 mod runtime_client;
 mod runtime_factory;
 mod socket;
@@ -13,8 +15,8 @@ mod workspace_files;
 mod wslc;
 
 pub use clock::SystemClock;
-pub use doctor_runtime::{detect_runtime_health, diagnose_runtime};
-pub use events::{JsonlEventSink, JsonlSandboxEventSink};
+pub use doctor_runtime::diagnose_runtime;
+pub use events::JsonlSandboxEventSink;
 pub use manifest::FileManifestLoader;
 pub use ministack::{backoff_delays_until_timeout, next_backoff_ms, HttpMinistackClient};
 pub use runtime_client::{

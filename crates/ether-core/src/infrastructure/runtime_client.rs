@@ -7,6 +7,8 @@ use crate::domain::{
     ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
     RuntimeStatus,
 };
+use crate::infrastructure::json::{bool_field, string_field};
+use crate::infrastructure::remediation::append_remediation_hints;
 use crate::infrastructure::socket::SocketTransport;
 use crate::infrastructure::socket_detection::{DetectedRuntime, Endpoint, RuntimeProvider};
 use crate::ports::ContainerRuntime;
@@ -88,16 +90,36 @@ fn fallback_program_name(provider: RuntimeProvider) -> Option<&'static str> {
     }
 }
 
+fn transport_error(context: &'static str, error: EtherError) -> EtherError {
+    match error {
+        EtherError::SocketPermissionDenied(detail) => {
+            EtherError::SocketPermissionDenied(format!("{context}: {detail}"))
+        }
+        _ => EtherError::Runtime(context.to_string()),
+    }
+}
+
+fn port_conflict_response(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "port is already allocated",
+        "address already in use",
+        "port already in use",
+        "ports are not available",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn port_conflict_error(port: u16) -> EtherError {
+    EtherError::PortConflict(format!(
+        "host port {port} is already in use; set [cloud.ministack].port in .ether.toml to a free port, or stop the process listening on port {port}"
+    ))
+}
+
 fn parse_health_fields(value: &Value) -> Option<(Option<String>, Option<bool>)> {
-    let version = value
-        .get("Version")
-        .or_else(|| value.get("ServerVersion"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let rootless = value
-        .get("Rootless")
-        .or_else(|| value.get("rootless"))
-        .and_then(Value::as_bool);
+    let version = string_field(value, &["Version", "ServerVersion"]).map(str::to_string);
+    let rootless = bool_field(value, &["Rootless", "rootless"]);
     if version.is_some() || rootless.is_some() {
         Some((version, rootless))
     } else {
@@ -107,11 +129,7 @@ fn parse_health_fields(value: &Value) -> Option<(Option<String>, Option<bool>)> 
 
 fn parse_image_id(body: &[u8]) -> Option<String> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        if let Some(id) = value
-            .get("Id")
-            .or_else(|| value.get("id"))
-            .and_then(Value::as_str)
-        {
+        if let Some(id) = string_field(&value, &["Id", "id"]) {
             return Some(id.to_string());
         }
     }
@@ -119,11 +137,7 @@ fn parse_image_id(body: &[u8]) -> Option<String> {
     let mut found = None;
     for line in text.lines() {
         if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if let Some(id) = value
-                .get("Id")
-                .or_else(|| value.get("id"))
-                .and_then(Value::as_str)
-            {
+            if let Some(id) = string_field(&value, &["Id", "id"]) {
                 found = Some(id.to_string());
             }
         }
@@ -135,27 +149,18 @@ fn parse_container_status(
     value: &Value,
     fallback_name: &str,
 ) -> Result<ContainerStatus, EtherError> {
-    let id = value
-        .get("Id")
-        .or_else(|| value.get("id"))
-        .and_then(Value::as_str)
+    let id = string_field(value, &["Id", "id"])
         .ok_or_else(|| EtherError::Runtime("inspect response missing Id".to_string()))?;
-    let raw_name = value
-        .get("Name")
-        .or_else(|| value.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or(fallback_name);
+    let raw_name = string_field(value, &["Name", "name"]).unwrap_or(fallback_name);
     let name = raw_name.trim_start_matches('/').to_string();
     let state_object = value.get("State");
     let running = state_object
-        .and_then(|state| state.get("Running"))
-        .and_then(Value::as_bool)
-        .or_else(|| value.get("Running").and_then(Value::as_bool))
+        .and_then(|state| bool_field(state, &["Running"]))
+        .or_else(|| bool_field(value, &["Running"]))
         .unwrap_or(false);
     let state = state_object
-        .and_then(|state| state.get("Status"))
-        .and_then(Value::as_str)
-        .or_else(|| value.get("Status").and_then(Value::as_str))
+        .and_then(|state| string_field(state, &["Status"]))
+        .or_else(|| string_field(value, &["Status"]))
         .or_else(|| state_object.and_then(Value::as_str))
         .unwrap_or("unknown")
         .to_string();
@@ -164,9 +169,8 @@ fn parse_container_status(
         .and_then(Value::as_i64)
         .and_then(|code| i32::try_from(code).ok());
     let started_at = state_object
-        .and_then(|state| state.get("StartedAt"))
-        .or_else(|| value.get("StartedAt"))
-        .and_then(Value::as_str)
+        .and_then(|state| string_field(state, &["StartedAt"]))
+        .or_else(|| string_field(value, &["StartedAt"]))
         .map(str::to_string);
     let mut ports = Vec::new();
     if let Some(ports_object) = value
@@ -276,28 +280,27 @@ impl SocketContainerRuntime {
         &self.runtime
     }
 
-    fn probe_socket_version(&self) -> Option<(String, Option<bool>)> {
-        let ping = self
-            .transport
-            .exchange(http_request("GET", "http://localhost/_ping", Vec::new()))
-            .ok()?;
+    fn probe_socket_version(&self) -> Result<Option<(String, Option<bool>)>, EtherError> {
+        let ping =
+            self.transport
+                .exchange(http_request("GET", "http://localhost/_ping", Vec::new()))?;
         if !ping.status().is_success() {
-            return None;
+            return Ok(None);
         }
-        let version_response = self
-            .transport
-            .exchange(http_request("GET", "http://localhost/version", Vec::new()))
-            .ok()?;
+        let version_response =
+            self.transport
+                .exchange(http_request("GET", "http://localhost/version", Vec::new()))?;
         if !version_response.status().is_success() {
-            return None;
+            return Ok(None);
         }
-        let value: Value = serde_json::from_slice(version_response.body()).ok()?;
-        let version = value.get("Version").and_then(Value::as_str)?.to_string();
-        let rootless = value
-            .get("Rootless")
-            .or_else(|| value.get("rootless"))
-            .and_then(Value::as_bool);
-        Some((version, rootless))
+        let Ok(value) = serde_json::from_slice::<Value>(version_response.body()) else {
+            return Ok(None);
+        };
+        let Some(version) = string_field(&value, &["Version"]) else {
+            return Ok(None);
+        };
+        let rootless = bool_field(&value, &["Rootless", "rootless"]);
+        Ok(Some((version.to_string(), rootless)))
     }
 
     fn unavailable_report(&self, warnings: Vec<String>) -> Result<RuntimeHealthReport, EtherError> {
@@ -318,16 +321,13 @@ impl SocketContainerRuntime {
         let response = self
             .transport
             .exchange(http_request("GET", &uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("network lookup request failed".to_string()))?;
+            .map_err(|error| transport_error("network lookup request failed", error))?;
         if !response.status().is_success() {
             return Err(EtherError::Runtime("network lookup failed".to_string()));
         }
         let value: Value = serde_json::from_slice(response.body())
             .map_err(|_| EtherError::Runtime("invalid network lookup response".to_string()))?;
-        let id = value
-            .get("Id")
-            .or_else(|| value.get("id"))
-            .and_then(Value::as_str)
+        let id = string_field(&value, &["Id", "id"])
             .ok_or_else(|| EtherError::Runtime("network lookup response missing Id".to_string()))?;
         NetworkId::new(id)
     }
@@ -356,18 +356,27 @@ impl ContainerRuntime for SocketContainerRuntime {
 
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
         let mut warnings = self.runtime.warnings.clone();
-        if let Some((version, rootless)) = self.probe_socket_version() {
-            let rootless = rootless.unwrap_or(self.runtime.rootless);
-            return RuntimeHealthReport::new(
-                RuntimeStatus::Ok,
-                self.runtime.provider.engine_name(),
-                Some(version),
-                self.runtime.socket_path.clone(),
-                rootless,
-                self.runtime.arch.clone(),
-                self.runtime.os.clone(),
-                warnings,
-            );
+        match self.probe_socket_version() {
+            Ok(Some((version, rootless))) => {
+                let rootless = rootless.unwrap_or(self.runtime.rootless);
+                return RuntimeHealthReport::new(
+                    RuntimeStatus::Ok,
+                    self.runtime.provider.engine_name(),
+                    Some(version),
+                    self.runtime.socket_path.clone(),
+                    rootless,
+                    self.runtime.arch.clone(),
+                    self.runtime.os.clone(),
+                    warnings,
+                );
+            }
+            Ok(None) => {}
+            Err(EtherError::SocketPermissionDenied(detail)) => {
+                warnings.push(format!("container socket permission denied: {detail}"));
+                append_remediation_hints(&mut warnings, Some(self.runtime.provider.engine_name()));
+                return self.unavailable_report(warnings);
+            }
+            Err(_) => {}
         }
 
         let Some(program) = fallback_program_name(self.runtime.provider) else {
@@ -421,6 +430,7 @@ impl ContainerRuntime for SocketContainerRuntime {
                 let id = parse_image_id(response.body());
                 Ok(ImageInfo::new(image, id))
             }
+            Err(error @ EtherError::SocketPermissionDenied(_)) => Err(error),
             _ => self.ensure_image_fallback(image),
         }
     }
@@ -443,17 +453,13 @@ impl ContainerRuntime for SocketContainerRuntime {
                 "http://localhost/networks/create",
                 body,
             ))
-            .map_err(|_| EtherError::Runtime("network create request failed".to_string()))?;
+            .map_err(|error| transport_error("network create request failed", error))?;
         if response.status().is_success() {
             let value: Value = serde_json::from_slice(response.body())
                 .map_err(|_| EtherError::Runtime("invalid network create response".to_string()))?;
-            let id = value
-                .get("Id")
-                .or_else(|| value.get("id"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    EtherError::Runtime("network create response missing Id".to_string())
-                })?;
+            let id = string_field(&value, &["Id", "id"]).ok_or_else(|| {
+                EtherError::Runtime("network create response missing Id".to_string())
+            })?;
             return NetworkId::new(id);
         }
         let body_text = String::from_utf8_lossy(response.body()).to_lowercase();
@@ -468,7 +474,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let response = self
             .transport
             .exchange(http_request("DELETE", &uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("remove network request failed".to_string()))?;
+            .map_err(|error| transport_error("remove network request failed", error))?;
         if response.status().is_success() || response.status().as_u16() == 404 {
             Ok(())
         } else {
@@ -541,6 +547,12 @@ impl ContainerRuntime for SocketContainerRuntime {
             EtherError::Runtime("container create serialization failed".to_string())
         })?;
 
+        let port = spec
+            .ports
+            .first()
+            .map(|binding| binding.host_port)
+            .unwrap_or(0);
+
         let create_uri = format!(
             "http://localhost/containers/create?name={}",
             percent_encode(&spec.name)
@@ -548,16 +560,16 @@ impl ContainerRuntime for SocketContainerRuntime {
         let create_response = self
             .transport
             .exchange(http_request("POST", &create_uri, body))
-            .map_err(|_| EtherError::Runtime("container create request failed".to_string()))?;
+            .map_err(|error| transport_error("container create request failed", error))?;
         if !create_response.status().is_success() {
+            if port_conflict_response(create_response.body()) {
+                return Err(port_conflict_error(port));
+            }
             return Err(EtherError::Runtime("container create failed".to_string()));
         }
         let create_value: Value = serde_json::from_slice(create_response.body())
             .map_err(|_| EtherError::Runtime("invalid container create response".to_string()))?;
-        let id = create_value
-            .get("Id")
-            .or_else(|| create_value.get("id"))
-            .and_then(Value::as_str)
+        let id = string_field(&create_value, &["Id", "id"])
             .ok_or_else(|| EtherError::Runtime("container create response missing Id".to_string()))?
             .to_string();
 
@@ -565,8 +577,11 @@ impl ContainerRuntime for SocketContainerRuntime {
         let start_response = self
             .transport
             .exchange(http_request("POST", &start_uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("container start request failed".to_string()))?;
+            .map_err(|error| transport_error("container start request failed", error))?;
         if !start_response.status().is_success() {
+            if port_conflict_response(start_response.body()) {
+                return Err(port_conflict_error(port));
+            }
             return Err(EtherError::Runtime("container start failed".to_string()));
         }
 
@@ -588,7 +603,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let response = self
             .transport
             .exchange(http_request("GET", &uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("inspect container request failed".to_string()))?;
+            .map_err(|error| transport_error("inspect container request failed", error))?;
         if response.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -608,7 +623,7 @@ impl ContainerRuntime for SocketContainerRuntime {
                 "http://localhost/containers/json?all=1",
                 Vec::new(),
             ))
-            .map_err(|_| EtherError::Runtime("list containers request failed".to_string()))?;
+            .map_err(|error| transport_error("list containers request failed", error))?;
         if !response.status().is_success() {
             return Err(EtherError::Runtime("list containers failed".to_string()));
         }
@@ -619,25 +634,19 @@ impl ContainerRuntime for SocketContainerRuntime {
         })?;
         let mut containers = Vec::with_capacity(items.len());
         for item in items {
-            let id = item
-                .get("Id")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    EtherError::Runtime("container list entry missing Id".to_string())
-                })?;
+            let id = string_field(item, &["Id", "id"]).ok_or_else(|| {
+                EtherError::Runtime("container list entry missing Id".to_string())
+            })?;
             let raw_name = item
                 .get("Names")
                 .and_then(Value::as_array)
                 .and_then(|names| names.first())
                 .and_then(Value::as_str)
-                .or_else(|| item.get("Name").and_then(Value::as_str))
+                .or_else(|| string_field(item, &["Name", "name"]))
                 .unwrap_or(id);
             let name = raw_name.trim_start_matches('/').to_string();
-            let state = item
-                .get("State")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("Status").and_then(Value::as_str))
+            let state = string_field(item, &["State"])
+                .or_else(|| string_field(item, &["Status"]))
                 .unwrap_or("unknown")
                 .to_string();
             let running = state.eq_ignore_ascii_case("running")
@@ -653,7 +662,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let stop_response = self
             .transport
             .exchange(http_request("POST", &stop_uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("stop container request failed".to_string()))?;
+            .map_err(|error| transport_error("stop container request failed", error))?;
         let stop_status = stop_response.status().as_u16();
         if !(stop_response.status().is_success() || matches!(stop_status, 304 | 404)) {
             return Err(EtherError::Runtime("stop container failed".to_string()));
@@ -663,7 +672,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let delete_response = self
             .transport
             .exchange(http_request("DELETE", &delete_uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("remove container request failed".to_string()))?;
+            .map_err(|error| transport_error("remove container request failed", error))?;
         if delete_response.status().is_success() || delete_response.status().as_u16() == 404 {
             Ok(())
         } else {
@@ -680,7 +689,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let response = self
             .transport
             .exchange(http_request("POST", &uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("prune containers request failed".to_string()))?;
+            .map_err(|error| transport_error("prune containers request failed", error))?;
         if !response.status().is_success() {
             return Err(EtherError::Runtime("prune containers failed".to_string()));
         }
@@ -715,7 +724,7 @@ impl ContainerRuntime for SocketContainerRuntime {
         let response = self
             .transport
             .exchange(http_request("GET", &uri, Vec::new()))
-            .map_err(|_| EtherError::Runtime("list networks request failed".to_string()))?;
+            .map_err(|error| transport_error("list networks request failed", error))?;
         if !response.status().is_success() {
             return Err(EtherError::Runtime("list networks failed".to_string()));
         }
@@ -726,25 +735,18 @@ impl ContainerRuntime for SocketContainerRuntime {
         })?;
         let mut removed = Vec::with_capacity(items.len());
         for item in items {
-            let id = item
-                .get("Id")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
+            let id = string_field(item, &["Id", "id"])
                 .ok_or_else(|| EtherError::Runtime("network entry missing Id".to_string()))?;
             let delete_uri = format!("http://localhost/networks/{}", percent_encode(id));
             let delete_response = self
                 .transport
                 .exchange(http_request("DELETE", &delete_uri, Vec::new()))
-                .map_err(|_| EtherError::Runtime("remove network request failed".to_string()))?;
+                .map_err(|error| transport_error("remove network request failed", error))?;
             if !(delete_response.status().is_success() || delete_response.status().as_u16() == 404)
             {
                 return Err(EtherError::Runtime("prune networks failed".to_string()));
             }
-            let name = item
-                .get("Name")
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(id);
+            let name = string_field(item, &["Name", "name"]).unwrap_or(id);
             removed.push(NetworkId::new(name)?);
         }
         Ok(removed)
@@ -827,6 +829,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::application::test_support::block_on;
     use crate::domain::{SandboxId, VolumeMount};
     use crate::infrastructure::socket::decode_response;
 
@@ -907,13 +910,6 @@ mod tests {
         }
     }
 
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime")
-            .block_on(future)
-    }
-
     fn response(status: u16, body: &[u8]) -> http::Response<Vec<u8>> {
         http::Response::builder()
             .status(status)
@@ -982,7 +978,7 @@ mod tests {
             Arc::new(runner.clone()),
         );
 
-        let report = run_async(runtime.probe_health()).expect("health report");
+        let report = block_on(runtime.probe_health()).expect("health report");
         assert_eq!(report.status, RuntimeStatus::Ok);
         assert_eq!(report.engine, "podman");
         assert_eq!(report.version.as_deref(), Some("5.2.1"));
@@ -1029,7 +1025,7 @@ mod tests {
             Arc::new(podman_transport),
             Arc::new(podman_runner.clone()),
         );
-        let report = run_async(podman.probe_health()).expect("podman fallback");
+        let report = block_on(podman.probe_health()).expect("podman fallback");
         assert_eq!(report.status, RuntimeStatus::Degraded);
         assert_eq!(report.engine, "podman");
         assert_eq!(report.version.as_deref(), Some("5.3.0"));
@@ -1069,7 +1065,7 @@ mod tests {
             Arc::new(docker_transport),
             Arc::new(docker_runner.clone()),
         );
-        let report = run_async(docker.probe_health()).expect("docker fallback");
+        let report = block_on(docker.probe_health()).expect("docker fallback");
         assert_eq!(report.status, RuntimeStatus::Degraded);
         assert_eq!(report.engine, "docker");
         assert_eq!(report.version.as_deref(), Some("27.0.1"));
@@ -1103,7 +1099,7 @@ mod tests {
             Arc::new(failing_transport),
             Arc::new(failing_runner),
         );
-        let report = run_async(failing.probe_health()).expect("unavailable report");
+        let report = block_on(failing.probe_health()).expect("unavailable report");
         assert_eq!(report.status, RuntimeStatus::Unavailable);
         assert_eq!(report.engine, "podman");
         assert_eq!(report.version, None);
@@ -1153,7 +1149,7 @@ mod tests {
             Arc::new(runner),
         );
 
-        let image = run_async(runtime.ensure_image("ghcr.io/example/demo:1")).expect("image");
+        let image = block_on(runtime.ensure_image("ghcr.io/example/demo:1")).expect("image");
         assert_eq!(
             image,
             ImageInfo::new("ghcr.io/example/demo:1", Some("sha256:image".to_string()))
@@ -1161,7 +1157,7 @@ mod tests {
 
         let mut labels = BTreeMap::new();
         labels.insert("ether.sandbox".to_string(), "sbx-1".to_string());
-        let network = run_async(runtime.ensure_network("ether-net", &labels)).expect("network");
+        let network = block_on(runtime.ensure_network("ether-net", &labels)).expect("network");
         assert_eq!(network.as_str(), "net-123");
 
         let mut spec_labels = BTreeMap::new();
@@ -1177,13 +1173,13 @@ mod tests {
             Some("ether-net".to_string()),
         )
         .expect("spec");
-        let instance = run_async(runtime.start_container(&spec)).expect("start");
+        let instance = block_on(runtime.start_container(&spec)).expect("start");
         assert_eq!(
             instance,
             ContainerInstance::new("ctr-123", "sbx-1", "ghcr.io/example/demo:1")
         );
 
-        let status = run_async(runtime.inspect_container("sbx-1"))
+        let status = block_on(runtime.inspect_container("sbx-1"))
             .expect("inspect")
             .expect("container status");
         assert_eq!(status.id, "ctr-123");
@@ -1193,11 +1189,11 @@ mod tests {
         assert_eq!(status.exit_code, Some(0));
 
         assert_eq!(
-            run_async(runtime.inspect_container("missing")).expect("inspect missing"),
+            block_on(runtime.inspect_container("missing")).expect("inspect missing"),
             None
         );
 
-        run_async(runtime.stop_and_remove_container("ctr-123")).expect("stop and remove");
+        block_on(runtime.stop_and_remove_container("ctr-123")).expect("stop and remove");
 
         let recorded = requests.lock().expect("requests mutex").clone();
         assert_eq!(recorded.len(), 8);
@@ -1275,7 +1271,7 @@ mod tests {
             Arc::new(RecordingCommandRunner::new()),
         );
 
-        let report = run_async(runtime.prune_by_label("ether.sandbox=1")).expect("prune");
+        let report = block_on(runtime.prune_by_label("ether.sandbox=1")).expect("prune");
         assert_eq!(
             report
                 .removed
@@ -1303,7 +1299,7 @@ mod tests {
             Arc::new(RecordingCommandRunner::new()),
         );
 
-        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-1-ministack"))
+        block_on(runtime.stop_and_remove_container("ether-sandbox-sbx-1-ministack"))
             .expect("already-stopped container removal succeeds");
 
         let recorded = requests.lock().expect("requests mutex").clone();
@@ -1337,15 +1333,14 @@ mod tests {
         );
 
         // `ether down` removal of a stopped container and its network.
-        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-down-ministack"))
+        block_on(runtime.stop_and_remove_container("ether-sandbox-sbx-down-ministack"))
             .expect("down removes stopped container");
-        run_async(runtime.remove_network("ether-net-sbx-down")).expect("down removes network");
+        block_on(runtime.remove_network("ether-net-sbx-down")).expect("down removes network");
 
         // `ether up` failure cleanup after a container was created but never started.
-        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-cleanup-ministack"))
+        block_on(runtime.stop_and_remove_container("ether-sandbox-sbx-cleanup-ministack"))
             .expect("cleanup removes created container");
-        run_async(runtime.remove_network("ether-net-sbx-cleanup"))
-            .expect("cleanup removes network");
+        block_on(runtime.remove_network("ether-net-sbx-cleanup")).expect("cleanup removes network");
 
         let recorded = requests.lock().expect("requests mutex").clone();
         assert_eq!(
@@ -1390,10 +1385,10 @@ mod tests {
 
         let mut labels = BTreeMap::new();
         labels.insert("ether".to_string(), "true".to_string());
-        let network = run_async(runtime.ensure_network("ether-net", &labels)).expect("network");
+        let network = block_on(runtime.ensure_network("ether-net", &labels)).expect("network");
         assert_eq!(network.as_str(), "net-existing");
 
-        run_async(runtime.stop_and_remove_container("ctr-gone")).expect("idempotent remove");
+        block_on(runtime.stop_and_remove_container("ctr-gone")).expect("idempotent remove");
 
         let recorded = requests.lock().expect("requests mutex").clone();
         assert_eq!(
@@ -1451,10 +1446,10 @@ mod tests {
         )
         .expect("spec")
         .with_port_binding(PortBinding::new(4566, 4566));
-        let instance = run_async(runtime.start_container(&spec)).expect("start");
+        let instance = block_on(runtime.start_container(&spec)).expect("start");
         assert_eq!(instance.id, "ctr-123");
 
-        let status = run_async(runtime.inspect_container("ether-sandbox-sbx-1-ministack"))
+        let status = block_on(runtime.inspect_container("ether-sandbox-sbx-1-ministack"))
             .expect("inspect")
             .expect("container status");
         assert_eq!(status.started_at.as_deref(), Some("2026-12-24T00:00:00Z"));
@@ -1509,14 +1504,14 @@ mod tests {
             Arc::new(RecordingCommandRunner::new()),
         );
 
-        let containers = run_async(runtime.list_containers()).expect("list containers");
+        let containers = block_on(runtime.list_containers()).expect("list containers");
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].id, "ctr-1");
         assert_eq!(containers[0].name, "ether-sandbox-sbx-1-ministack");
         assert!(containers[0].running);
 
-        run_async(runtime.remove_network("ether-net-sbx-1")).expect("remove network");
-        let networks = run_async(runtime.prune_networks_by_label("ether.managed=true"))
+        block_on(runtime.remove_network("ether-net-sbx-1")).expect("remove network");
+        let networks = block_on(runtime.prune_networks_by_label("ether.managed=true"))
             .expect("prune networks");
         assert_eq!(
             networks.iter().map(NetworkId::as_str).collect::<Vec<_>>(),
@@ -1569,10 +1564,108 @@ mod tests {
             Arc::new(RecordingCommandRunner::new()),
         );
 
-        let containers = run_async(runtime.list_containers()).expect("list containers");
+        let containers = block_on(runtime.list_containers()).expect("list containers");
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].id, "ctr-chunked");
         assert_eq!(containers[0].name, "ether-sandbox-sbx-chunked-ministack");
         assert!(containers[0].running);
+    }
+
+    #[test]
+    fn start_container_maps_port_conflict_response_to_port_conflict() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-123"}))),
+            Ok(json_response(
+                500,
+                serde_json::json!({
+                    "message": "Bind for 127.0.0.1:4566 failed: port is already allocated"
+                }),
+            )),
+        ]);
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("spec")
+        .with_port_binding(PortBinding::new(4566, 4566));
+
+        let error = block_on(runtime.start_container(&spec)).expect_err("port conflict");
+        assert!(matches!(error, EtherError::PortConflict(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("4566"), "{message}");
+        assert!(message.contains("[cloud.ministack].port"), "{message}");
+
+        let create_transport = MockTransport::new(vec![Ok(json_response(
+            500,
+            serde_json::json!({"message": "ports are not available"}),
+        ))]);
+        let create_runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(create_transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let error = block_on(create_runtime.start_container(&spec)).expect_err("create conflict");
+        assert!(matches!(error, EtherError::PortConflict(_)), "{error:?}");
+        assert!(error.to_string().contains("4566"), "{error}");
+    }
+
+    #[test]
+    fn probe_health_reports_permission_denied_with_remediation_hint() {
+        let transport = MockTransport::new(vec![Err(EtherError::SocketPermissionDenied(
+            "/var/run/docker.sock: permission denied".to_string(),
+        ))]);
+        let runner = RecordingCommandRunner::new();
+        let runtime = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(transport),
+            Arc::new(runner.clone()),
+        );
+
+        let report = block_on(runtime.probe_health()).expect("unavailable report");
+        assert_eq!(report.status, RuntimeStatus::Unavailable);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("container socket permission denied")));
+        assert!(report.warnings.iter().any(|warning| {
+            warning.contains("sudo usermod -aG docker \"$USER\" && newgrp docker")
+        }));
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn ensure_image_propagates_socket_permission_denied() {
+        let transport = MockTransport::new(vec![Err(EtherError::SocketPermissionDenied(
+            "/run/user/1000/podman/podman.sock: permission denied".to_string(),
+        ))]);
+        let runner = RecordingCommandRunner::new();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(runner.clone()),
+        );
+
+        let error = block_on(runtime.ensure_image("ministackorg/ministack:latest"))
+            .expect_err("permission denied");
+        assert!(
+            matches!(error, EtherError::SocketPermissionDenied(_)),
+            "{error:?}"
+        );
+        assert!(runner.calls().is_empty());
     }
 }

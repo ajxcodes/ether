@@ -1,3 +1,5 @@
+#![deny(unused_must_use)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -109,4 +111,17 @@ fn repository_ci_runs_container_smoke() {
     let script = read_repo_file("scripts/smoke-container.sh");
     assert!(script.contains("ETHER_REQUIRE_DOCKER"));
     assert!(script.contains("prune --all"));
+}
+
+#[test]
+fn openssl_guard_covers_oss_and_pro_feature_sets() {
+    let script = read_repo_file("scripts/check-no-openssl.sh");
+    assert!(
+        script.contains("for feature in oss pro"),
+        "check-no-openssl.sh must loop over both feature sets: {script}"
+    );
+    assert!(
+        script.contains("--no-default-features --features"),
+        "check-no-openssl.sh must resolve each feature set explicitly: {script}"
+    );
 }

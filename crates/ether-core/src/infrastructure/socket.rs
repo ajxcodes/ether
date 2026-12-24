@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::domain::EtherError;
 
 pub trait SocketTransport {
@@ -5,6 +7,14 @@ pub trait SocketTransport {
         &self,
         request: http::Request<Vec<u8>>,
     ) -> Result<http::Response<Vec<u8>>, EtherError>;
+}
+
+fn map_connect_error(path: &Path, error: std::io::Error) -> EtherError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        EtherError::SocketPermissionDenied(format!("{}: {error}", path.display()))
+    } else {
+        EtherError::Socket(error.to_string())
+    }
 }
 
 pub(crate) fn encode_request(request: &http::Request<Vec<u8>>) -> Vec<u8> {
@@ -210,7 +220,7 @@ mod unix {
 
     use http::Response;
 
-    use super::{decode_response, encode_request, SocketTransport};
+    use super::{decode_response, encode_request, map_connect_error, SocketTransport};
     use crate::domain::EtherError;
 
     pub struct UnixSocketTransport {
@@ -233,7 +243,7 @@ mod unix {
             request: http::Request<Vec<u8>>,
         ) -> Result<Response<Vec<u8>>, EtherError> {
             let mut stream = UnixStream::connect(self.socket_path())
-                .map_err(|error| EtherError::Socket(error.to_string()))?;
+                .map_err(|error| map_connect_error(self.socket_path(), error))?;
 
             let encoded = encode_request(&request);
             stream
@@ -260,10 +270,11 @@ pub use unix::UnixSocketTransport;
 mod windows_pipe {
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
+    use std::path::Path;
 
     use http::Response;
 
-    use super::{decode_response, encode_request, SocketTransport};
+    use super::{decode_response, encode_request, map_connect_error, SocketTransport};
     use crate::domain::EtherError;
 
     pub struct WindowsPipeTransport {
@@ -289,11 +300,12 @@ mod windows_pipe {
             &self,
             request: http::Request<Vec<u8>>,
         ) -> Result<Response<Vec<u8>>, EtherError> {
+            let device_path = self.device_path();
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(self.device_path())
-                .map_err(|error| EtherError::Socket(error.to_string()))?;
+                .open(&device_path)
+                .map_err(|error| map_connect_error(Path::new(&device_path), error))?;
 
             let encoded = encode_request(&request);
             file.write_all(&encoded)
@@ -485,6 +497,27 @@ mod tests {
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.body(), b"{}");
+    }
+}
+
+#[cfg(test)]
+mod connect_error_tests {
+    use std::path::Path;
+
+    use super::map_connect_error;
+    use crate::domain::EtherError;
+
+    #[test]
+    fn socket_connect_permission_denied_maps_to_socket_permission_denied() {
+        let error = map_connect_error(
+            Path::new("/tmp/denied.sock"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+        );
+        assert!(
+            matches!(error, EtherError::SocketPermissionDenied(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("denied.sock"), "{error}");
     }
 }
 

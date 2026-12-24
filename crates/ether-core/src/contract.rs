@@ -75,6 +75,8 @@ impl EtherCliError {
             EtherError::State(_) => "state",
             EtherError::Event(_) => "event",
             EtherError::Socket(_) => "socket",
+            EtherError::PortConflict(_) => "port_conflict",
+            EtherError::SocketPermissionDenied(_) => "socket_permission_denied",
             EtherError::NotImplemented(_) => "not_implemented",
             EtherError::Workspace(_) => "workspace",
         };
@@ -208,6 +210,18 @@ mod tests {
         assert_eq!(
             EtherCliError::from_domain(&EtherError::InvalidSandboxId("x".to_string())).code,
             "invalid_sandbox_id"
+        );
+    }
+
+    #[test]
+    fn cli_error_maps_port_conflict_and_socket_permission_denied_to_stable_codes() {
+        assert_eq!(
+            EtherCliError::from_domain(&EtherError::PortConflict("x".to_string())).code,
+            "port_conflict"
+        );
+        assert_eq!(
+            EtherCliError::from_domain(&EtherError::SocketPermissionDenied("x".to_string())).code,
+            "socket_permission_denied"
         );
     }
 }

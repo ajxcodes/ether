@@ -47,22 +47,6 @@ fn append_event(path: &Path, event: &LifecycleEvent) -> Result<(), EtherError> {
         .map_err(|error| EtherError::Event(error.to_string()))
 }
 
-pub struct JsonlEventSink {
-    path: PathBuf,
-}
-
-impl JsonlEventSink {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-}
-
-impl EventSink for JsonlEventSink {
-    fn emit(&mut self, event: &LifecycleEvent) -> Result<(), EtherError> {
-        append_event(&self.path, event)
-    }
-}
-
 pub struct JsonlSandboxEventSink {
     root: PathBuf,
 }
