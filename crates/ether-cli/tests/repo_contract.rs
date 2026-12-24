@@ -29,6 +29,8 @@ fn repository_ci_and_codeloop_config_enforce_quality_gates() {
         "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
         "cargo test --workspace",
+        "bash scripts/smoke-cli.sh oss",
+        "bash scripts/smoke-cli.sh pro",
     ] {
         assert!(
             commands.contains(&required),
@@ -57,6 +59,10 @@ fn repository_ci_and_codeloop_config_enforce_quality_gates() {
         "$MAJOR_TAG",
         "${MAJOR_TAG}.x",
         "latest",
+        "'phase/**'",
+        "'feature/**'",
+        "scripts/smoke-cli.sh",
+        "CLI Smoke",
     ] {
         assert!(ci.contains(token), "ci.yml must contain {token:?}");
     }

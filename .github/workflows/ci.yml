@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'phase/**', 'feature/**']
 
 jobs:
   lint:
@@ -41,10 +41,23 @@ jobs:
       - name: Verify zero OpenSSL C dependencies
         run: bash scripts/check-no-openssl.sh
 
+  smoke:
+    name: CLI Smoke (${{ matrix.feature }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [oss, pro]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run CLI smoke suite
+        run: bash scripts/smoke-cli.sh ${{ matrix.feature }}
+
   tag:
     name: Auto-Tag & Release
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    needs: [lint, test, smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write

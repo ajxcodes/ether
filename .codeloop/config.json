@@ -61,6 +61,16 @@
           "id": "test",
           "label": "Rust Workspace Test Suite",
           "command": "cargo test --workspace"
+        },
+        {
+          "id": "smoke-oss",
+          "label": "CLI Smoke Suite (oss)",
+          "command": "bash scripts/smoke-cli.sh oss"
+        },
+        {
+          "id": "smoke-pro",
+          "label": "CLI Smoke Suite (pro)",
+          "command": "bash scripts/smoke-cli.sh pro"
         }
       ]
     },
@@ -79,6 +89,16 @@
         "id": "test",
         "label": "Rust Workspace Test Suite",
         "command": "cargo test --workspace"
+      },
+      {
+        "id": "smoke-oss",
+        "label": "CLI Smoke Suite (oss)",
+        "command": "bash scripts/smoke-cli.sh oss"
+      },
+      {
+        "id": "smoke-pro",
+        "label": "CLI Smoke Suite (pro)",
+        "command": "bash scripts/smoke-cli.sh pro"
       }
     ]
   }
