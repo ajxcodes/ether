@@ -19,6 +19,15 @@ pub trait ContainerRuntime: Send + Sync {
 
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError>;
 
+    async fn prepare_database_image(
+        &self,
+        _engine: &str,
+        _engine_version: &str,
+        _extensions: &[String],
+    ) -> Result<(), EtherError> {
+        Ok(())
+    }
+
     async fn ensure_network(
         &self,
         name: &str,

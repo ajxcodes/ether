@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use super::lifecycle;
 use crate::domain::{
-    managed_labels, ministack_container_name, ministack_endpoint_url, sandbox_network_name,
-    ContainerSpec, EtherError, EtherManifest, LifecycleEventKind, NestedContainerSupport,
-    PortBinding, SandboxId, SandboxRecord, SandboxState, VolumeMount, MINISTACK_CONTAINER_PORT,
-    ROLE_MINISTACK, ROLE_NETWORK,
+    managed_labels, ministack_container_name, ministack_endpoint_url, rds_instance_identifier,
+    sandbox_network_name, ContainerSpec, EtherError, EtherManifest, ExecuteSqlRequest,
+    LifecycleEventKind, NestedContainerSupport, PortBinding, RdsInstance, RdsInstanceRecord,
+    RdsProvisionRequest, SandboxId, SandboxRecord, SandboxState, VolumeMount,
+    MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -43,6 +44,48 @@ impl<'a> UpUseCase<'a> {
 
         let id = SandboxId::new(manifest.sandbox().name())?;
         let start_ms = self.clock.now_unix_millis();
+        let database_extensions = manifest
+            .services()
+            .postgres()
+            .map(|postgres| postgres.extensions().to_vec())
+            .unwrap_or_default();
+        let database_request = match manifest.services().postgres() {
+            Some(postgres) if postgres.enabled() => {
+                let nested = manifest.ministack().nested();
+                if !nested.nested_containers() {
+                    return Err(EtherError::InvalidManifest(
+                        "[cloud.ministack].nested_containers must be true when [services.postgres] is enabled"
+                            .to_string(),
+                    ));
+                }
+                let seed_statements = postgres.seed_statements();
+                if !seed_statements.is_empty() && !manifest.ministack().full_image() {
+                    return Err(EtherError::InvalidManifest(
+                        "[cloud.ministack].full_image must be true when [services.postgres] init_sql or extensions are configured"
+                            .to_string(),
+                    ));
+                }
+                let instance_identifier =
+                    rds_instance_identifier(&id, postgres.instance_identifier())?;
+                Some(RdsProvisionRequest {
+                    instance_identifier,
+                    engine: postgres.engine(),
+                    engine_version: postgres.engine_version().to_string(),
+                    instance_class: postgres.instance_class().to_string(),
+                    allocated_storage: postgres.allocated_storage(),
+                    database: postgres.resolved_database().to_string(),
+                    user: postgres.resolved_user().to_string(),
+                    password: postgres.resolved_password().to_string(),
+                    database_port: postgres.database_port(),
+                    rds_base_port: nested.rds_base_port(),
+                    public_endpoint: nested.ministack_rds_public_endpoint(),
+                    full_image: manifest.ministack().full_image(),
+                    timeout_ms: manifest.sandbox().startup_timeout_ms(),
+                    seed_statements,
+                })
+            }
+            _ => None,
+        };
         let container_name = ministack_container_name(&id);
         let network_name = sandbox_network_name(&id);
         let port = manifest.ministack().port();
@@ -57,10 +100,17 @@ impl<'a> UpUseCase<'a> {
             None,
         )?;
 
-        let services = manifest.ministack().services();
+        let mut enabled_services = manifest.ministack().services().to_vec();
+        if database_request.is_some() {
+            for required in ["rds", "rds-data", "secretsmanager"] {
+                if !enabled_services.iter().any(|service| service == required) {
+                    enabled_services.push(required.to_string());
+                }
+            }
+        }
         let mut env = BTreeMap::new();
-        if !services.is_empty() {
-            env.insert("SERVICES".to_string(), services.join(","));
+        if !enabled_services.is_empty() {
+            env.insert("SERVICES".to_string(), enabled_services.join(","));
         }
         let mut mounts = Vec::new();
         let mut warnings = Vec::new();
@@ -184,7 +234,7 @@ impl<'a> UpUseCase<'a> {
         )?;
 
         let started_secs = self.clock.now_unix_secs();
-        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+        let mut record = SandboxRecord::new(id.clone(), SandboxState::Running)
             .with_container(instance.id, container_name.clone())
             .with_network(network_id.as_str().to_string(), network_name.clone())
             .with_endpoint(endpoint.clone(), port)
@@ -230,6 +280,91 @@ impl<'a> UpUseCase<'a> {
             }
         }
         if phase_error.is_none() {
+            if let Some(request) = &database_request {
+                if !database_extensions.is_empty() {
+                    if let Err(error) = self
+                        .runtime
+                        .prepare_database_image(
+                            request.engine.as_str(),
+                            &request.engine_version,
+                            &database_extensions,
+                        )
+                        .await
+                    {
+                        phase_error = Some(error);
+                    }
+                }
+                let mut ready_instance: Option<RdsInstance> = None;
+                if phase_error.is_none() {
+                    if let Err(error) = self.cloud.ensure_db_instance(&endpoint, request) {
+                        phase_error = Some(error);
+                    }
+                }
+                if phase_error.is_none() {
+                    match self.cloud.wait_until_db_available(&endpoint, request) {
+                        Ok(instance) => ready_instance = Some(instance),
+                        Err(error) => phase_error = Some(error),
+                    }
+                }
+                let mut host_port: Option<(String, u16)> = None;
+                if phase_error.is_none() {
+                    if let Some(instance) = ready_instance.as_ref() {
+                        match instance.resolve_host_port(request) {
+                            Ok(resolved) => host_port = Some(resolved),
+                            Err(error) => phase_error = Some(error),
+                        }
+                    }
+                }
+                if phase_error.is_none() {
+                    if let (Some(instance), Some((host, port))) =
+                        (ready_instance.as_ref(), host_port)
+                    {
+                        let database = RdsInstanceRecord::from_instance(
+                            "postgres",
+                            request,
+                            instance,
+                            host,
+                            port,
+                            None,
+                            database_extensions.clone(),
+                        );
+                        record = record.with_database(Some(database));
+                        if let Err(error) = self.repository.save(&record) {
+                            phase_error = Some(error);
+                        }
+                    }
+                }
+                if phase_error.is_none() && !request.seed_statements.is_empty() {
+                    for statement in &request.seed_statements {
+                        let sql_request = ExecuteSqlRequest {
+                            instance_identifier: request.instance_identifier.clone(),
+                            resource_arn: ready_instance
+                                .as_ref()
+                                .and_then(|instance| instance.arn.clone()),
+                            engine: request.engine,
+                            database: request.database.clone(),
+                            sql: statement.clone(),
+                            full_image: request.full_image,
+                        };
+                        if let Err(error) = self.cloud.execute_db_sql_with_credentials(
+                            &endpoint,
+                            &sql_request,
+                            &request.user,
+                            &request.password,
+                        ) {
+                            phase_error = Some(error);
+                            break;
+                        }
+                    }
+                    if phase_error.is_none() {
+                        if let Some(database) = record.database.as_mut() {
+                            database.init_sql_applied = true;
+                        }
+                    }
+                }
+            }
+        }
+        if phase_error.is_none() {
             if let Err(error) = self.emit_event(
                 &id,
                 LifecycleEventKind::SeedCompleted,
@@ -243,7 +378,16 @@ impl<'a> UpUseCase<'a> {
 
         if let Some(error) = phase_error {
             return Err(self
-                .fail_and_cleanup(&id, &container_name, &network_name, record, start_ms, error)
+                .fail_and_cleanup(
+                    &id,
+                    &container_name,
+                    &network_name,
+                    record,
+                    start_ms,
+                    error,
+                    database_request.as_ref(),
+                    &endpoint,
+                )
                 .await);
         }
 
@@ -270,10 +414,22 @@ impl<'a> UpUseCase<'a> {
     }
 
     fn fail_event(&mut self, id: &SandboxId, start_ms: u64, error: EtherError) -> EtherError {
-        let _ = lifecycle::emit_error(self.events, self.clock, id, start_ms, &error);
-        error
+        self.fail_event_redacted(id, start_ms, error, None)
     }
 
+    fn fail_event_redacted(
+        &mut self,
+        id: &SandboxId,
+        start_ms: u64,
+        error: EtherError,
+        secret: Option<&str>,
+    ) -> EtherError {
+        let sanitized = redact_error(&error, secret);
+        let _ = lifecycle::emit_error(self.events, self.clock, id, start_ms, &sanitized);
+        sanitized
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn fail_and_cleanup(
         &mut self,
         id: &SandboxId,
@@ -282,14 +438,59 @@ impl<'a> UpUseCase<'a> {
         mut record: SandboxRecord,
         start_ms: u64,
         error: EtherError,
+        database_request: Option<&RdsProvisionRequest>,
+        endpoint: &str,
     ) -> EtherError {
-        let failure = self.fail_event(id, start_ms, error);
+        let secret = database_request.map(|request| request.password.as_str());
+        let failure = self.fail_event_redacted(id, start_ms, error, secret);
+        if let Some(request) = database_request {
+            let _ = self
+                .cloud
+                .delete_db_instance(endpoint, &request.instance_identifier);
+        }
         let _ = self.runtime.stop_and_remove_container(container_name).await;
         let _ = self.runtime.remove_network(network_name).await;
         record.state = SandboxState::Failed;
+        if let Some(database) = record.database.as_mut() {
+            database.status = "failed".to_string();
+        }
         record.updated_at_unix_secs = Some(self.clock.now_unix_secs());
         let _ = self.repository.save(&record);
         failure
+    }
+}
+
+fn redact_text(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "<redacted>"),
+        _ => text.to_string(),
+    }
+}
+
+fn redact_error(error: &EtherError, secret: Option<&str>) -> EtherError {
+    match error {
+        EtherError::InvalidSandboxId(message) => {
+            EtherError::InvalidSandboxId(redact_text(message, secret))
+        }
+        EtherError::InvalidManifest(message) => {
+            EtherError::InvalidManifest(redact_text(message, secret))
+        }
+        EtherError::ManifestRead(message) => EtherError::ManifestRead(redact_text(message, secret)),
+        EtherError::ManifestParse(message) => {
+            EtherError::ManifestParse(redact_text(message, secret))
+        }
+        EtherError::Runtime(message) => EtherError::Runtime(redact_text(message, secret)),
+        EtherError::State(message) => EtherError::State(redact_text(message, secret)),
+        EtherError::Event(message) => EtherError::Event(redact_text(message, secret)),
+        EtherError::Socket(message) => EtherError::Socket(redact_text(message, secret)),
+        EtherError::PortConflict(message) => EtherError::PortConflict(redact_text(message, secret)),
+        EtherError::SocketPermissionDenied(message) => {
+            EtherError::SocketPermissionDenied(redact_text(message, secret))
+        }
+        EtherError::NotImplemented(message) => {
+            EtherError::NotImplemented(redact_text(message, secret))
+        }
+        EtherError::Workspace(message) => EtherError::Workspace(redact_text(message, secret)),
     }
 }
 
@@ -753,5 +954,361 @@ mod tests {
                 .any(|call| call == &format!("runtime.remove_network:{network_name}")),
             "{recorded_calls:?}"
         );
+    }
+
+    use crate::domain::{DatabaseEngine, PostgresConfig};
+
+    fn manifest_with_postgres(
+        ministack: MiniStackConfig,
+        postgres: PostgresConfig,
+    ) -> EtherManifest {
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox config"),
+            CloudConfig::new(ministack),
+            ServicesConfig::new(Some(postgres), None),
+            None,
+        )
+    }
+
+    fn postgres_configment(
+        password: Option<String>,
+        init_sql: Option<String>,
+        extensions: Vec<String>,
+    ) -> PostgresConfig {
+        PostgresConfig::from_parts(
+            true, None, None, None, None, "postgres", None, None, None, password, None, init_sql,
+            extensions,
+        )
+        .expect("postgres config")
+    }
+
+    #[test]
+    fn up_provisions_postgres_waits_persists_and_builds_database_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let ministack = MiniStackConfig::new(
+            true,
+            "ministackorg/ministack:latest",
+            i64::from(MINISTACK_CONTAINER_PORT),
+            vec!["s3".to_string(), "dynamodb".to_string()],
+            vec!["sbx-bucket".to_string()],
+            vec!["sbx-table".to_string()],
+        )
+        .expect("ministack config")
+        .with_nested(NestedContainerConfig::default());
+        let manifest = manifest_with_postgres(
+            ministack,
+            PostgresConfig::new(true, None, None, None, None).expect("postgres"),
+        );
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        assert_eq!(
+            calls.snapshot(),
+            vec![
+                "events.emit:SANDBOX_INITIALIZED".to_string(),
+                "runtime.ensure_image:ministackorg/ministack:latest".to_string(),
+                "events.emit:IMAGE_VERIFIED".to_string(),
+                "runtime.ensure_network:ether-net-sbx-1".to_string(),
+                "runtime.start_container:ether-sandbox-sbx-1-ministack".to_string(),
+                "events.emit:CONTAINER_STARTED".to_string(),
+                "repo.save".to_string(),
+                "cloud.wait_until_ready:http://localhost:4566".to_string(),
+                "events.emit:HEALTHCHECK_PASSED".to_string(),
+                "cloud.ensure_bucket:sbx-bucket".to_string(),
+                "cloud.ensure_table:sbx-table".to_string(),
+                "cloud.ensure_db_instance:ether-sbx-1-postgres".to_string(),
+                "cloud.wait_until_db_available:ether-sbx-1-postgres".to_string(),
+                "repo.save".to_string(),
+                "events.emit:SEED_COMPLETED".to_string(),
+                "repo.save".to_string(),
+            ]
+        );
+
+        let requests = cloud.captured_rds_requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.instance_identifier, "ether-sbx-1-postgres");
+        assert_eq!(request.engine, DatabaseEngine::Postgres);
+        assert_eq!(request.database_port, 5432);
+        assert_eq!(request.rds_base_port, 15432);
+        assert!(!request.public_endpoint);
+        assert_eq!(request.password, "ether-local");
+        assert!(request.seed_statements.is_empty());
+
+        let database = record.database.expect("database record");
+        assert_eq!(database.engine, DatabaseEngine::Postgres);
+        assert_eq!(database.instance_identifier, "ether-sbx-1-postgres");
+        assert_eq!(database.host, "127.0.0.1");
+        assert_eq!(database.port, 15432);
+        assert_eq!(database.database, "ether");
+        assert_eq!(database.user, "ether");
+        assert_eq!(database.status, "available");
+        assert!(!database.init_sql_applied);
+    }
+
+    #[test]
+    fn up_runs_init_sql_seed_statements_after_rds_available() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let ministack =
+            ministack_config(true, &["s3", "dynamodb"], NestedContainerConfig::default());
+        let manifest = manifest_with_postgres(
+            ministack,
+            postgres_configment(
+                None,
+                Some("CREATE TABLE t(id int); INSERT INTO t VALUES (1);".to_string()),
+                vec!["vector".to_string()],
+            ),
+        );
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        let recorded = calls.snapshot();
+        let start = recorded
+            .iter()
+            .position(|call| call == "cloud.ensure_db_instance:ether-sbx-1-postgres")
+            .expect("ensure call");
+        let tail = &recorded[start..];
+        assert_eq!(
+            tail,
+            &[
+                "cloud.ensure_db_instance:ether-sbx-1-postgres".to_string(),
+                "cloud.wait_until_db_available:ether-sbx-1-postgres".to_string(),
+                "repo.save".to_string(),
+                "cloud.execute_db_sql:ether-sbx-1-postgres:CREATE EXTENSION IF NOT EXISTS vector"
+                    .to_string(),
+                "cloud.execute_db_sql:ether-sbx-1-postgres:CREATE TABLE t(id int)".to_string(),
+                "cloud.execute_db_sql:ether-sbx-1-postgres:INSERT INTO t VALUES (1)".to_string(),
+                "events.emit:SEED_COMPLETED".to_string(),
+                "repo.save".to_string(),
+            ]
+        );
+
+        let requests = cloud.captured_rds_requests();
+        assert_eq!(
+            requests[0].seed_statements,
+            vec![
+                "CREATE EXTENSION IF NOT EXISTS vector".to_string(),
+                "CREATE TABLE t(id int)".to_string(),
+                "INSERT INTO t VALUES (1)".to_string(),
+            ]
+        );
+        let database = record.database.expect("database record");
+        assert!(database.init_sql_applied);
+        assert_eq!(database.extensions, vec!["vector".to_string()]);
+    }
+
+    #[test]
+    fn up_rejects_database_seed_without_full_image_and_non_nested() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = manifest_with_postgres(
+            ministack_config(false, &["s3"], NestedContainerConfig::default()),
+            postgres_configment(None, None, vec!["vector".to_string()]),
+        );
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(matches!(result, Err(EtherError::InvalidManifest(_))));
+        let message = result.expect_err("invalid").to_string();
+        assert!(
+            message.contains("[cloud.ministack].full_image"),
+            "{message}"
+        );
+        assert!(calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("ensure_db_instance")));
+
+        let init_calls = CallLog::new();
+        let init_runtime = RecordingRuntime::new(init_calls.clone());
+        let mut init_repository = RecordingRepository::new(init_calls.clone());
+        let mut init_events = RecordingEventSink::new(init_calls.clone());
+        let init_cloud = RecordingCloudProvisioner::new(init_calls.clone());
+        let init_manifest = manifest_with_postgres(
+            ministack_config(false, &["s3"], NestedContainerConfig::default()),
+            postgres_configment(None, Some("SELECT 1".to_string()), Vec::new()),
+        );
+        let result = block_on(
+            UpUseCase::new(
+                &init_runtime,
+                &mut init_repository,
+                &mut init_events,
+                &clock,
+                &init_cloud,
+            )
+            .execute(&init_manifest),
+        );
+        assert!(matches!(result, Err(EtherError::InvalidManifest(_))));
+        assert!(result
+            .expect_err("invalid")
+            .to_string()
+            .contains("[cloud.ministack].full_image"));
+        assert!(init_calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("ensure_db_instance")));
+
+        let nested_calls = CallLog::new();
+        let nested_runtime = RecordingRuntime::new(nested_calls.clone());
+        let mut nested_repository = RecordingRepository::new(nested_calls.clone());
+        let mut nested_events = RecordingEventSink::new(nested_calls.clone());
+        let nested_cloud = RecordingCloudProvisioner::new(nested_calls.clone());
+        let nested = NestedContainerConfig::new(
+            false, 15432, 16379, 14571, false, false, "local", false, false, false,
+        )
+        .expect("non nested config");
+        let manifest = manifest_with_postgres(
+            ministack_config(false, &["s3"], nested),
+            PostgresConfig::new(true, None, None, None, None).expect("postgres"),
+        );
+        let result = block_on(
+            UpUseCase::new(
+                &nested_runtime,
+                &mut nested_repository,
+                &mut nested_events,
+                &clock,
+                &nested_cloud,
+            )
+            .execute(&manifest),
+        );
+        assert!(matches!(result, Err(EtherError::InvalidManifest(_))));
+        let message = result.expect_err("invalid").to_string();
+        assert!(message.contains("nested_containers"), "{message}");
+        assert!(nested_calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("ensure_db_instance")));
+    }
+
+    #[test]
+    fn up_cleans_up_rds_instance_when_database_provisioning_or_seed_fails() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_ready_error("wait failed for super-secret");
+        let manifest = manifest_with_postgres(
+            ministack_config(false, &["s3"], NestedContainerConfig::default()),
+            postgres_configment(Some("super-secret".to_string()), None, Vec::new()),
+        );
+        let id = SandboxId::new("sbx-1").expect("id");
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(result.is_err());
+        let error = result.expect_err("wait failure");
+        assert!(!error.to_string().contains("super-secret"));
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(!detail.is_empty());
+        assert!(!detail.contains("super-secret"), "{detail}");
+        assert!(!detail.contains("DATABASE_URL"), "{detail}");
+        let recorded_calls = calls.snapshot();
+        for expected in [
+            "cloud.delete_db_instance:ether-sbx-1-postgres",
+            "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack",
+            "runtime.remove_network:ether-net-sbx-1",
+            "repo.save",
+        ] {
+            assert!(
+                recorded_calls.iter().any(|call| call == expected),
+                "missing {expected}: {recorded_calls:?}"
+            );
+        }
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call == "events.emit:SEED_COMPLETED"));
+        let saved = repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+
+        let sql_calls = CallLog::new();
+        let sql_runtime = RecordingRuntime::new(sql_calls.clone());
+        let mut sql_repository = RecordingRepository::new(sql_calls.clone());
+        let mut sql_events = RecordingEventSink::new(sql_calls.clone());
+        let sql_cloud = RecordingCloudProvisioner::new(sql_calls.clone())
+            .with_rds_sql_error("seed failed for super-secret");
+        let sql_manifest = manifest_with_postgres(
+            ministack_config(true, &["s3"], NestedContainerConfig::default()),
+            postgres_configment(
+                Some("super-secret".to_string()),
+                Some("CREATE TABLE t(id int); INSERT INTO t VALUES (1);".to_string()),
+                Vec::new(),
+            ),
+        );
+        let result = block_on(
+            UpUseCase::new(
+                &sql_runtime,
+                &mut sql_repository,
+                &mut sql_events,
+                &clock,
+                &sql_cloud,
+            )
+            .execute(&sql_manifest),
+        );
+        assert!(result.is_err());
+        let error = result.expect_err("sql failure");
+        assert!(!error.to_string().contains("super-secret"));
+        let recorded_events = sql_events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(!detail.contains("super-secret"), "{detail}");
+        assert!(!detail.contains("DATABASE_URL"), "{detail}");
+        let recorded_calls = sql_calls.snapshot();
+        for expected in [
+            "cloud.delete_db_instance:ether-sbx-1-postgres",
+            "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack",
+            "runtime.remove_network:ether-net-sbx-1",
+            "repo.save",
+        ] {
+            assert!(
+                recorded_calls.iter().any(|call| call == expected),
+                "missing {expected}: {recorded_calls:?}"
+            );
+        }
+        assert!(
+            recorded_calls
+                .iter()
+                .any(|call| call
+                    == "cloud.execute_db_sql:ether-sbx-1-postgres:CREATE TABLE t(id int)")
+        );
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.contains("INSERT INTO t VALUES (1)")));
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call == "events.emit:SEED_COMPLETED"));
+        let saved = sql_repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        let database = saved.database.expect("database record retained");
+        assert_eq!(database.status, "failed");
     }
 }

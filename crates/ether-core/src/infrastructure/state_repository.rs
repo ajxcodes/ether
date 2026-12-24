@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{EtherError, SandboxId, SandboxRecord, SandboxState};
+use crate::domain::{
+    DatabaseEngine, EtherError, RdsInstanceRecord, SandboxId, SandboxRecord, SandboxState,
+};
 use crate::infrastructure::state_paths::sandbox_state_path;
 use crate::ports::SandboxStateRepository;
 
@@ -30,6 +32,70 @@ struct SandboxRecordDto {
     nested_containers: bool,
     #[serde(default)]
     runtime_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database: Option<RdsInstanceRecordDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RdsInstanceRecordDto {
+    service: String,
+    engine: String,
+    engine_version: String,
+    instance_class: String,
+    allocated_storage: u16,
+    instance_identifier: String,
+    host: String,
+    port: u16,
+    database: String,
+    user: String,
+    status: String,
+    nested_container_name: Option<String>,
+    #[serde(default)]
+    extensions: Vec<String>,
+    #[serde(default)]
+    init_sql_applied: bool,
+}
+
+impl RdsInstanceRecordDto {
+    fn from_record(record: &RdsInstanceRecord) -> Self {
+        Self {
+            service: record.service.clone(),
+            engine: record.engine.as_str().to_string(),
+            engine_version: record.engine_version.clone(),
+            instance_class: record.instance_class.clone(),
+            allocated_storage: record.allocated_storage,
+            instance_identifier: record.instance_identifier.clone(),
+            host: record.host.clone(),
+            port: record.port,
+            database: record.database.clone(),
+            user: record.user.clone(),
+            status: record.status.clone(),
+            nested_container_name: record.nested_container_name.clone(),
+            extensions: record.extensions.clone(),
+            init_sql_applied: record.init_sql_applied,
+        }
+    }
+
+    fn into_record(self) -> Result<RdsInstanceRecord, EtherError> {
+        let engine = DatabaseEngine::parse(&self.engine)
+            .map_err(|error| EtherError::State(format!("invalid checkpoint engine: {error}")))?;
+        Ok(RdsInstanceRecord {
+            service: self.service,
+            engine,
+            engine_version: self.engine_version,
+            instance_class: self.instance_class,
+            allocated_storage: self.allocated_storage,
+            instance_identifier: self.instance_identifier,
+            host: self.host,
+            port: self.port,
+            database: self.database,
+            user: self.user,
+            status: self.status,
+            nested_container_name: self.nested_container_name,
+            extensions: self.extensions,
+            init_sql_applied: self.init_sql_applied,
+        })
+    }
 }
 
 impl SandboxRecordDto {
@@ -52,6 +118,10 @@ impl SandboxRecordDto {
             warnings: record.warnings.clone(),
             nested_containers: record.nested_containers,
             runtime_socket: record.runtime_socket.clone(),
+            database: record
+                .database
+                .as_ref()
+                .map(RdsInstanceRecordDto::from_record),
         }
     }
 
@@ -73,6 +143,10 @@ impl SandboxRecordDto {
         record.warnings = self.warnings;
         record.nested_containers = self.nested_containers;
         record.runtime_socket = self.runtime_socket;
+        record.database = match self.database {
+            Some(database) => Some(database.into_record()?),
+            None => None,
+        };
         Ok(record)
     }
 }
@@ -248,5 +322,84 @@ mod tests {
         );
         assert!(raw.contains("\"warnings\":[\"fallback warning\"]"), "{raw}");
         assert_eq!(repository.load(&record.id).expect("load"), Some(record));
+    }
+
+    #[test]
+    fn file_repository_round_trips_database_record_and_loads_legacy_checkpoint() {
+        use crate::domain::DatabaseEngine;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let id = SandboxId::new("sbx-1").expect("id");
+        let database = RdsInstanceRecord {
+            service: "postgres".to_string(),
+            engine: DatabaseEngine::Postgres,
+            engine_version: "16".to_string(),
+            instance_class: "db.t3.micro".to_string(),
+            allocated_storage: 20,
+            instance_identifier: "ether-sbx-1-postgres".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 15432,
+            database: "ether".to_string(),
+            user: "ether".to_string(),
+            status: "available".to_string(),
+            nested_container_name: Some("ether-rds-ether-sbx-1-postgres".to_string()),
+            extensions: vec!["vector".to_string()],
+            init_sql_applied: true,
+        };
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_database(Some(database.clone()));
+
+        repository.save(&record).expect("save record");
+        let path = dir.path().join(".ether/sandboxes/sbx-1.json");
+        let raw = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(raw.contains("\"database\":{"), "{raw}");
+        let database_start = raw.find("\"database\":").expect("database key");
+        let database_slice = &raw[database_start..];
+        let mut cursor = 0usize;
+        for key in [
+            "\"service\":",
+            "\"engine\":",
+            "\"engine_version\":",
+            "\"instance_class\":",
+            "\"allocated_storage\":",
+            "\"instance_identifier\":",
+            "\"host\":",
+            "\"port\":",
+            "\"database\":",
+            "\"user\":",
+            "\"status\":",
+            "\"nested_container_name\":",
+            "\"extensions\":",
+            "\"init_sql_applied\":",
+        ] {
+            let position = database_slice[cursor..]
+                .find(key)
+                .unwrap_or_else(|| panic!("missing database key {key} in {database_slice}"));
+            cursor += position + key.len();
+        }
+        assert_eq!(repository.load(&id).expect("load"), Some(record));
+
+        let no_database =
+            SandboxRecord::new(SandboxId::new("sbx-2").expect("id"), SandboxState::Running);
+        repository.save(&no_database).expect("save no database");
+        let raw = fs::read_to_string(dir.path().join(".ether/sandboxes/sbx-2.json"))
+            .expect("read checkpoint");
+        assert!(!raw.contains("\"database\""), "{raw}");
+
+        let legacy_dir = tempfile::tempdir().expect("legacy dir");
+        let legacy_path = legacy_dir.path().join(".ether/sandboxes/sbx-1.json");
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("create dir");
+        fs::write(
+            &legacy_path,
+            "{\"schema_version\":1,\"id\":\"sbx-1\",\"state\":\"RUNNING\",\"container_id\":null,\"container_name\":null,\"network_id\":null,\"network_name\":null,\"endpoint_url\":null,\"port\":null,\"image\":null,\"started_at_unix_secs\":null,\"updated_at_unix_secs\":null,\"seeded_buckets\":[],\"seeded_tables\":[]}",
+        )
+        .expect("write legacy");
+        let legacy_repository = FileSandboxStateRepository::new(legacy_dir.path());
+        let loaded = legacy_repository
+            .load(&id)
+            .expect("load legacy")
+            .expect("legacy record");
+        assert_eq!(loaded.database, None);
     }
 }

@@ -63,6 +63,7 @@ jobs:
       - name: Build and run container smoke suite
         env:
           ETHER_REQUIRE_DOCKER: "1"
+          ETHER_SMOKE_FULL_IMAGE: "1"
         run: bash scripts/smoke-container.sh
 
   tag:

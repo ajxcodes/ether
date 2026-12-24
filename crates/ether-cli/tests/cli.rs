@@ -117,6 +117,21 @@ fn parse_json(raw: &str) -> serde_json::Value {
     serde_json::from_str(raw).unwrap_or_else(|error| panic!("invalid JSON ({error}): {raw:?}"))
 }
 
+fn assert_json_fields_in_order(raw: &str, start_needle: &str, fields: &[&str]) {
+    let start = raw
+        .find(start_needle)
+        .unwrap_or_else(|| panic!("missing {start_needle:?} in {raw:?}"));
+    let slice = &raw[start + start_needle.len()..];
+    let mut cursor = 0usize;
+    for field in fields {
+        let needle = format!("\"{field}\":");
+        let position = slice[cursor..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing field {field:?} in {slice:?}"));
+        cursor += position + needle.len();
+    }
+}
+
 #[test]
 fn version_prints_crate_version() {
     let output = stdout(ether(&["--version"]));
@@ -711,6 +726,139 @@ mod mock_support {
         pub port_conflict: bool,
         pub sandbox_id: String,
         pub objects: BTreeMap<String, Vec<u8>>,
+        pub rds_created: bool,
+        pub rds_engine: String,
+        pub rds_identifier: String,
+        pub rds_port: u16,
+        pub rds_actions: Vec<String>,
+        pub rds_post_bodies: Vec<String>,
+    }
+
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'+' {
+                decoded.push(b' ');
+                index += 1;
+            } else if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = &value[index + 1..index + 3];
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    decoded.push(byte);
+                    index += 3;
+                } else {
+                    decoded.push(bytes[index]);
+                    index += 1;
+                }
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8_lossy(&decoded).into_owned()
+    }
+
+    fn form_params(body: &str) -> BTreeMap<String, String> {
+        let mut params = BTreeMap::new();
+        for pair in body.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                params.insert(percent_decode(key), percent_decode(value));
+            }
+        }
+        params
+    }
+
+    fn rds_mock_instance_xml(identifier: &str, engine: &str, port: u16, status: &str) -> String {
+        format!(
+            "<DBInstance><DBInstanceIdentifier>{identifier}</DBInstanceIdentifier><DBInstanceStatus>{status}</DBInstanceStatus><Engine>{engine}</Engine><EngineVersion>16</EngineVersion><DBInstanceClass>db.t3.micro</DBInstanceClass><AllocatedStorage>20</AllocatedStorage><MasterUsername>ether</MasterUsername><DBName>ether</DBName><DBInstanceArn>arn:aws:rds:us-east-1:000000000000:db:{identifier}</DBInstanceArn><Endpoint><Address>rds-internal</Address><Port>{port}</Port></Endpoint></DBInstance>"
+        )
+    }
+
+    fn route_rds(body: &[u8], state: &Arc<Mutex<MockState>>) -> (u16, &'static str, Vec<u8>) {
+        let raw_body = String::from_utf8_lossy(body).into_owned();
+        let params = form_params(&raw_body);
+        let action = params.get("Action").cloned().unwrap_or_default();
+        let mut guard = state.lock().expect("state mutex");
+        guard.rds_post_bodies.push(raw_body);
+        guard.rds_actions.push(action.clone());
+        match action.as_str() {
+            "DescribeDBInstances" => {
+                let requested = params
+                    .get("DBInstanceIdentifier")
+                    .cloned()
+                    .unwrap_or_default();
+                if !guard.rds_created
+                    || (!requested.is_empty() && requested != guard.rds_identifier)
+                {
+                    return (
+                        400,
+                        "application/xml",
+                        b"<ErrorResponse><Error><Code>DBInstanceNotFound</Code><Message>not found</Message></Error></ErrorResponse>".to_vec(),
+                    );
+                }
+                let instance = rds_mock_instance_xml(
+                    &guard.rds_identifier,
+                    &guard.rds_engine,
+                    guard.rds_port,
+                    "available",
+                );
+                let xml = format!(
+                    "<DescribeDBInstancesResponse><DescribeDBInstancesResult><DBInstances>{instance}</DBInstances></DescribeDBInstancesResult></DescribeDBInstancesResponse>"
+                );
+                (200, "application/xml", xml.into_bytes())
+            }
+            "CreateDBInstance" => {
+                guard.rds_created = true;
+                guard.rds_engine = params
+                    .get("Engine")
+                    .cloned()
+                    .unwrap_or_else(|| "postgres".to_string());
+                guard.rds_identifier = params
+                    .get("DBInstanceIdentifier")
+                    .cloned()
+                    .unwrap_or_default();
+                guard.rds_port = params
+                    .get("Port")
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .unwrap_or(5432);
+                let instance = rds_mock_instance_xml(
+                    &guard.rds_identifier,
+                    &guard.rds_engine,
+                    guard.rds_port,
+                    "creating",
+                );
+                let xml = format!(
+                    "<CreateDBInstanceResponse><CreateDBInstanceResult>{instance}</CreateDBInstanceResult></CreateDBInstanceResponse>"
+                );
+                (200, "application/xml", xml.into_bytes())
+            }
+            "DeleteDBInstance" => {
+                guard.rds_created = false;
+                let identifier = params
+                    .get("DBInstanceIdentifier")
+                    .cloned()
+                    .unwrap_or_else(|| guard.rds_identifier.clone());
+                let xml = format!(
+                    "<DeleteDBInstanceResponse><DeleteDBInstanceResult><DBInstance><DBInstanceIdentifier>{identifier}</DBInstanceIdentifier><DBInstanceStatus>deleting</DBInstanceStatus><Engine>{}</Engine><EngineVersion>16</EngineVersion><DBInstanceClass>db.t3.micro</DBInstanceClass><AllocatedStorage>20</AllocatedStorage></DBInstance></DeleteDBInstanceResult></DeleteDBInstanceResponse>",
+                    guard.rds_engine
+                );
+                (200, "application/xml", xml.into_bytes())
+            }
+            "ExecuteStatement" => (
+                200,
+                "application/xml",
+                b"<ExecuteStatementResponse><ExecuteStatementResult><records>[]</records></ExecuteStatementResult></ExecuteStatementResponse>".to_vec(),
+            ),
+            _ => (
+                400,
+                "application/xml",
+                format!(
+                    "<ErrorResponse><Error><Code>InvalidAction</Code><Message>{action}</Message></Error></ErrorResponse>"
+                )
+                .into_bytes(),
+            ),
+        }
     }
 
     fn reason_phrase(status: u16) -> &'static str {
@@ -878,6 +1026,9 @@ mod mock_support {
             );
         }
         if method == "POST" && base == "/" {
+            if String::from_utf8_lossy(body).contains("Action=") {
+                return route_rds(body, state);
+            }
             return (
                 200,
                 "application/json",
@@ -967,6 +1118,12 @@ mod mock_support {
             port_conflict,
             sandbox_id: sandbox_id.to_string(),
             objects: BTreeMap::new(),
+            rds_created: false,
+            rds_engine: String::new(),
+            rds_identifier: String::new(),
+            rds_port: 0,
+            rds_actions: Vec::new(),
+            rds_post_bodies: Vec::new(),
         }));
 
         let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
@@ -1859,4 +2016,360 @@ fn up_json_reports_socket_permission_denied_code() {
     let value = parse_json(&raw);
     assert_eq!(value["ok"], false);
     assert_eq!(value["error"]["code"], "socket_permission_denied");
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_postgres_metadata_env_order_and_database_bindings() {
+    let workspace = TempWorkspace::new("ether-cli-up-postgres");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nrds_base_port = 15532\nservices = [\"s3\", \"dynamodb\"]\n\n[services.postgres]\nenabled = true\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&raw);
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    let postgres = &data["services"]["postgres"];
+    assert_json_fields_in_order(
+        &raw,
+        "\"postgres\":{",
+        &[
+            "engine",
+            "engine_version",
+            "instance_class",
+            "allocated_storage",
+            "instance_identifier",
+            "host",
+            "port",
+            "database",
+            "user",
+            "password",
+            "local_dummy_credentials",
+            "status",
+            "available",
+            "extensions",
+            "init_sql_applied",
+        ],
+    );
+    assert_eq!(postgres["engine"], "postgres");
+    assert_eq!(postgres["engine_version"], "16");
+    assert_eq!(postgres["instance_class"], "db.t3.micro");
+    assert_eq!(postgres["allocated_storage"], 20);
+    assert_eq!(postgres["instance_identifier"], "ether-ether-postgres");
+    assert_eq!(postgres["host"], "127.0.0.1");
+    assert_eq!(postgres["port"], 15532);
+    assert_eq!(postgres["database"], "ether");
+    assert_eq!(postgres["user"], "ether");
+    assert_eq!(postgres["password"], "ether-local");
+    assert_eq!(postgres["local_dummy_credentials"], true);
+    assert_eq!(postgres["status"], "available");
+    assert_eq!(postgres["available"], true);
+    assert_eq!(postgres["extensions"], serde_json::json!([]));
+    assert_eq!(postgres["init_sql_applied"], false);
+
+    assert_json_fields_in_order(
+        &raw,
+        "\"env\":{",
+        &[
+            "AWS_ENDPOINT_URL",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "ETHER_SANDBOX_ID",
+            "DATABASE_URL",
+            "PGHOST",
+            "PGPORT",
+            "PGUSER",
+            "PGPASSWORD",
+            "PGDATABASE",
+        ],
+    );
+    assert_eq!(
+        data["env"]["DATABASE_URL"],
+        "postgres://ether:ether-local@127.0.0.1:15532/ether"
+    );
+    assert_eq!(data["env"]["PGHOST"], "127.0.0.1");
+    assert_eq!(data["env"]["PGPORT"], "15532");
+    assert_eq!(data["env"]["PGUSER"], "ether");
+    assert_eq!(data["env"]["PGPASSWORD"], "ether-local");
+    assert_eq!(data["env"]["PGDATABASE"], "ether");
+
+    let checkpoint_raw = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(
+        checkpoint_raw.contains("\"database\":{"),
+        "{checkpoint_raw}"
+    );
+    let checkpoint = parse_json(&checkpoint_raw);
+    assert_eq!(
+        checkpoint["database"]["instance_identifier"],
+        "ether-ether-postgres"
+    );
+    assert_eq!(checkpoint["database"]["port"], 15532);
+
+    let (creates, post_bodies) = {
+        let guard = state.lock().expect("state mutex");
+        let creates = guard
+            .rds_actions
+            .iter()
+            .filter(|action| action.as_str() == "CreateDBInstance")
+            .count();
+        (creates, guard.rds_post_bodies.clone())
+    };
+    assert_eq!(creates, 1);
+    assert!(post_bodies.iter().any(|body| {
+        body.contains("Action=CreateDBInstance")
+            && body.contains("DBInstanceIdentifier=ether-ether-postgres")
+            && body.contains("Engine=postgres")
+            && body.contains("MasterUserPassword=ether-local")
+    }));
+
+    let second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let second_value = parse_json(&second);
+    assert_eq!(second_value["ok"], true);
+    let creates_after = state
+        .lock()
+        .expect("state mutex")
+        .rds_actions
+        .iter()
+        .filter(|action| action.as_str() == "CreateDBInstance")
+        .count();
+    assert_eq!(creates_after, 1, "second up must not create again");
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_uses_mysql_bindings_and_redacts_custom_password() {
+    let workspace = TempWorkspace::new("ether-cli-up-mysql");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nrds_base_port = 15534\nservices = [\"s3\", \"dynamodb\"]\n\n[services.postgres]\nenabled = true\nengine = \"mysql\"\npassword = \"super-secret\"\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!raw.contains("super-secret"), "{raw}");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let postgres = &value["data"]["services"]["postgres"];
+    assert_eq!(postgres["engine"], "mysql");
+    assert_eq!(postgres["password"], "<redacted>");
+    assert_eq!(postgres["local_dummy_credentials"], false);
+    assert_json_fields_in_order(
+        &raw,
+        "\"env\":{",
+        &[
+            "AWS_ENDPOINT_URL",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "ETHER_SANDBOX_ID",
+            "DATABASE_URL",
+            "MYSQL_HOST",
+            "MYSQL_TCP_PORT",
+            "MYSQL_USER",
+            "MYSQL_PASSWORD",
+            "MYSQL_DATABASE",
+        ],
+    );
+    assert_eq!(value["data"]["env"]["MYSQL_HOST"], "127.0.0.1");
+    assert_eq!(value["data"]["env"]["MYSQL_TCP_PORT"], "15534");
+    assert_eq!(value["data"]["env"]["MYSQL_USER"], "ether");
+    assert_eq!(value["data"]["env"]["MYSQL_PASSWORD"], "<redacted>");
+    assert_eq!(value["data"]["env"]["MYSQL_DATABASE"], "ether");
+    let database_url = value["data"]["env"]["DATABASE_URL"]
+        .as_str()
+        .expect("database url");
+    assert!(database_url.contains("%3Credacted%3E"), "{database_url}");
+    assert!(database_url.starts_with("mysql://"), "{database_url}");
+    assert!(!database_url.contains("super-secret"), "{database_url}");
+
+    let events = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+        .expect("events");
+    assert!(!events.contains("super-secret"), "{events}");
+    let checkpoint = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(!checkpoint.contains("super-secret"), "{checkpoint}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_down_prune_json_report_rds_cleanup_without_changing_no_database_shape() {
+    let workspace = TempWorkspace::new("ether-cli-rds-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nrds_base_port = 15535\nservices = [\"s3\", \"dynamodb\"]\n\n[services.postgres]\nenabled = true\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_eq!(parse_json(&up_raw)["ok"], true);
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&status_raw);
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    let database = &status["data"]["database"];
+    assert_eq!(database["engine"], "postgres");
+    assert_eq!(database["instance_identifier"], "ether-ether-postgres");
+    assert_eq!(database["host"], "127.0.0.1");
+    assert_eq!(database["port"], 15535);
+    assert_eq!(database["database"], "ether");
+    assert_eq!(database["user"], "ether");
+    assert_eq!(database["status"], "available");
+    assert_eq!(database["available"], true);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&down_raw);
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(down["data"]["rds_instance"], "ether-ether-postgres");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&prune_raw);
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(
+        prune["data"]["removed_rds_instances"],
+        serde_json::json!(["ether-ether-postgres"])
+    );
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    assert!(!state.lock().expect("state mutex").rds_created);
+
+    let plain = TempWorkspace::new("ether-cli-no-database-shape");
+    let missing = plain.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let plain_env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let status_raw = stdout(ether_in_with_env(
+        plain.path(),
+        &["status", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    let down_raw = stdout(ether_in_with_env(
+        plain.path(),
+        &["down", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    let prune_raw = stdout(ether_in_with_env(
+        plain.path(),
+        &["prune", "--all", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    for raw in [&status_raw, &down_raw, &prune_raw] {
+        for forbidden in [
+            "\"database\"",
+            "\"rds_instance\"",
+            "\"removed_rds_instances\"",
+            "\"services\"",
+        ] {
+            assert!(!raw.contains(forbidden), "unexpected {forbidden} in {raw}");
+        }
+    }
+    assert_json_fields_in_order(
+        &status_raw,
+        "\"data\":{",
+        &[
+            "status",
+            "worktree",
+            "edition",
+            "sandbox_id",
+            "container_id",
+            "container_name",
+            "container_running",
+            "container_state",
+            "health",
+            "uptime_seconds",
+            "ports",
+            "endpoint_url",
+        ],
+    );
+    assert_json_fields_in_order(
+        &down_raw,
+        "\"data\":{",
+        &[
+            "status",
+            "worktree",
+            "edition",
+            "sandbox_id",
+            "container_name",
+            "network_name",
+        ],
+    );
+    assert_json_fields_in_order(
+        &prune_raw,
+        "\"data\":{",
+        &[
+            "worktree",
+            "edition",
+            "removed_sandboxes",
+            "removed_networks",
+        ],
+    );
 }

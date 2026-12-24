@@ -295,3 +295,43 @@ fn architecture_documents_ether_core_codedeck_src_tauri_integration() {
         );
     }
 }
+
+#[test]
+fn readme_documents_rds_postgres_mysql_pgvector_and_redaction() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "[services.postgres]",
+        "engine_version",
+        "instance_class",
+        "allocated_storage",
+        "password",
+        "instance_identifier",
+        "init_sql",
+        "extensions",
+        "vector",
+        "pgvector",
+        "full_image",
+        "DATABASE_URL",
+        "PGHOST",
+        "PGPORT",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGDATABASE",
+        "MYSQL_HOST",
+        "MYSQL_TCP_PORT",
+        "MYSQL_USER",
+        "MYSQL_PASSWORD",
+        "MYSQL_DATABASE",
+        "CreateDBInstance",
+        "DescribeDBInstances",
+        "DeleteDBInstance",
+        "ExecuteStatement",
+        "<redacted>",
+        "MINISTACK_RDS_PUBLIC_ENDPOINT",
+        "RDS_BASE_PORT",
+        "supported subset",
+        "mysql",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+}

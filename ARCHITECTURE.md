@@ -31,7 +31,9 @@ lifecycle/event data flow, JSON contract ownership, and how `codedeck` embeds
   `SystemClock`, `SocketContainerRuntime`, socket detection, and the
   `diagnose_runtime` / `detect_container_runtime` entry points.
 - `contract` — the deterministic JSON envelope (`EtherCliResponse`),
-  `EtherCliError`, and `SandboxEnvBindings`.
+  `EtherCliError`, `SandboxEnvBindings`, and `DatabaseEnvBindings` with ordered
+  `DATABASE_URL` plus `PG*` or `MYSQL_*` bindings and `<redacted>` custom
+  password semantics.
 
 Dependency and import rules:
 
@@ -62,13 +64,21 @@ Feature flags and build constraints:
    build a `SocketContainerRuntime`.
 3. `UpUseCase` coordinates `ContainerRuntime::ensure_image`,
    `ensure_network`, `start_container`, `CloudProvisioner::wait_until_ready`,
-   bucket/table seeding, `SandboxStateRepository::save`, and `EventSink::emit`.
-4. `DownUseCase` stops/removes the container and network, saves a `STOPPED`
-   checkpoint, and emits `SANDBOX_STOPPED`.
+   bucket/table seeding, optional RDS provisioning (`ensure_db_instance`,
+   `wait_until_db_available`, endpoint resolution, `execute_db_sql` seed
+   statements), `SandboxStateRepository::save`, and `EventSink::emit`.
+4. `DownUseCase` deletes any RDS instance through `DeleteDBInstance`, verifies
+   nested RDS containers are gone, stops/removes the container and network,
+   marks the checkpoint database `deleted`, saves a `STOPPED` checkpoint, and
+   emits `SANDBOX_STOPPED`.
 5. `StatusUseCase` inspects the container, probes endpoint health, reconciles
-   the checkpoint, and emits no events.
-6. `PruneUseCase` removes managed/orphaned containers and networks, deletes
-   checkpoints, keeps the append-only event file, and emits `SANDBOX_PRUNED`.
+   the checkpoint, describes the optional RDS instance (`available`, `missing`,
+   `unknown`, or `deleted`) without failing status on describe errors, and
+   emits no events.
+6. `PruneUseCase` deletes pending RDS instances via `DeleteDBInstance`, removes
+   managed/orphaned containers, nested RDS containers, networks, and
+   checkpoints, reports `removed_rds_instances`, keeps the append-only event
+   file, and emits `SANDBOX_PRUNED` per successful sandbox.
 
 Event sink: `JsonlSandboxEventSink` appends one compact JSON object per line to
 `.ether/sandboxes/<sandbox-id>.events.jsonl` with key order `schema_version`,
@@ -81,6 +91,26 @@ State repository: `FileSandboxStateRepository` stores checkpoints at
 `.ether/sandboxes/<sandbox-id>.json` with `schema_version = 1`, sandbox state,
 container/network identifiers, endpoint and port, image, timestamps, and seeded
 resource lists.
+
+## RDS Database Provisioning
+
+`[services.postgres]` is validated in the pure domain (`DatabaseEngine`,
+`PostgresConfig`, `RdsProvisionRequest`, `RdsInstanceRecord`) and executed by
+`HttpMinistackClient` over the local MiniStack RDS Query API using
+form-encoded `CreateDBInstance`, `DescribeDBInstances`, `DeleteDBInstance`, and
+`ExecuteStatement` requests with `Version=2014-10-31`. Provisioning is
+idempotent: `describe_db_instance` runs first, and
+`DBInstanceAlreadyExists` falls back to a describe. Endpoint resolution maps
+container-internal engine ports to `RDS_BASE_PORT` on `127.0.0.1` by default
+(Docker and rootless Podman host publishing with `DOCKER_NETWORK`) and honors
+`MINISTACK_RDS_PUBLIC_ENDPOINT` when public endpoints are requested.
+`init_sql` and `extensions = ["vector"]` (pgvector) require
+`[cloud.ministack].full_image = true` and run via `ExecuteStatement` on the
+full MiniStack image. Default local dummy credentials (`ether-local`) are
+emitted for local use; custom passwords are redacted as `<redacted>` in JSON
+and events and never written to checkpoints. Provisioning or seed failures
+emit `SANDBOX_ERROR` with redacted detail, best-effort delete the RDS instance,
+clean up the sandbox container/network, and persist a `FAILED` checkpoint.
 
 ## JSON Contract Ownership
 
@@ -113,8 +143,8 @@ Use the same feature switch (`features = ["pro"]`) for pro builds. Public API
 entry points include `EtherManifest`, `FileManifestLoader`,
 `diagnose_runtime`, `detect_container_runtime`, `DoctorUseCase`, `UpUseCase`,
 `DownUseCase`, `StatusUseCase`, `PruneUseCase`, `EtherCliResponse`,
-`SandboxEnvBindings`, `FileSandboxStateRepository`, `JsonlSandboxEventSink`,
-`HttpMinistackClient`, and `SystemClock`.
+`SandboxEnvBindings`, `DatabaseEnvBindings`, `FileSandboxStateRepository`,
+`JsonlSandboxEventSink`, `HttpMinistackClient`, and `SystemClock`.
 
 Example async wiring in a Tauri command or backend task:
 

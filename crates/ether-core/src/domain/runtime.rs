@@ -60,6 +60,7 @@ impl PortBinding {
 pub struct PruneReport {
     pub removed: Vec<SandboxId>,
     pub removed_networks: Vec<NetworkId>,
+    pub removed_rds_instances: Vec<String>,
 }
 
 impl PruneReport {
@@ -67,6 +68,7 @@ impl PruneReport {
         Self {
             removed,
             removed_networks: Vec::new(),
+            removed_rds_instances: Vec::new(),
         }
     }
 
@@ -74,7 +76,13 @@ impl PruneReport {
         Self {
             removed,
             removed_networks,
+            removed_rds_instances: Vec::new(),
         }
+    }
+
+    pub fn with_removed_rds_instances(mut self, removed_rds_instances: Vec<String>) -> Self {
+        self.removed_rds_instances = removed_rds_instances;
+        self
     }
 }
 

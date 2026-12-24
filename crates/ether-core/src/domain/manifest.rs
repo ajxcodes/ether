@@ -1,3 +1,4 @@
+use super::database::{validate_instance_identifier, DatabaseEngine};
 use super::{EtherError, SandboxId};
 
 pub const DEFAULT_SANDBOX_NAME: &str = "ether";
@@ -11,6 +12,14 @@ pub const DEFAULT_RDS_BASE_PORT: u16 = 15432;
 pub const DEFAULT_ELASTICACHE_BASE_PORT: u16 = 16379;
 pub const DEFAULT_OPENSEARCH_BASE_PORT: u16 = 14571;
 pub const DEFAULT_LAMBDA_EXECUTOR: &str = "local";
+pub const DEFAULT_DATABASE_ENGINE: &str = "postgres";
+pub const DEFAULT_DATABASE_NAME: &str = "ether";
+pub const DEFAULT_DATABASE_USER: &str = "ether";
+pub const DEFAULT_DATABASE_PASSWORD: &str = "ether-local";
+pub const DEFAULT_DATABASE_INSTANCE_CLASS: &str = "db.t3.micro";
+pub const DEFAULT_DATABASE_ALLOCATED_STORAGE: u16 = 20;
+pub const DEFAULT_POSTGRES_DATABASE_PORT: u16 = 5432;
+pub const DEFAULT_MYSQL_DATABASE_PORT: u16 = 3306;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -488,6 +497,14 @@ pub struct PostgresConfig {
     port: Option<u16>,
     database: Option<String>,
     user: Option<String>,
+    engine: DatabaseEngine,
+    engine_version: String,
+    instance_class: String,
+    allocated_storage: u16,
+    password: Option<String>,
+    instance_identifier: Option<String>,
+    init_sql: String,
+    extensions: Vec<String>,
 }
 
 impl PostgresConfig {
@@ -498,12 +515,82 @@ impl PostgresConfig {
         database: Option<String>,
         user: Option<String>,
     ) -> Result<Self, EtherError> {
+        Self::from_parts(
+            enabled,
+            image,
+            port,
+            database,
+            user,
+            DEFAULT_DATABASE_ENGINE,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        enabled: bool,
+        image: Option<String>,
+        port: Option<i64>,
+        database: Option<String>,
+        user: Option<String>,
+        engine: impl Into<String>,
+        engine_version: Option<String>,
+        instance_class: Option<String>,
+        allocated_storage: Option<i64>,
+        password: Option<String>,
+        instance_identifier: Option<String>,
+        init_sql: Option<String>,
+        extensions: Vec<String>,
+    ) -> Result<Self, EtherError> {
+        let image = validate_optional_string("[services.postgres].image", image)?;
+        let port = validate_optional_port("[services.postgres].port", port)?;
+        let database = validate_optional_string("[services.postgres].database", database)?;
+        let user = validate_optional_string("[services.postgres].user", user)?;
+        let engine_raw = engine.into();
+        let engine = DatabaseEngine::parse(engine_raw.trim())?;
+        let engine_version =
+            match validate_optional_string("[services.postgres].engine_version", engine_version)? {
+                Some(value) => value,
+                None => engine.default_engine_version().to_string(),
+            };
+        let instance_class =
+            match validate_optional_string("[services.postgres].instance_class", instance_class)? {
+                Some(value) => value,
+                None => DEFAULT_DATABASE_INSTANCE_CLASS.to_string(),
+            };
+        let allocated_storage = match allocated_storage {
+            Some(value) => validate_allocated_storage(value)?,
+            None => DEFAULT_DATABASE_ALLOCATED_STORAGE,
+        };
+        let instance_identifier = match instance_identifier {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                Some(validate_instance_identifier(trimmed)?)
+            }
+            None => None,
+        };
+        let extensions = validate_extensions(extensions, engine)?;
+
         Ok(Self {
             enabled,
-            image: validate_optional_string("[services.postgres].image", image)?,
-            port: validate_optional_port("[services.postgres].port", port)?,
-            database: validate_optional_string("[services.postgres].database", database)?,
-            user: validate_optional_string("[services.postgres].user", user)?,
+            image,
+            port,
+            database,
+            user,
+            engine,
+            engine_version,
+            instance_class,
+            allocated_storage,
+            password,
+            instance_identifier,
+            init_sql: init_sql.unwrap_or_default(),
+            extensions,
         })
     }
 
@@ -525,6 +612,81 @@ impl PostgresConfig {
 
     pub fn user(&self) -> Option<&str> {
         self.user.as_deref()
+    }
+
+    pub fn engine(&self) -> DatabaseEngine {
+        self.engine
+    }
+
+    pub fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    pub fn instance_class(&self) -> &str {
+        &self.instance_class
+    }
+
+    pub fn allocated_storage(&self) -> u16 {
+        self.allocated_storage
+    }
+
+    pub fn resolved_database(&self) -> &str {
+        self.database.as_deref().unwrap_or(DEFAULT_DATABASE_NAME)
+    }
+
+    pub fn resolved_user(&self) -> &str {
+        self.user.as_deref().unwrap_or(DEFAULT_DATABASE_USER)
+    }
+
+    pub fn resolved_password(&self) -> &str {
+        self.password
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE_PASSWORD)
+    }
+
+    pub fn local_dummy_credentials(&self) -> bool {
+        match self.password.as_deref() {
+            None => true,
+            Some(password) => password == DEFAULT_DATABASE_PASSWORD,
+        }
+    }
+
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    pub fn instance_identifier(&self) -> Option<&str> {
+        self.instance_identifier.as_deref()
+    }
+
+    pub fn init_sql(&self) -> &str {
+        &self.init_sql
+    }
+
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    pub fn database_port(&self) -> u16 {
+        self.port.unwrap_or_else(|| self.engine.default_port())
+    }
+
+    pub fn seed_statements(&self) -> Vec<String> {
+        let mut statements = Vec::new();
+        for extension in &self.extensions {
+            statements.push(format!("CREATE EXTENSION IF NOT EXISTS {extension}"));
+        }
+        for statement in self.init_sql.split(';') {
+            let trimmed = statement.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_string());
+            }
+        }
+        statements
+    }
+
+    pub fn has_seed_statements(&self) -> bool {
+        !self.seed_statements().is_empty()
     }
 }
 
@@ -614,6 +776,43 @@ impl SinkConfig {
     pub fn smtp_to(&self) -> &[String] {
         &self.smtp_to
     }
+}
+
+fn validate_allocated_storage(value: i64) -> Result<u16, EtherError> {
+    if !(20..=65535).contains(&value) {
+        return Err(EtherError::InvalidManifest(format!(
+            "[services.postgres].allocated_storage must be in range 20..=65535 (got {value})"
+        )));
+    }
+    Ok(value as u16)
+}
+
+fn validate_extensions(
+    extensions: Vec<String>,
+    engine: DatabaseEngine,
+) -> Result<Vec<String>, EtherError> {
+    let mut validated: Vec<String> = Vec::with_capacity(extensions.len());
+    for raw in extensions {
+        let extension = raw.trim();
+        if extension != "vector" {
+            return Err(EtherError::InvalidManifest(format!(
+                "[services.postgres].extensions entry {raw:?} is not supported (only \"vector\" is supported)"
+            )));
+        }
+        if validated.iter().any(|existing| existing == extension) {
+            return Err(EtherError::InvalidManifest(format!(
+                "[services.postgres].extensions contains duplicate entry {extension:?}"
+            )));
+        }
+        if !engine.is_postgres_family() {
+            return Err(EtherError::InvalidManifest(format!(
+                "[services.postgres].extensions entry {extension:?} is only supported for PostgreSQL-compatible engines (got {})",
+                engine.as_str()
+            )));
+        }
+        validated.push(extension.to_string());
+    }
+    Ok(validated)
 }
 
 fn validate_port(field: &str, port: i64) -> Result<u16, EtherError> {
@@ -927,5 +1126,240 @@ mod tests {
         .expect_err("equal base ports must fail");
         assert!(matches!(error, EtherError::InvalidManifest(_)));
         assert!(error.to_string().contains("must be distinct"));
+    }
+
+    #[test]
+    fn postgres_service_defaults_and_engine_validation() {
+        let config = PostgresConfig::new(true, None, None, None, None).expect("default postgres");
+        assert!(config.enabled());
+        assert_eq!(config.engine(), DatabaseEngine::Postgres);
+        assert_eq!(config.engine_version(), "16");
+        assert_eq!(config.instance_class(), "db.t3.micro");
+        assert_eq!(config.allocated_storage(), 20);
+        assert_eq!(config.resolved_database(), "ether");
+        assert_eq!(config.resolved_user(), "ether");
+        assert_eq!(config.resolved_password(), "ether-local");
+        assert!(config.local_dummy_credentials());
+        assert_eq!(config.database_port(), 5432);
+        assert_eq!(config.password(), None);
+        assert_eq!(config.instance_identifier(), None);
+        assert_eq!(config.init_sql(), "");
+        assert!(config.extensions().is_empty());
+
+        let mysql = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "mysql",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("mysql config");
+        assert_eq!(mysql.engine(), DatabaseEngine::Mysql);
+        assert_eq!(mysql.engine_version(), "8.0");
+        assert_eq!(mysql.database_port(), 3306);
+
+        let mariadb = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "mariadb",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("mariadb config");
+        assert_eq!(mariadb.engine(), DatabaseEngine::Mariadb);
+        assert_eq!(mariadb.engine_version(), "10.11");
+        assert_eq!(mariadb.database_port(), 3306);
+
+        let invalid_engine = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "bogus",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect_err("invalid engine");
+        assert!(matches!(invalid_engine, EtherError::InvalidManifest(_)));
+        let message = invalid_engine.to_string();
+        assert!(message.contains("[services.postgres].engine"), "{message}");
+        assert!(message.contains("bogus"), "{message}");
+
+        for storage in [0, 70000] {
+            let error = PostgresConfig::from_parts(
+                true,
+                None,
+                None,
+                None,
+                None,
+                "postgres",
+                None,
+                None,
+                Some(storage),
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+            .expect_err("invalid storage");
+            assert!(matches!(error, EtherError::InvalidManifest(_)));
+            assert!(error
+                .to_string()
+                .contains("[services.postgres].allocated_storage"));
+        }
+
+        let invalid_identifier = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "postgres",
+            None,
+            None,
+            None,
+            None,
+            Some("INVALID".to_string()),
+            None,
+            Vec::new(),
+        )
+        .expect_err("invalid identifier");
+        assert!(invalid_identifier
+            .to_string()
+            .contains("[services.postgres].instance_identifier"));
+
+        let duplicate_extension = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "postgres",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec!["vector".to_string(), "vector".to_string()],
+        )
+        .expect_err("duplicate extension");
+        assert!(duplicate_extension
+            .to_string()
+            .contains("[services.postgres].extensions"));
+
+        let unsupported_extension = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "postgres",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec!["postgis".to_string()],
+        )
+        .expect_err("unsupported extension");
+        assert!(unsupported_extension
+            .to_string()
+            .contains("[services.postgres].extensions"));
+
+        let mysql_vector = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "mysql",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec!["vector".to_string()],
+        )
+        .expect_err("vector on mysql");
+        assert!(mysql_vector
+            .to_string()
+            .contains("[services.postgres].extensions"));
+    }
+
+    #[test]
+    fn postgres_seed_statements_include_pgvector_and_init_sql() {
+        let config = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "postgres",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("CREATE TABLE t(id int); INSERT INTO t VALUES (1);".to_string()),
+            vec!["vector".to_string()],
+        )
+        .expect("seed config");
+        assert_eq!(
+            config.seed_statements(),
+            vec![
+                "CREATE EXTENSION IF NOT EXISTS vector".to_string(),
+                "CREATE TABLE t(id int)".to_string(),
+                "INSERT INTO t VALUES (1)".to_string(),
+            ]
+        );
+        assert!(config.has_seed_statements());
+
+        let empty = PostgresConfig::new(true, None, None, None, None).expect("default config");
+        assert!(empty.seed_statements().is_empty());
+        assert!(!empty.has_seed_statements());
+
+        let whitespace = PostgresConfig::from_parts(
+            true,
+            None,
+            None,
+            None,
+            None,
+            "postgres",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("  ;  \n ; ".to_string()),
+            Vec::new(),
+        )
+        .expect("whitespace sql");
+        assert!(whitespace.seed_statements().is_empty());
+        assert!(!whitespace.has_seed_statements());
     }
 }

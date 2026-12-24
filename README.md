@@ -103,17 +103,35 @@ Example envelope with all `init` data fields (`manifest`, `gitignore`,
 Example envelope with all `up` data fields (`status`, `worktree`, `edition`,
 `manifest_source`, `container_id`, `container_name`, `network_name`,
 `endpoint_url`, `port`, `seeded_buckets`, `seeded_tables`, `env`, `image`,
-`nested`, `warnings`). The `env` object key order is `AWS_ENDPOINT_URL`,
-`AWS_DEFAULT_REGION`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID`. The `nested` object key order is
-`enabled`, `runtime_socket`, `full_image`, `image`, `docker_network`,
-`ministack_hostname`, `services`, `rds_base_port`, `elasticache_base_port`,
-`opensearch_base_port`, `opensearch_dataplane`, `opensearch_dashboards`,
-`lambda_executor`, `lambda_strict`, `elasticache_cluster_mode_real`,
+`nested`, `warnings`, and optional `services` appended last only when
+`[services.postgres]` is enabled). The `env` object key order starts with
+`AWS_ENDPOINT_URL`, `AWS_DEFAULT_REGION`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID` and, when a database is
+provisioned, appends `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`,
+`PGPASSWORD`, `PGDATABASE` for Postgres/Aurora PostgreSQL or `DATABASE_URL`,
+`MYSQL_HOST`, `MYSQL_TCP_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`,
+`MYSQL_DATABASE` for MySQL/MariaDB. The `nested` object key order is `enabled`,
+`runtime_socket`, `full_image`, `image`, `docker_network`, `ministack_hostname`,
+`services`, `rds_base_port`, `elasticache_base_port`, `opensearch_base_port`,
+`opensearch_dataplane`, `opensearch_dashboards`, `lambda_executor`,
+`lambda_strict`, `elasticache_cluster_mode_real`,
 `ministack_rds_public_endpoint`:
 
 ```json
 {"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15432,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[]},"error":null}
+```
+
+With `[services.postgres] enabled = true` the `up --json` payload additionally
+contains `services.postgres` in fixed key order `engine`, `engine_version`,
+`instance_class`, `allocated_storage`, `instance_identifier`, `host`, `port`,
+`database`, `user`, `password`, `local_dummy_credentials`, `status`,
+`available`, `extensions`, `init_sql_applied`. Local dummy credentials expose
+`password: "ether-local"` and a directly usable `DATABASE_URL`; a custom
+password is emitted as `<redacted>`, its env binding is `<redacted>`, and its
+URL password segment is percent-encoded `%3Credacted%3E`. Example:
+
+```json
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":[],"seeded_tables":[],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether","DATABASE_URL":"postgres://ether:ether-local@127.0.0.1:15532/ether","PGHOST":"127.0.0.1","PGPORT":"15532","PGUSER":"ether","PGPASSWORD":"ether-local","PGDATABASE":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15532,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[],"services":{"postgres":{"engine":"postgres","engine_version":"16","instance_class":"db.t3.micro","allocated_storage":20,"instance_identifier":"ether-ether-postgres","host":"127.0.0.1","port":15532,"database":"ether","user":"ether","password":"ether-local","local_dummy_credentials":true,"status":"available","available":true,"extensions":[],"init_sql_applied":false}}},"error":null}
 ```
 
 ### `status --json`
@@ -127,6 +145,13 @@ Example envelope with all `status` data fields (`status`, `worktree`,
 {"ok":true,"command":"status","sandbox_id":null,"timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","sandbox_id":"ether","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","container_running":true,"container_state":"running","health":"ok","uptime_seconds":12,"ports":[{"container_port":4566,"host_port":4566}],"endpoint_url":"http://localhost:4566"},"error":null}
 ```
 
+When the checkpoint stores a database record, `status --json` appends optional
+`data.database` with `engine`, `engine_version`, `instance_class`,
+`allocated_storage`, `instance_identifier`, `host`, `port`, `database`, `user`,
+`status` (`available`, `missing`, `unknown`, or `deleted`), and `available` as
+the last data field. Workspaces without `[services.postgres]` omit the key and
+keep the byte-identical shape above.
+
 ### `down --json`
 
 Example envelope with all `down` data fields (`status`, `worktree`, `edition`,
@@ -136,6 +161,13 @@ Example envelope with all `down` data fields (`status`, `worktree`, `edition`,
 {"ok":true,"command":"down","sandbox_id":null,"timestamp":null,"data":{"status":"STOPPED","worktree":null,"edition":"oss","sandbox_id":"ether","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether"},"error":null}
 ```
 
+When a database record is present, `down --json` appends optional
+`data.rds_instance` with the deleted RDS instance identifier; the checkpoint
+`database.status` becomes `deleted`. Cleanup deletes the RDS instance through
+`DeleteDBInstance` while MiniStack is still running, verifies no nested RDS
+container remains, then removes the sandbox container and network. Failures
+emit `SANDBOX_ERROR` and keep the resource retryable.
+
 ### `prune --json`
 
 Example envelope with all `prune` data fields (`worktree`, `edition`,
@@ -144,6 +176,10 @@ Example envelope with all `prune` data fields (`worktree`, `edition`,
 ```json
 {"ok":true,"command":"prune","sandbox_id":null,"timestamp":null,"data":{"worktree":null,"edition":"oss","removed_sandboxes":["ether"],"removed_networks":["ether-net-ether"]},"error":null}
 ```
+
+When RDS instances were cleaned up, `prune --all --json` appends optional
+`data.removed_rds_instances` after `removed_networks`; the key is omitted when
+empty so no-database workspaces keep the shape above.
 
 ### Error envelope
 
@@ -246,9 +282,52 @@ named-pipe or WSLc), `ether up` emits a warning and starts MiniStack without a
 socket mount or nested env. Missing or inaccessible sockets surface actionable
 `runtime` or `socket_permission_denied` errors naming the socket path; fix access
 or set `[cloud.ministack].nested_containers = false`.
-- `[services.postgres]` (forward-compatible schema-only section): `enabled`
-  (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`),
-  `database` (string), `user` (string).
+- `[services.postgres]` provisions a real RDS database container through
+  MiniStack's local RDS Query API (`CreateDBInstance`, `DescribeDBInstances`,
+  `DeleteDBInstance`, and `ExecuteStatement` for seeding). Supported engines
+  are `postgres` (default), `mysql`, `mariadb`, and `aurora-postgresql`
+  (Postgres-family pass-through). Postgres is live-smoked; MySQL/MariaDB are a
+  unit-tested supported subset covering manifest validation, RDS request
+  parameters, endpoint resolution, and `DATABASE_URL`/`MYSQL_*` bindings:
+  - `enabled` (boolean, default `true`).
+  - `image` (string, optional legacy field preserved for compatibility).
+  - `engine` (string, default `"postgres"`).
+  - `engine_version` (string, default `"16"` for Postgres/Aurora, `"8.0"` for
+    MySQL, `"10.11"` for MariaDB), `instance_class` (string, default
+    `"db.t3.micro"`), and `allocated_storage` (integer `20..=65535`, default
+    `20`).
+  - `database` (string, default `"ether"`), `user` (string, default `"ether"`).
+  - `password` (string): omitted defaults to the deterministic local dummy
+    credential `ether-local`, which is emitted in `up --json`, `DATABASE_URL`,
+    and password env bindings for local development. Any custom `password` is
+    never emitted: JSON output and events show `<redacted>`, the URL password
+    segment is percent-encoded `%3Credacted%3E`, and checkpoints omit secrets.
+  - `port` (integer, default engine port `5432` for Postgres/Aurora or `3306`
+    for MySQL/MariaDB) in `1..=65535`.
+  - `instance_identifier` (string, optional): must match
+    `^[a-z][a-z0-9-]{0,62}$`; default is
+    `ether-<normalized-sandbox>-postgres` (deterministic FNV-1a hash suffix
+    when longer than 63 characters).
+  - `init_sql` (string): optional semicolon-separated seed statements.
+  - `extensions` (array of strings): optional unique entries, currently only
+    `vector` (pgvector) and only for Postgres-family engines; seeds
+    `CREATE EXTENSION IF NOT EXISTS vector`.
+  - Non-empty `init_sql` or `extensions` require
+    `[cloud.ministack].full_image = true` (the `ministackorg/ministack:full`
+    image) and run through the RDS Data API `ExecuteStatement`; the slim
+    default image remains supported for real containers and direct client
+    connections. Enabling `[services.postgres]` requires
+    `[cloud.ministack].nested_containers = true`; `up` automatically adds
+    `rds`, `rds-data`, and `secretsmanager` to the MiniStack `SERVICES` list so
+    the RDS Query API and full-image `ExecuteStatement` seeding path are
+    available.
+  - Host endpoint resolution binds clients to `127.0.0.1`; by default a
+    container-internal engine port maps to `[cloud.ministack].rds_base_port`
+    (default `15432`), matching `RDS_BASE_PORT` on Docker and rootless Podman.
+    `MINISTACK_RDS_PUBLIC_ENDPOINT` / `ministack_rds_public_endpoint = true`
+    trusts a returned host port and preserves non-loopback addresses.
+    `DOCKER_NETWORK` remains `ether-net-<sandbox>` in the MiniStack container
+    environment.
 - `[services.redis]` (forward-compatible schema-only section): `enabled`
   (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`).
 - `[sink]` (forward-compatible schema-only section): `enabled` (boolean, default
@@ -280,9 +359,17 @@ init_tables = ["demo-table"]
 [services.postgres]
 enabled = true
 image = "postgres:16"
+engine = "postgres"
+engine_version = "16"
+instance_class = "db.t3.micro"
+allocated_storage = 20
 port = 5432
 database = "ether"
 user = "ether"
+password = "ether-local"
+instance_identifier = "custom-db"
+init_sql = "SELECT 1"
+extensions = []
 
 [services.redis]
 enabled = true
@@ -298,15 +385,51 @@ smtp_from = "ether@example.invalid"
 smtp_to = ["dev@example.invalid"]
 ```
 
+
+### Postgres/pgvector manifest example
+
+```toml
+[sandbox]
+name = "demo-pg"
+airgap = false
+startup_timeout_ms = 60000
+
+[cloud.ministack]
+enabled = true
+image = "ministackorg/ministack:latest"
+port = 4566
+full_image = true
+services = ["s3", "dynamodb", "sqs", "eventbridge", "lambda"]
+nested_containers = true
+rds_base_port = 15532
+ministack_rds_public_endpoint = false
+
+[services.postgres]
+enabled = true
+engine = "postgres"
+engine_version = "16"
+instance_class = "db.t3.micro"
+allocated_storage = 20
+database = "ether"
+user = "ether"
+password = "ether-local"
+instance_identifier = "ether-demo-pg-postgres"
+extensions = ["vector"]
+init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_smoke VALUES (1);"
+```
+
 ## Runtime State and Telemetry
 
 - Checkpoint: `.ether/sandboxes/<sandbox-id>.json` stores `schema_version`, `id`,
   `state`, `container_id`, `container_name`, `network_id`, `network_name`,
   `endpoint_url`, `port`, `image`, `started_at_unix_secs`,
   `updated_at_unix_secs`, `seeded_buckets`, `seeded_tables`, `warnings`,
-  `nested_containers`, and `runtime_socket`. The nested/warning fields are
-  additive and default cleanly when older checkpoints are loaded. `prune` removes
-  the checkpoint.
+  `nested_containers`, `runtime_socket`, and optional `database` (fixed order
+  `service`, `engine`, `engine_version`, `instance_class`, `allocated_storage`,
+  `instance_identifier`, `host`, `port`, `database`, `user`, `status`,
+  `nested_container_name`, `extensions`, `init_sql_applied`; no password is
+  persisted). The nested/warning/database fields are additive and default
+  cleanly when older checkpoints are loaded. `prune` removes the checkpoint.
 - Events: `.ether/sandboxes/<sandbox-id>.events.jsonl` is append-only JSONL.
   Each line is one compact object with fixed key order `schema_version`,
   `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
@@ -317,6 +440,11 @@ smtp_to = ["dev@example.invalid"]
   `IMAGE_VERIFIED`, `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`,
   `SEED_COMPLETED`), then `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on
   `prune`. `status` emits no events and `prune` keeps the append-only event file.
+- RDS provisioning failures or seed errors emit `SANDBOX_ERROR` with redacted
+  detail, attempt best-effort `DeleteDBInstance` plus container/network cleanup,
+  persist a `FAILED` checkpoint, and never emit `SEED_COMPLETED`. `down` and
+  `prune` failures emit `SANDBOX_ERROR` and keep retryable checkpoints without
+  emitting `SANDBOX_STOPPED` or `SANDBOX_PRUNED`.
 - Environment overrides: `ETHER_CONTAINER_SOCKET` selects an explicit container
   socket path; `DOCKER_HOST` participates in runtime endpoint detection.
 - Cargo features: `oss` is the default build edition; `pro` enables the

@@ -520,6 +520,46 @@ impl ContainerRuntime for SocketContainerRuntime {
         }
     }
 
+    async fn prepare_database_image(
+        &self,
+        engine: &str,
+        engine_version: &str,
+        extensions: &[String],
+    ) -> Result<(), EtherError> {
+        if !extensions.iter().any(|extension| extension == "vector") {
+            return Ok(());
+        }
+        if !matches!(engine, "postgres" | "aurora-postgresql") {
+            return Ok(());
+        }
+        let major = engine_version
+            .split('.')
+            .next()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("16");
+        let source_image = format!("pgvector/pgvector:pg{major}");
+        <Self as ContainerRuntime>::ensure_image(self, &source_image).await?;
+        let target_tag = format!("{major}-alpine");
+        let uri = format!(
+            "http://localhost/images/{}/tag?repo={}&tag={}",
+            percent_encode(&source_image),
+            percent_encode("postgres"),
+            percent_encode(&target_tag)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("POST", &uri, Vec::new()))
+            .map_err(|error| transport_error("image tag request failed", error))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime(format!(
+                "failed to prepare pgvector postgres image tag: HTTP {}",
+                response.status().as_u16()
+            )))
+        }
+    }
+
     async fn ensure_network(
         &self,
         name: &str,
