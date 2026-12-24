@@ -161,6 +161,26 @@ fn e2e_container_smoke_covers_s3_roundtrip_and_event_sequence() {
 }
 
 #[test]
+fn container_smoke_verifies_nested_socket_mount_env_and_daemon_reachability() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "/var/run/docker.sock",
+        "DOCKER_NETWORK",
+        "MINISTACK_HOSTNAME",
+        "SERVICES",
+        "DOCKER_HOST",
+        "docker inspect",
+        "_ping",
+        "nested",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+}
+
+#[test]
 fn release_version_and_v0_1_0_tag_contract() {
     let cargo = read_repo_file("Cargo.toml");
     let workspace_package = cargo

@@ -24,6 +24,12 @@ struct SandboxRecordDto {
     updated_at_unix_secs: Option<u64>,
     seeded_buckets: Vec<String>,
     seeded_tables: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default)]
+    nested_containers: bool,
+    #[serde(default)]
+    runtime_socket: Option<String>,
 }
 
 impl SandboxRecordDto {
@@ -43,6 +49,9 @@ impl SandboxRecordDto {
             updated_at_unix_secs: record.updated_at_unix_secs,
             seeded_buckets: record.seeded_buckets.clone(),
             seeded_tables: record.seeded_tables.clone(),
+            warnings: record.warnings.clone(),
+            nested_containers: record.nested_containers,
+            runtime_socket: record.runtime_socket.clone(),
         }
     }
 
@@ -61,6 +70,9 @@ impl SandboxRecordDto {
         record.updated_at_unix_secs = self.updated_at_unix_secs;
         record.seeded_buckets = self.seeded_buckets;
         record.seeded_tables = self.seeded_tables;
+        record.warnings = self.warnings;
+        record.nested_containers = self.nested_containers;
+        record.runtime_socket = self.runtime_socket;
         Ok(record)
     }
 }
@@ -215,5 +227,26 @@ mod tests {
         repository.remove(&sbx_1).expect("remove");
         assert!(!path.exists());
         repository.remove(&sbx_1).expect("idempotent remove");
+    }
+
+    #[test]
+    fn file_repository_round_trips_nested_runtime_fields() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let record =
+            SandboxRecord::new(SandboxId::new("sbx-1").expect("id"), SandboxState::Running)
+                .with_nested_runtime(true, Some("/var/run/docker.sock".to_string()))
+                .with_warnings(vec!["fallback warning".to_string()]);
+
+        repository.save(&record).expect("save record");
+        let path = dir.path().join(".ether/sandboxes/sbx-1.json");
+        let raw = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(raw.contains("\"nested_containers\":true"), "{raw}");
+        assert!(
+            raw.contains("\"runtime_socket\":\"/var/run/docker.sock\""),
+            "{raw}"
+        );
+        assert!(raw.contains("\"warnings\":[\"fallback warning\"]"), "{raw}");
+        assert_eq!(repository.load(&record.id).expect("load"), Some(record));
     }
 }

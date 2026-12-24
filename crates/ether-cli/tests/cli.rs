@@ -1730,6 +1730,121 @@ fn doctor_json_reports_permission_denied_socket_with_remediation_hint() {
 
 #[cfg(unix)]
 #[test]
+fn up_json_reports_nested_config_full_image_and_deterministic_order() {
+    let workspace = TempWorkspace::new("ether-cli-up-nested");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nfull_image = true\nservices = [\"s3\", \"dynamodb\"]\nrds_base_port = 25432\nelasticache_base_port = 26379\nopensearch_base_port = 24571\nopensearch_dataplane = true\nopensearch_dashboards = true\nlambda_executor = \"docker\"\nlambda_strict = true\nelasticache_cluster_mode_real = true\nministack_rds_public_endpoint = true\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&raw);
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    assert_eq!(data["image"], "ministackorg/ministack:full");
+    let nested = &data["nested"];
+    assert_eq!(nested["enabled"], true);
+    assert_eq!(nested["runtime_socket"], socket_string);
+    assert_eq!(nested["full_image"], true);
+    assert_eq!(nested["image"], "ministackorg/ministack:full");
+    assert_eq!(nested["docker_network"], "ether-net-ether");
+    assert_eq!(nested["ministack_hostname"], "ether");
+    assert_eq!(nested["services"], "s3,dynamodb");
+    assert_eq!(nested["rds_base_port"], 25432);
+    assert_eq!(nested["elasticache_base_port"], 26379);
+    assert_eq!(nested["opensearch_base_port"], 24571);
+    assert_eq!(nested["opensearch_dataplane"], true);
+    assert_eq!(nested["opensearch_dashboards"], true);
+    assert_eq!(nested["lambda_executor"], "docker");
+    assert_eq!(nested["lambda_strict"], true);
+    assert_eq!(nested["elasticache_cluster_mode_real"], true);
+    assert_eq!(nested["ministack_rds_public_endpoint"], true);
+    assert_eq!(data["warnings"], serde_json::json!([]));
+
+    let env_position = raw.find("\"env\":").expect("env field");
+    let data_slice = &raw[env_position..];
+    let mut cursor = 0usize;
+    for key in ["\"image\":", "\"nested\":", "\"warnings\":"] {
+        let position = data_slice[cursor..]
+            .find(key)
+            .unwrap_or_else(|| panic!("missing top-level field {key} in {data_slice:?}"));
+        cursor += position + key.len();
+    }
+
+    let nested_position = raw.find("\"nested\":{").expect("nested object");
+    let nested_slice = &raw[nested_position..];
+    let mut cursor = 0usize;
+    for key in [
+        "\"enabled\":",
+        "\"runtime_socket\":",
+        "\"full_image\":",
+        "\"image\":",
+        "\"docker_network\":",
+        "\"ministack_hostname\":",
+        "\"services\":",
+        "\"rds_base_port\":",
+        "\"elasticache_base_port\":",
+        "\"opensearch_base_port\":",
+        "\"opensearch_dataplane\":",
+        "\"opensearch_dashboards\":",
+        "\"lambda_executor\":",
+        "\"lambda_strict\":",
+        "\"elasticache_cluster_mode_real\":",
+        "\"ministack_rds_public_endpoint\":",
+    ] {
+        let position = nested_slice[cursor..]
+            .find(key)
+            .unwrap_or_else(|| panic!("missing nested field {key} in {nested_slice:?}"));
+        cursor += position + key.len();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_non_nested_fallback_without_socket() {
+    let workspace = TempWorkspace::new("ether-cli-up-non-nested");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nnested_containers = false\nservices = [\"s3\", \"dynamodb\"]\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let nested = &value["data"]["nested"];
+    assert_eq!(nested["enabled"], false);
+    assert_eq!(nested["runtime_socket"], serde_json::Value::Null);
+    assert_eq!(value["data"]["warnings"], serde_json::json!([]));
+    assert_eq!(nested["services"], "s3,dynamodb");
+}
+
+#[cfg(unix)]
+#[test]
 fn up_json_reports_socket_permission_denied_code() {
     let workspace = TempWorkspace::new("ether-cli-up-permission");
     let Some((socket_path, _listener)) = permission_denied_socket(&workspace) else {

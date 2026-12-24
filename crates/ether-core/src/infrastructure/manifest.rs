@@ -5,9 +5,11 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::domain::{
-    CloudConfig, EtherError, EtherManifest, Manifest, MiniStackConfig, PostgresConfig, RedisConfig,
-    SandboxConfig, ServicesConfig, SinkConfig, DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT,
-    DEFAULT_MINISTACK_SERVICES, DEFAULT_STARTUP_TIMEOUT_MS,
+    CloudConfig, EtherError, EtherManifest, Manifest, MiniStackConfig, NestedContainerConfig,
+    PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
+    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE,
+    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT,
+    DEFAULT_RDS_BASE_PORT, DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -53,8 +55,8 @@ struct CloudDto {
 struct MiniStackDto {
     #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(default = "default_ministack_image")]
-    image: String,
+    #[serde(default)]
+    image: Option<String>,
     #[serde(default = "default_ministack_port")]
     port: i64,
     #[serde(default = "default_ministack_services")]
@@ -63,17 +65,50 @@ struct MiniStackDto {
     init_buckets: Vec<String>,
     #[serde(default)]
     init_tables: Vec<String>,
+    #[serde(default)]
+    full_image: bool,
+    #[serde(default = "default_true")]
+    nested_containers: bool,
+    #[serde(default = "default_rds_base_port")]
+    rds_base_port: i64,
+    #[serde(default = "default_elasticache_base_port")]
+    elasticache_base_port: i64,
+    #[serde(default = "default_opensearch_base_port")]
+    opensearch_base_port: i64,
+    #[serde(default)]
+    opensearch_dataplane: bool,
+    #[serde(default)]
+    opensearch_dashboards: bool,
+    #[serde(default = "default_lambda_executor")]
+    lambda_executor: String,
+    #[serde(default)]
+    lambda_strict: bool,
+    #[serde(default)]
+    elasticache_cluster_mode_real: bool,
+    #[serde(default)]
+    ministack_rds_public_endpoint: bool,
 }
 
 impl Default for MiniStackDto {
     fn default() -> Self {
         Self {
             enabled: true,
-            image: default_ministack_image(),
+            image: None,
             port: default_ministack_port(),
             services: default_ministack_services(),
             init_buckets: Vec::new(),
             init_tables: Vec::new(),
+            full_image: false,
+            nested_containers: true,
+            rds_base_port: default_rds_base_port(),
+            elasticache_base_port: default_elasticache_base_port(),
+            opensearch_base_port: default_opensearch_base_port(),
+            opensearch_dataplane: false,
+            opensearch_dashboards: false,
+            lambda_executor: default_lambda_executor(),
+            lambda_strict: false,
+            elasticache_cluster_mode_real: false,
+            ministack_rds_public_endpoint: false,
         }
     }
 }
@@ -138,10 +173,6 @@ fn default_startup_timeout_ms() -> u64 {
     DEFAULT_STARTUP_TIMEOUT_MS
 }
 
-fn default_ministack_image() -> String {
-    DEFAULT_MINISTACK_IMAGE.to_string()
-}
-
 fn default_ministack_port() -> i64 {
     i64::from(DEFAULT_MINISTACK_PORT)
 }
@@ -153,6 +184,22 @@ fn default_ministack_services() -> Vec<String> {
         .collect()
 }
 
+fn default_rds_base_port() -> i64 {
+    i64::from(DEFAULT_RDS_BASE_PORT)
+}
+
+fn default_elasticache_base_port() -> i64 {
+    i64::from(DEFAULT_ELASTICACHE_BASE_PORT)
+}
+
+fn default_opensearch_base_port() -> i64 {
+    i64::from(DEFAULT_OPENSEARCH_BASE_PORT)
+}
+
+fn default_lambda_executor() -> String {
+    DEFAULT_LAMBDA_EXECUTOR.to_string()
+}
+
 impl EtherManifestDto {
     fn try_into_domain(self) -> Result<EtherManifest, EtherError> {
         let sandbox = SandboxConfig::new(
@@ -162,14 +209,31 @@ impl EtherManifestDto {
         )?;
 
         let ministack_dto = self.cloud.ministack;
+        let nested = NestedContainerConfig::new(
+            ministack_dto.nested_containers,
+            ministack_dto.rds_base_port,
+            ministack_dto.elasticache_base_port,
+            ministack_dto.opensearch_base_port,
+            ministack_dto.opensearch_dataplane,
+            ministack_dto.opensearch_dashboards,
+            ministack_dto.lambda_executor,
+            ministack_dto.lambda_strict,
+            ministack_dto.elasticache_cluster_mode_real,
+            ministack_dto.ministack_rds_public_endpoint,
+        )?;
+        let image = ministack_dto
+            .image
+            .unwrap_or_else(|| DEFAULT_MINISTACK_IMAGE.to_string());
         let ministack = MiniStackConfig::new(
             ministack_dto.enabled,
-            ministack_dto.image,
+            image,
             ministack_dto.port,
             ministack_dto.services,
             ministack_dto.init_buckets,
             ministack_dto.init_tables,
-        )?;
+        )?
+        .with_full_image(ministack_dto.full_image)
+        .with_nested(nested);
         let cloud = CloudConfig::new(ministack);
 
         let postgres = match self.services.postgres {
@@ -384,6 +448,66 @@ mod tests {
         assert_eq!(sink.smtp_port(), Some(1025));
         assert_eq!(sink.smtp_from(), Some("ether@example.invalid"));
         assert_eq!(sink.smtp_to(), &["dev@example.invalid".to_string()]);
+    }
+
+    #[test]
+    fn loads_nested_container_and_full_image_manifest_configuration() {
+        let file = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\
+             \n[cloud.ministack]\nfull_image = true\nnested_containers = true\n\
+             rds_base_port = 25432\nelasticache_base_port = 26379\nopensearch_base_port = 24571\n\
+             opensearch_dataplane = true\nopensearch_dashboards = true\n\
+             lambda_executor = \"docker\"\nlambda_strict = true\n\
+             elasticache_cluster_mode_real = true\nministack_rds_public_endpoint = true\n",
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(file.path()).expect("valid");
+        let ministack = manifest.ministack();
+        assert_eq!(ministack.image(), "ministackorg/ministack:full");
+        assert!(ministack.full_image());
+        let nested = ministack.nested();
+        assert!(nested.nested_containers());
+        assert_eq!(nested.rds_base_port(), 25432);
+        assert_eq!(nested.elasticache_base_port(), 26379);
+        assert_eq!(nested.opensearch_base_port(), 24571);
+        assert!(nested.opensearch_dataplane());
+        assert!(nested.opensearch_dashboards());
+        assert_eq!(
+            nested.lambda_executor(),
+            crate::domain::LambdaExecutor::Docker
+        );
+        assert!(nested.lambda_strict());
+        assert!(nested.elasticache_cluster_mode_real());
+        assert!(nested.ministack_rds_public_endpoint());
+
+        let bad_port =
+            write_manifest("[sandbox]\nname = \"demo\"\n\n[cloud.ministack]\nrds_base_port = 0\n");
+        let error =
+            FileManifestLoader::load_ether_manifest(bad_port.path()).expect_err("invalid rds port");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error
+            .to_string()
+            .contains("[cloud.ministack].rds_base_port"));
+
+        let unknown_key = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[cloud.ministack]\nbogus_nested = true\n",
+        );
+        let error = FileManifestLoader::load_ether_manifest(unknown_key.path())
+            .expect_err("unknown nested key");
+        assert!(matches!(error, EtherError::ManifestParse(_)));
+
+        let minimal = write_manifest("[sandbox]\nname = \"demo\"\n");
+        let manifest = FileManifestLoader::load_ether_manifest(minimal.path()).expect("valid");
+        let nested = manifest.ministack().nested();
+        assert!(nested.nested_containers());
+        assert_eq!(nested.rds_base_port(), 15432);
+        assert_eq!(nested.elasticache_base_port(), 16379);
+        assert_eq!(nested.opensearch_base_port(), 14571);
+        assert!(!nested.opensearch_dataplane());
+        assert!(!nested.opensearch_dashboards());
+        assert_eq!(nested.lambda_executor().as_str(), "local");
+        assert!(!nested.lambda_strict());
+        assert!(!nested.elasticache_cluster_mode_real());
+        assert!(!nested.ministack_rds_public_endpoint());
     }
 
     #[test]

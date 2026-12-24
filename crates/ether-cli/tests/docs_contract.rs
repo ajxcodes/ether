@@ -175,6 +175,32 @@ fn readme_documents_phase_one_commands_flags_and_json_envelopes() {
 }
 
 #[test]
+fn readme_documents_ministack_nested_configuration_and_env() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "nested_containers",
+        "full_image",
+        "rds_base_port",
+        "elasticache_base_port",
+        "opensearch_base_port",
+        "opensearch_dataplane",
+        "opensearch_dashboards",
+        "lambda_executor",
+        "lambda_strict",
+        "elasticache_cluster_mode_real",
+        "ministack_rds_public_endpoint",
+        "ministackorg/ministack:full",
+        "DOCKER_HOST",
+        "DOCKER_NETWORK",
+        "MINISTACK_HOSTNAME",
+        "SERVICES",
+        "/var/run/docker.sock",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+}
+
+#[test]
 fn readme_json_and_toml_examples_parse_with_runtime_contracts() {
     let readme = read_repo_file("README.md");
     let json_fences = markdown_fences(&readme, "json");

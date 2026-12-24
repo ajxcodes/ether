@@ -137,6 +137,7 @@ async fn main() -> ExitCode {
                     };
                     let data = output::UpData::build(
                         &record,
+                        &manifest,
                         &bindings,
                         cli.worktree.as_deref(),
                         edition,

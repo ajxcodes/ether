@@ -114,10 +114,11 @@ PY
 
 echo "==> up"
 run_capture up up.json timeout 180 "$BIN" up --json
-python3 - up.json <<'PY'
+python3 - doctor.json up.json <<'PY'
 import json, sys
 
-resp = json.load(open(sys.argv[1], encoding="utf-8"))
+doctor = json.load(open(sys.argv[1], encoding="utf-8"))
+resp = json.load(open(sys.argv[2], encoding="utf-8"))
 assert resp["ok"] is True and resp["command"] == "up", resp
 assert resp["sandbox_id"] == "default", resp
 assert resp["data"]["status"] == "RUNNING", resp["data"]
@@ -133,6 +134,85 @@ for key in [
 ]:
     assert key in resp["data"]["env"], key
 assert resp["data"]["env"]["ETHER_SANDBOX_ID"] == "default", resp["data"]["env"]
+assert resp["data"]["image"] == "ministackorg/ministack:latest", resp["data"]
+nested = resp["data"]["nested"]
+assert nested["enabled"] is True, nested
+assert nested["runtime_socket"] == doctor["data"]["socket_path"], nested
+assert nested["full_image"] is False, nested
+assert nested["docker_network"] == "ether-net-default", nested
+assert nested["ministack_hostname"] == "default", nested
+assert nested["services"] == "s3,dynamodb,sqs,eventbridge,lambda", nested
+assert nested["rds_base_port"] == 15432, nested
+assert nested["elasticache_base_port"] == 16379, nested
+assert nested["opensearch_base_port"] == 14571, nested
+assert nested["opensearch_dataplane"] is False, nested
+assert nested["opensearch_dashboards"] is False, nested
+assert nested["lambda_executor"] == "local", nested
+assert nested["lambda_strict"] is False, nested
+assert nested["elasticache_cluster_mode_real"] is False, nested
+assert nested["ministack_rds_public_endpoint"] is False, nested
+assert resp["data"]["warnings"] == [], resp["data"]["warnings"]
+PY
+
+ENGINE_SOCKET="$(python3 - doctor.json <<'PY'
+import json, sys
+
+print(json.load(open(sys.argv[1], encoding="utf-8"))["data"]["socket_path"] or "")
+PY
+)"
+if [ -n "$ENGINE_SOCKET" ] && [ "$ENGINE_SOCKET" != "/var/run/docker.sock" ] && [ -S "$ENGINE_SOCKET" ]; then
+  export DOCKER_HOST="unix://$ENGINE_SOCKET"
+fi
+
+echo "==> nested socket mount and env"
+docker inspect ether-sandbox-default-ministack > inspect.json
+python3 - doctor.json inspect.json <<'PY'
+import json, sys
+
+doctor = json.load(open(sys.argv[1], encoding="utf-8"))
+container = json.load(open(sys.argv[2], encoding="utf-8"))[0]
+mounts = [
+    mount
+    for mount in container["Mounts"]
+    if mount["Destination"] == "/var/run/docker.sock"
+]
+assert len(mounts) == 1, container["Mounts"]
+expected_source = doctor["data"]["socket_path"] or "/var/run/docker.sock"
+assert mounts[0]["Source"] == expected_source, mounts
+env = set(container["Config"]["Env"])
+for expected in [
+    "DOCKER_HOST=unix:///var/run/docker.sock",
+    "DOCKER_NETWORK=ether-net-default",
+    "MINISTACK_HOSTNAME=default",
+    "SERVICES=s3,dynamodb,sqs,eventbridge,lambda",
+    "RDS_BASE_PORT=15432",
+    "ELASTICACHE_BASE_PORT=16379",
+    "OPENSEARCH_BASE_PORT=14571",
+    "OPENSEARCH_DATAPLANE=0",
+    "OPENSEARCH_DASHBOARDS=0",
+    "LAMBDA_EXECUTOR=local",
+    "LAMBDA_STRICT=0",
+    "ELASTICACHE_CLUSTER_MODE_REAL=0",
+    "MINISTACK_RDS_PUBLIC_ENDPOINT=0",
+]:
+    assert expected in env, (expected, sorted(env))
+PY
+
+echo "==> nested docker daemon reachability"
+docker exec -i ether-sandbox-default-ministack python3 - <<'PY'
+import socket
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(5)
+sock.connect("/var/run/docker.sock")
+sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+data = b""
+while True:
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+assert data.startswith(b"HTTP/1.1 200"), data[:200]
 PY
 
 echo "==> s3 round trip"

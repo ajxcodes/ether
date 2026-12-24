@@ -180,6 +180,7 @@ pub struct VolumeMount {
     pub source: String,
     pub target: String,
     pub readonly: bool,
+    pub options: Vec<String>,
 }
 
 impl VolumeMount {
@@ -188,6 +189,54 @@ impl VolumeMount {
             source: source.into(),
             target: target.into(),
             readonly,
+            options: Vec::new(),
+        }
+    }
+
+    pub fn with_option(mut self, option: impl Into<String>) -> Self {
+        self.options.push(option.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSocketMount {
+    pub host_path: String,
+    pub container_path: String,
+    pub relabel_private: bool,
+}
+
+impl RuntimeSocketMount {
+    pub fn new(
+        host_path: impl Into<String>,
+        container_path: impl Into<String>,
+        relabel_private: bool,
+    ) -> Result<Self, EtherError> {
+        let host_path = host_path.into().trim().to_string();
+        let container_path = container_path.into().trim().to_string();
+        if host_path.is_empty() || container_path.is_empty() {
+            return Err(EtherError::Runtime(
+                "runtime socket mount requires non-empty host and container paths".to_string(),
+            ));
+        }
+        Ok(Self {
+            host_path,
+            container_path,
+            relabel_private,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedContainerSupport {
+    Supported(RuntimeSocketMount),
+    Unsupported { warning: String },
+}
+
+impl NestedContainerSupport {
+    pub fn unsupported(warning: impl Into<String>) -> Self {
+        Self::Unsupported {
+            warning: warning.into(),
         }
     }
 }

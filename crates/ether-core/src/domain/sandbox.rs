@@ -23,6 +23,7 @@ pub const SANDBOX_CONTAINER_PREFIX: &str = "ether-sandbox-";
 pub const LEGACY_CONTAINER_PREFIX: &str = "codeloop-sandbox-";
 pub const MINISTACK_CONTAINER_SUFFIX: &str = "-ministack";
 pub const MINISTACK_CONTAINER_PORT: u16 = 4566;
+pub const MINISTACK_SOCKET_TARGET: &str = "/var/run/docker.sock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SandboxId(String);
@@ -140,6 +141,9 @@ pub struct SandboxRecord {
     pub updated_at_unix_secs: Option<u64>,
     pub seeded_buckets: Vec<String>,
     pub seeded_tables: Vec<String>,
+    pub warnings: Vec<String>,
+    pub nested_containers: bool,
+    pub runtime_socket: Option<String>,
 }
 
 impl SandboxRecord {
@@ -158,6 +162,9 @@ impl SandboxRecord {
             updated_at_unix_secs: None,
             seeded_buckets: Vec::new(),
             seeded_tables: Vec::new(),
+            warnings: Vec::new(),
+            nested_containers: false,
+            runtime_socket: None,
         }
     }
 
@@ -195,6 +202,21 @@ impl SandboxRecord {
     pub fn with_seeding(mut self, buckets: Vec<String>, tables: Vec<String>) -> Self {
         self.seeded_buckets = buckets;
         self.seeded_tables = tables;
+        self
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    pub fn with_nested_runtime(
+        mut self,
+        nested_containers: bool,
+        runtime_socket: Option<String>,
+    ) -> Self {
+        self.nested_containers = nested_containers;
+        self.runtime_socket = runtime_socket;
         self
     }
 

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::domain::{
     sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
-    ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus, SandboxId, VolumeMount,
+    ImageInfo, NestedContainerSupport, NetworkId, PortBinding, PruneReport, RuntimeCapabilities,
+    RuntimeHealthReport, RuntimeStatus, SandboxId, VolumeMount,
 };
 use crate::infrastructure::json::string_field;
 use crate::infrastructure::runtime_client::{CommandOutput, CommandRunner};
@@ -161,12 +161,18 @@ fn extract_version(output: &str) -> Option<String> {
 }
 
 fn format_mount(mount: &VolumeMount) -> String {
-    format!(
+    let mut formatted = format!(
         "type=virtiofs,source={},target={}{}",
         mount.source,
         mount.target,
         if mount.readonly { ",readonly" } else { "" }
-    )
+    );
+    for option in &mount.options {
+        if option == "z" {
+            formatted.push_str(",relabel=private");
+        }
+    }
+    formatted
 }
 
 fn parse_removed_names(output: &str) -> Vec<SandboxId> {
@@ -336,6 +342,12 @@ impl ContainerRuntime for WslcRuntime {
                 vec![WSL_VERSION_PROBE_FAILED.to_string()],
             ),
         }
+    }
+
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        Ok(NestedContainerSupport::unsupported(
+            "nested containers are not supported on WSLc; MiniStack will start without nested container support",
+        ))
     }
 
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
@@ -670,6 +682,24 @@ mod tests {
         });
         let failing_runtime = WslcRuntime::new(Arc::new(failing_runner));
         assert!(run_async(failing_runtime.stop_and_remove_container("sbx-1")).is_err());
+    }
+
+    #[test]
+    fn wslc_nested_container_support_reports_explicit_warning() {
+        let runner = RecordingCommandRunner::new();
+        let runtime = WslcRuntime::new(Arc::new(runner.clone()));
+        let support = runtime
+            .nested_container_support()
+            .expect("wslc nested support result");
+        let NestedContainerSupport::Unsupported { warning } = support else {
+            panic!("expected unsupported nested container support on WSLc");
+        };
+        assert!(warning.contains("WSLc"), "{warning}");
+        assert!(
+            warning.contains("nested containers are not supported"),
+            "{warning}"
+        );
+        assert!(runner.calls().is_empty());
     }
 
     #[test]

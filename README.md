@@ -102,12 +102,18 @@ Example envelope with all `init` data fields (`manifest`, `gitignore`,
 
 Example envelope with all `up` data fields (`status`, `worktree`, `edition`,
 `manifest_source`, `container_id`, `container_name`, `network_name`,
-`endpoint_url`, `port`, `seeded_buckets`, `seeded_tables`, `env`). The `env`
-object key order is `AWS_ENDPOINT_URL`, `AWS_DEFAULT_REGION`, `AWS_REGION`,
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID`:
+`endpoint_url`, `port`, `seeded_buckets`, `seeded_tables`, `env`, `image`,
+`nested`, `warnings`). The `env` object key order is `AWS_ENDPOINT_URL`,
+`AWS_DEFAULT_REGION`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID`. The `nested` object key order is
+`enabled`, `runtime_socket`, `full_image`, `image`, `docker_network`,
+`ministack_hostname`, `services`, `rds_base_port`, `elasticache_base_port`,
+`opensearch_base_port`, `opensearch_dataplane`, `opensearch_dashboards`,
+`lambda_executor`, `lambda_strict`, `elasticache_cluster_mode_real`,
+`ministack_rds_public_endpoint`:
 
 ```json
-{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"}},"error":null}
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15432,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[]},"error":null}
 ```
 
 ### `status --json`
@@ -167,7 +173,18 @@ startup_timeout_ms = 15000
 enabled = true
 image = "ministackorg/ministack:latest"
 port = 4566
+full_image = false
 services = ["s3", "dynamodb", "sqs", "eventbridge", "lambda"]
+nested_containers = true
+rds_base_port = 15432
+elasticache_base_port = 16379
+opensearch_base_port = 14571
+opensearch_dataplane = false
+opensearch_dashboards = false
+lambda_executor = "local"
+lambda_strict = false
+elasticache_cluster_mode_real = false
+ministack_rds_public_endpoint = false
 init_buckets = []
 init_tables = []
 ```
@@ -185,10 +202,50 @@ Sections and fields:
   - `enabled` (boolean, default `true`): MiniStack provisioning toggle.
   - `image` (string, default `"ministackorg/ministack:latest"`): container image.
   - `port` (integer, default `4566`): host port in `1..=65535`.
+  - `full_image` (boolean, default `false`): selects the full MiniStack image
+    (`ministackorg/ministack:full`) when the resolved image is the default
+    `ministackorg/ministack:latest`; an explicit custom `image` is preserved.
   - `services` (array of strings, default
     `["s3", "dynamodb", "sqs", "eventbridge", "lambda"]`): enabled service names.
+  - `nested_containers` (boolean, default `true`): mounts the active container
+    runtime socket into MiniStack and enables nested-container environment; set
+    `false` to start MiniStack without a mounted socket.
+  - `rds_base_port` (integer, default `15432`), `elasticache_base_port`
+    (integer, default `16379`), `opensearch_base_port` (integer, default
+    `14571`): distinct nested service base ports in `1..=65535`.
+  - `opensearch_dataplane` (boolean, default `false`) and
+    `opensearch_dashboards` (boolean, default `false`); dashboards require
+    `opensearch_dataplane = true`.
+  - `lambda_executor` (string, default `"local"`; `"local"` or `"docker"`) and
+    `lambda_strict` (boolean, default `false`).
+  - `elasticache_cluster_mode_real` (boolean, default `false`; requires
+    `nested_containers = true`) and `ministack_rds_public_endpoint` (boolean,
+    default `false`).
   - `init_buckets` (array of strings, default `[]`): buckets seeded by `up`.
   - `init_tables` (array of strings, default `[]`): DynamoDB tables seeded by `up`.
+
+### Nested-container runtime contract
+
+With `nested_containers = true` (the default), `ether up` asks the active
+runtime for a runtime socket mount. Docker mounts `/var/run/docker.sock`, and
+rootless Podman or rootless Docker mount their detected socket into MiniStack at
+the fixed target `/var/run/docker.sock` with private SELinux relabeling (`z`).
+MiniStack receives these nested-container environment variables:
+
+- `DOCKER_HOST=unix:///var/run/docker.sock`
+- `DOCKER_NETWORK=ether-net-<sandbox>`
+- `MINISTACK_HOSTNAME=<sandbox>` and `SERVICES=<comma-joined services>`
+- `RDS_BASE_PORT`, `ELASTICACHE_BASE_PORT`, `OPENSEARCH_BASE_PORT`,
+  `OPENSEARCH_DATAPLANE`, `OPENSEARCH_DASHBOARDS`, `LAMBDA_EXECUTOR`,
+  `LAMBDA_STRICT`, `ELASTICACHE_CLUSTER_MODE_REAL`, and
+  `MINISTACK_RDS_PUBLIC_ENDPOINT`, serialized deterministically as decimal ports,
+  `0`/`1` flags, and `local`/`docker` executors.
+
+When the runtime cannot support nested containers (for example Windows
+named-pipe or WSLc), `ether up` emits a warning and starts MiniStack without a
+socket mount or nested env. Missing or inaccessible sockets surface actionable
+`runtime` or `socket_permission_denied` errors naming the socket path; fix access
+or set `[cloud.ministack].nested_containers = false`.
 - `[services.postgres]` (forward-compatible schema-only section): `enabled`
   (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`),
   `database` (string), `user` (string).
@@ -246,7 +303,9 @@ smtp_to = ["dev@example.invalid"]
 - Checkpoint: `.ether/sandboxes/<sandbox-id>.json` stores `schema_version`, `id`,
   `state`, `container_id`, `container_name`, `network_id`, `network_name`,
   `endpoint_url`, `port`, `image`, `started_at_unix_secs`,
-  `updated_at_unix_secs`, `seeded_buckets`, and `seeded_tables`. `prune` removes
+  `updated_at_unix_secs`, `seeded_buckets`, `seeded_tables`, `warnings`,
+  `nested_containers`, and `runtime_socket`. The nested/warning fields are
+  additive and default cleanly when older checkpoints are loaded. `prune` removes
   the checkpoint.
 - Events: `.ether/sandboxes/<sandbox-id>.events.jsonl` is append-only JSONL.
   Each line is one compact object with fixed key order `schema_version`,

@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use super::lifecycle;
 use crate::domain::{
     managed_labels, ministack_container_name, ministack_endpoint_url, sandbox_network_name,
-    ContainerSpec, EtherError, EtherManifest, LifecycleEventKind, PortBinding, SandboxId,
-    SandboxRecord, SandboxState, MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
+    ContainerSpec, EtherError, EtherManifest, LifecycleEventKind, NestedContainerSupport,
+    PortBinding, SandboxId, SandboxRecord, SandboxState, VolumeMount, MINISTACK_CONTAINER_PORT,
+    ROLE_MINISTACK, ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -56,6 +57,79 @@ impl<'a> UpUseCase<'a> {
             None,
         )?;
 
+        let services = manifest.ministack().services();
+        let mut env = BTreeMap::new();
+        if !services.is_empty() {
+            env.insert("SERVICES".to_string(), services.join(","));
+        }
+        let mut mounts = Vec::new();
+        let mut warnings = Vec::new();
+        let mut nested_active = false;
+        let mut active_socket_host = None;
+
+        if manifest.ministack().nested_containers() {
+            match self.runtime.nested_container_support() {
+                Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+                Ok(NestedContainerSupport::Supported(mount)) => {
+                    nested_active = true;
+                    active_socket_host = Some(mount.host_path.clone());
+                    let mut volume =
+                        VolumeMount::new(mount.host_path, mount.container_path.clone(), false);
+                    if mount.relabel_private {
+                        volume = volume.with_option("z");
+                    }
+                    mounts.push(volume);
+
+                    let nested = manifest.ministack().nested();
+                    env.insert(
+                        "DOCKER_HOST".to_string(),
+                        format!("unix://{}", mount.container_path),
+                    );
+                    env.insert("DOCKER_NETWORK".to_string(), network_name.clone());
+                    env.insert("MINISTACK_HOSTNAME".to_string(), id.as_str().to_string());
+                    env.insert(
+                        "RDS_BASE_PORT".to_string(),
+                        nested.rds_base_port().to_string(),
+                    );
+                    env.insert(
+                        "ELASTICACHE_BASE_PORT".to_string(),
+                        nested.elasticache_base_port().to_string(),
+                    );
+                    env.insert(
+                        "OPENSEARCH_BASE_PORT".to_string(),
+                        nested.opensearch_base_port().to_string(),
+                    );
+                    env.insert(
+                        "OPENSEARCH_DATAPLANE".to_string(),
+                        flag_str(nested.opensearch_dataplane()),
+                    );
+                    env.insert(
+                        "OPENSEARCH_DASHBOARDS".to_string(),
+                        flag_str(nested.opensearch_dashboards()),
+                    );
+                    env.insert(
+                        "LAMBDA_EXECUTOR".to_string(),
+                        nested.lambda_executor().as_str().to_string(),
+                    );
+                    env.insert(
+                        "LAMBDA_STRICT".to_string(),
+                        flag_str(nested.lambda_strict()),
+                    );
+                    env.insert(
+                        "ELASTICACHE_CLUSTER_MODE_REAL".to_string(),
+                        flag_str(nested.elasticache_cluster_mode_real()),
+                    );
+                    env.insert(
+                        "MINISTACK_RDS_PUBLIC_ENDPOINT".to_string(),
+                        flag_str(nested.ministack_rds_public_endpoint()),
+                    );
+                }
+                Ok(NestedContainerSupport::Unsupported { warning }) => {
+                    warnings.push(warning);
+                }
+            }
+        }
+
         if let Err(error) = self.runtime.ensure_image(image).await {
             return Err(self.fail_event(&id, start_ms, error));
         }
@@ -81,8 +155,8 @@ impl<'a> UpUseCase<'a> {
             container_name.clone(),
             image.to_string(),
             managed_labels(&id, ROLE_MINISTACK),
-            BTreeMap::new(),
-            Vec::new(),
+            env,
+            mounts,
             Some(network_name.clone()),
         ) {
             Ok(spec) => spec.with_port_binding(PortBinding::new(MINISTACK_CONTAINER_PORT, port)),
@@ -115,6 +189,8 @@ impl<'a> UpUseCase<'a> {
             .with_network(network_id.as_str().to_string(), network_name.clone())
             .with_endpoint(endpoint.clone(), port)
             .with_image(image.to_string())
+            .with_nested_runtime(nested_active, active_socket_host)
+            .with_warnings(warnings)
             .with_timestamps(Some(started_secs), Some(started_secs));
         self.repository.save(&record)?;
 
@@ -221,6 +297,14 @@ fn elapsed_ms(clock: &dyn Clock, start_ms: u64) -> u64 {
     clock.now_unix_millis().saturating_sub(start_ms)
 }
 
+fn flag_str(value: bool) -> String {
+    if value {
+        "1".to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,8 +313,9 @@ mod tests {
         RecordingRepository, RecordingRuntime,
     };
     use crate::domain::{
-        CloudConfig, MiniStackConfig, SandboxConfig, ServicesConfig, LABEL_MANAGED_KEY,
-        LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, MANAGED_LABEL_VALUE,
+        CloudConfig, MiniStackConfig, NestedContainerConfig, RuntimeSocketMount, SandboxConfig,
+        ServicesConfig, VolumeMount, LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY,
+        MANAGED_LABEL_VALUE,
     };
 
     fn test_manifest(init_buckets: Vec<String>, init_tables: Vec<String>) -> EtherManifest {
@@ -327,6 +412,298 @@ mod tests {
         assert_eq!(record.endpoint_url.as_deref(), Some(endpoint.as_str()));
         assert_eq!(record.seeded_buckets, vec!["sbx-bucket".to_string()]);
         assert_eq!(record.seeded_tables, vec!["sbx-table".to_string()]);
+    }
+
+    fn manifest_with_ministack(ministack: MiniStackConfig) -> EtherManifest {
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox config"),
+            CloudConfig::new(ministack),
+            ServicesConfig::new(None, None),
+            None,
+        )
+    }
+
+    fn ministack_config(
+        full_image: bool,
+        services: &[&str],
+        nested: NestedContainerConfig,
+    ) -> MiniStackConfig {
+        MiniStackConfig::new(
+            true,
+            "ministackorg/ministack:latest",
+            i64::from(MINISTACK_CONTAINER_PORT),
+            services
+                .iter()
+                .map(|service| (*service).to_string())
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("ministack config")
+        .with_full_image(full_image)
+        .with_nested(nested)
+    }
+
+    #[test]
+    fn up_mounts_docker_socket_and_sets_nested_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_nested_mount(
+            RuntimeSocketMount::new("/var/run/docker.sock", "/var/run/docker.sock", false)
+                .expect("socket mount"),
+        );
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = test_manifest(Vec::new(), Vec::new());
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert_eq!(
+            spec.mounts,
+            vec![VolumeMount::new(
+                "/var/run/docker.sock",
+                "/var/run/docker.sock",
+                false
+            )]
+        );
+        let expected_env: BTreeMap<String, String> = [
+            ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+            ("DOCKER_NETWORK", "ether-net-sbx-1"),
+            ("MINISTACK_HOSTNAME", "sbx-1"),
+            ("SERVICES", "s3,dynamodb"),
+            ("RDS_BASE_PORT", "15432"),
+            ("ELASTICACHE_BASE_PORT", "16379"),
+            ("OPENSEARCH_BASE_PORT", "14571"),
+            ("OPENSEARCH_DATAPLANE", "0"),
+            ("OPENSEARCH_DASHBOARDS", "0"),
+            ("LAMBDA_EXECUTOR", "local"),
+            ("LAMBDA_STRICT", "0"),
+            ("ELASTICACHE_CLUSTER_MODE_REAL", "0"),
+            ("MINISTACK_RDS_PUBLIC_ENDPOINT", "0"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        assert_eq!(spec.env, expected_env);
+        assert!(record.nested_containers);
+        assert_eq!(
+            record.runtime_socket.as_deref(),
+            Some("/var/run/docker.sock")
+        );
+        assert!(record.warnings.is_empty());
+    }
+
+    #[test]
+    fn up_mounts_rootless_podman_socket_with_relabel_and_sets_nested_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_nested_mount(
+            RuntimeSocketMount::new(
+                "/run/user/1000/podman/podman.sock",
+                "/var/run/docker.sock",
+                true,
+            )
+            .expect("socket mount"),
+        );
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = test_manifest(Vec::new(), Vec::new());
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert_eq!(spec.mounts.len(), 1);
+        let mount = &spec.mounts[0];
+        assert_eq!(mount.source, "/run/user/1000/podman/podman.sock");
+        assert_eq!(mount.target, "/var/run/docker.sock");
+        assert!(!mount.readonly);
+        assert_eq!(mount.options, vec!["z".to_string()]);
+        assert_eq!(
+            spec.env.get("DOCKER_HOST").map(String::as_str),
+            Some("unix:///var/run/docker.sock")
+        );
+        assert_eq!(
+            spec.env.get("DOCKER_NETWORK").map(String::as_str),
+            Some("ether-net-sbx-1")
+        );
+        assert_eq!(
+            spec.env.get("MINISTACK_HOSTNAME").map(String::as_str),
+            Some("sbx-1")
+        );
+        assert_eq!(
+            record.runtime_socket.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+    }
+
+    #[test]
+    fn up_forwards_manifest_nested_knobs_and_full_image() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let nested = NestedContainerConfig::new(
+            true, 25432, 26379, 24571, true, true, "docker", true, true, true,
+        )
+        .expect("nested config");
+        let manifest = manifest_with_ministack(ministack_config(true, &["s3", "rds"], nested));
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        assert!(calls
+            .snapshot()
+            .iter()
+            .any(|call| call == "runtime.ensure_image:ministackorg/ministack:full"));
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert_eq!(spec.image, "ministackorg/ministack:full");
+        for (key, value) in [
+            ("SERVICES", "s3,rds"),
+            ("RDS_BASE_PORT", "25432"),
+            ("ELASTICACHE_BASE_PORT", "26379"),
+            ("OPENSEARCH_BASE_PORT", "24571"),
+            ("OPENSEARCH_DATAPLANE", "1"),
+            ("OPENSEARCH_DASHBOARDS", "1"),
+            ("LAMBDA_EXECUTOR", "docker"),
+            ("LAMBDA_STRICT", "1"),
+            ("ELASTICACHE_CLUSTER_MODE_REAL", "1"),
+            ("MINISTACK_RDS_PUBLIC_ENDPOINT", "1"),
+        ] {
+            assert_eq!(
+                spec.env.get(key).map(String::as_str),
+                Some(value),
+                "env {key}"
+            );
+        }
+        assert_eq!(record.image.as_deref(), Some("ministackorg/ministack:full"));
+    }
+
+    #[test]
+    fn up_non_nested_fallback_omits_socket_mount_and_nested_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let nested = NestedContainerConfig::new(
+            false, 15432, 16379, 14571, false, false, "local", false, false, false,
+        )
+        .expect("nested config");
+        let manifest =
+            manifest_with_ministack(ministack_config(false, &["s3", "dynamodb"], nested));
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert!(spec.mounts.is_empty());
+        assert_eq!(
+            spec.env,
+            [("SERVICES".to_string(), "s3,dynamodb".to_string())]
+                .into_iter()
+                .collect()
+        );
+        assert!(!record.nested_containers);
+        assert_eq!(record.runtime_socket, None);
+        assert!(record.warnings.is_empty());
+    }
+
+    #[test]
+    fn up_unsupported_nested_runtime_falls_back_with_warning() {
+        let calls = CallLog::new();
+        let warning =
+            "nested containers are not supported with WindowsNamedPipeDocker; starting MiniStack without a mounted runtime socket";
+        let runtime = RecordingRuntime::new(calls.clone()).with_unsupported_nested(warning);
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = test_manifest(Vec::new(), Vec::new());
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds with fallback warning");
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert!(spec.mounts.is_empty());
+        assert_eq!(
+            spec.env,
+            [("SERVICES".to_string(), "s3,dynamodb".to_string())]
+                .into_iter()
+                .collect()
+        );
+        assert!(!record.nested_containers);
+        assert_eq!(record.runtime_socket, None);
+        assert_eq!(record.warnings, vec![warning.to_string()]);
+    }
+
+    #[test]
+    fn up_surfaces_nested_socket_error() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_nested_error(EtherError::SocketPermissionDenied("denied".to_string()));
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = test_manifest(Vec::new(), Vec::new());
+
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(
+            matches!(result, Err(EtherError::SocketPermissionDenied(_))),
+            "{result:?}"
+        );
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        assert!(last
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !detail.is_empty()));
+        assert!(!calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("runtime.start_container")));
+
+        let runtime_calls = CallLog::new();
+        let runtime_error = RecordingRuntime::new(runtime_calls.clone())
+            .with_nested_error(EtherError::Runtime("missing socket".to_string()));
+        let mut repository = RecordingRepository::new(runtime_calls.clone());
+        let mut events = RecordingEventSink::new(runtime_calls.clone());
+        let cloud = RecordingCloudProvisioner::new(runtime_calls.clone());
+        let result = block_on(
+            UpUseCase::new(&runtime_error, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(matches!(result, Err(EtherError::Runtime(_))), "{result:?}");
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
     }
 
     #[test]

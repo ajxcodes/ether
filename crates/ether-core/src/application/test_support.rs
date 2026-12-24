@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::domain::{
     ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, LifecycleEvent,
-    LifecycleEventKind, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus, SandboxId, SandboxRecord,
+    LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport, RuntimeCapabilities,
+    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId, SandboxRecord,
+    MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -40,6 +41,14 @@ impl CallLog {
     }
 }
 
+#[derive(Debug, Clone)]
+enum NestedSupportFixture {
+    Supported(RuntimeSocketMount),
+    Unsupported(String),
+    SocketPermissionDenied(String),
+    Runtime(String),
+}
+
 pub struct RecordingRuntime {
     calls: CallLog,
     capabilities: RuntimeCapabilities,
@@ -49,6 +58,7 @@ pub struct RecordingRuntime {
     list_statuses: Vec<ContainerStatus>,
     prune_report: PruneReport,
     prune_network_ids: Vec<NetworkId>,
+    nested_support: NestedSupportFixture,
     captured_spec: Arc<Mutex<Option<ContainerSpec>>>,
     captured_network_labels: Arc<Mutex<Option<BTreeMap<String, String>>>>,
 }
@@ -76,9 +86,33 @@ impl RecordingRuntime {
             list_statuses: Vec::new(),
             prune_report: PruneReport::new(Vec::new()),
             prune_network_ids: Vec::new(),
+            nested_support: NestedSupportFixture::Supported(
+                RuntimeSocketMount::new("/tmp/fake-runtime.sock", MINISTACK_SOCKET_TARGET, false)
+                    .expect("valid default nested socket mount"),
+            ),
             captured_spec: Arc::new(Mutex::new(None)),
             captured_network_labels: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_nested_mount(mut self, mount: RuntimeSocketMount) -> Self {
+        self.nested_support = NestedSupportFixture::Supported(mount);
+        self
+    }
+
+    pub fn with_unsupported_nested(mut self, warning: impl Into<String>) -> Self {
+        self.nested_support = NestedSupportFixture::Unsupported(warning.into());
+        self
+    }
+
+    pub fn with_nested_error(mut self, error: EtherError) -> Self {
+        self.nested_support = match error {
+            EtherError::SocketPermissionDenied(detail) => {
+                NestedSupportFixture::SocketPermissionDenied(detail)
+            }
+            other => NestedSupportFixture::Runtime(other.to_string()),
+        };
+        self
     }
 
     pub fn with_inspect(mut self, status: Option<ContainerStatus>) -> Self {
@@ -125,6 +159,21 @@ impl ContainerRuntime for RecordingRuntime {
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
         self.calls.push("runtime.probe_health");
         Ok(self.health.clone())
+    }
+
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        match &self.nested_support {
+            NestedSupportFixture::Supported(mount) => {
+                Ok(NestedContainerSupport::Supported(mount.clone()))
+            }
+            NestedSupportFixture::Unsupported(warning) => {
+                Ok(NestedContainerSupport::unsupported(warning.clone()))
+            }
+            NestedSupportFixture::SocketPermissionDenied(detail) => {
+                Err(EtherError::SocketPermissionDenied(detail.clone()))
+            }
+            NestedSupportFixture::Runtime(detail) => Err(EtherError::Runtime(detail.clone())),
+        }
     }
 
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
