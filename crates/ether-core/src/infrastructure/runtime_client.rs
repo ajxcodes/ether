@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use crate::domain::{
     sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
-    ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus,
+    ImageInfo, NestedContainerSupport, NetworkId, PortBinding, PruneReport, RuntimeCapabilities,
+    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, MINISTACK_SOCKET_TARGET,
 };
 use crate::infrastructure::json::{bool_field, string_field};
 use crate::infrastructure::remediation::append_remediation_hints;
@@ -115,6 +115,24 @@ fn port_conflict_error(port: u16) -> EtherError {
     EtherError::PortConflict(format!(
         "host port {port} is already in use; set [cloud.ministack].port in .ether.toml to a free port, or stop the process listening on port {port}"
     ))
+}
+
+fn socket_mount_permission_error(spec: &ContainerSpec, body: &[u8]) -> Option<EtherError> {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if !text.contains("permission denied") && !text.contains("operation not permitted") {
+        return None;
+    }
+    let has_socket_mount = spec
+        .mounts
+        .iter()
+        .any(|mount| mount.target == MINISTACK_SOCKET_TARGET);
+    if !has_socket_mount {
+        return None;
+    }
+    let detail = String::from_utf8_lossy(body).trim().to_string();
+    Some(EtherError::SocketPermissionDenied(format!(
+        "nested container socket mount failed: {detail}; grant container runtime socket access or set [cloud.ministack].nested_containers = false"
+    )))
 }
 
 fn parse_health_fields(value: &Value) -> Option<(Option<String>, Option<bool>)> {
@@ -417,6 +435,73 @@ impl ContainerRuntime for SocketContainerRuntime {
         }
     }
 
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        match &self.runtime.endpoint {
+            Endpoint::UnixSocket(path) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    use std::os::unix::net::UnixStream;
+
+                    let display = path.display();
+                    let metadata = match std::fs::symlink_metadata(path) {
+                        Ok(metadata) => metadata,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            return Err(EtherError::SocketPermissionDenied(format!(
+                                "nested containers cannot inspect container runtime socket {display}: {error}; grant socket access or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(EtherError::Runtime(format!(
+                                "nested containers require a usable container runtime socket at {display}: {error}; start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                    };
+                    if !metadata.file_type().is_socket() {
+                        return Err(EtherError::Runtime(format!(
+                            "nested containers require a Unix socket at {display} (not a socket); start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                        )));
+                    }
+                    if let Err(error) = UnixStream::connect(path) {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            return Err(EtherError::SocketPermissionDenied(format!(
+                                "nested containers cannot access container runtime socket {display}: {error}; grant socket access or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                        return Err(EtherError::Runtime(format!(
+                            "nested containers could not connect to container runtime socket {display}: {error}; start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                        )));
+                    }
+                    let host_path = path.to_string_lossy().into_owned();
+                    let relabel_private = matches!(
+                        self.runtime.provider,
+                        RuntimeProvider::PodmanRootless | RuntimeProvider::DockerRootless
+                    );
+                    Ok(NestedContainerSupport::Supported(RuntimeSocketMount::new(
+                        host_path,
+                        MINISTACK_SOCKET_TARGET,
+                        relabel_private,
+                    )?))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Ok(NestedContainerSupport::unsupported(
+                        "nested containers require a Unix socket runtime; starting MiniStack without a mounted runtime socket",
+                    ))
+                }
+            }
+            Endpoint::NamedPipe(_) | Endpoint::WslBridge { .. } | Endpoint::WslcNative { .. } => {
+                Ok(NestedContainerSupport::unsupported(format!(
+                    "nested containers are not supported with {:?} (Windows named pipe/named-pipe WSL bridge); starting MiniStack without a mounted runtime socket",
+                    self.runtime.provider
+                )))
+            }
+        }
+    }
+
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
         let uri = format!(
             "http://localhost/images/create?fromImage={}",
@@ -488,18 +573,30 @@ impl ContainerRuntime for SocketContainerRuntime {
             .iter()
             .map(|(key, value)| Value::String(format!("{key}={value}")))
             .collect();
-        let mounts: Vec<Value> = spec
-            .mounts
-            .iter()
-            .map(|mount| {
-                serde_json::json!({
+        let mut mounts: Vec<Value> = Vec::new();
+        let mut binds: Vec<Value> = Vec::new();
+        for mount in &spec.mounts {
+            if mount.options.is_empty() {
+                mounts.push(serde_json::json!({
                     "Type": "bind",
                     "Source": mount.source,
                     "Target": mount.target,
                     "ReadOnly": mount.readonly,
-                })
-            })
-            .collect();
+                }));
+            } else {
+                let mut mode = Vec::new();
+                if mount.readonly {
+                    mode.push("ro".to_string());
+                }
+                mode.extend(mount.options.iter().cloned());
+                let bind = if mode.is_empty() {
+                    format!("{}:{}", mount.source, mount.target)
+                } else {
+                    format!("{}:{}:{}", mount.source, mount.target, mode.join(","))
+                };
+                binds.push(Value::String(bind));
+            }
+        }
         let mut exposed_ports = serde_json::Map::new();
         let mut port_bindings = serde_json::Map::new();
         for binding in &spec.ports {
@@ -515,6 +612,9 @@ impl ContainerRuntime for SocketContainerRuntime {
         }
         let mut host_config = serde_json::Map::new();
         host_config.insert("Mounts".to_string(), Value::Array(mounts));
+        if !binds.is_empty() {
+            host_config.insert("Binds".to_string(), Value::Array(binds));
+        }
         if !port_bindings.is_empty() {
             host_config.insert("PortBindings".to_string(), Value::Object(port_bindings));
         }
@@ -562,6 +662,9 @@ impl ContainerRuntime for SocketContainerRuntime {
             .exchange(http_request("POST", &create_uri, body))
             .map_err(|error| transport_error("container create request failed", error))?;
         if !create_response.status().is_success() {
+            if let Some(error) = socket_mount_permission_error(spec, create_response.body()) {
+                return Err(error);
+            }
             if port_conflict_response(create_response.body()) {
                 return Err(port_conflict_error(port));
             }
@@ -579,6 +682,9 @@ impl ContainerRuntime for SocketContainerRuntime {
             .exchange(http_request("POST", &start_uri, Vec::new()))
             .map_err(|error| transport_error("container start request failed", error))?;
         if !start_response.status().is_success() {
+            if let Some(error) = socket_mount_permission_error(spec, start_response.body()) {
+                return Err(error);
+            }
             if port_conflict_response(start_response.body()) {
                 return Err(port_conflict_error(port));
             }
@@ -1646,6 +1752,259 @@ mod tests {
             warning.contains("sudo usermod -aG docker \"$USER\" && newgrp docker")
         }));
         assert!(runner.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_container_support_maps_unix_sockets_and_unsupported_endpoints() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("docker.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+        let socket_string = socket_path.to_string_lossy().into_owned();
+
+        let docker = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(socket_path.clone()),
+                Some(&socket_string),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match docker.nested_container_support().expect("docker support") {
+            NestedContainerSupport::Supported(mount) => {
+                assert_eq!(mount.host_path, socket_string);
+                assert_eq!(mount.container_path, "/var/run/docker.sock");
+                assert!(!mount.relabel_private);
+            }
+            other => panic!("expected supported mount, got {other:?}"),
+        }
+
+        let podman = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::PodmanRootless,
+                Endpoint::UnixSocket(socket_path.clone()),
+                Some(&socket_string),
+                true,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match podman.nested_container_support().expect("podman support") {
+            NestedContainerSupport::Supported(mount) => {
+                assert_eq!(mount.host_path, socket_string);
+                assert_eq!(mount.container_path, "/var/run/docker.sock");
+                assert!(mount.relabel_private);
+            }
+            other => panic!("expected supported mount, got {other:?}"),
+        }
+
+        let named_pipe = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::WindowsNamedPipeDocker,
+                Endpoint::NamedPipe("//./pipe/docker_engine".to_string()),
+                None,
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match named_pipe
+            .nested_container_support()
+            .expect("named pipe support")
+        {
+            NestedContainerSupport::Unsupported { warning } => {
+                assert!(
+                    warning.contains("nested containers are not supported"),
+                    "{warning}"
+                );
+                assert!(warning.contains("named pipe"), "{warning}");
+            }
+            other => panic!("expected unsupported warning, got {other:?}"),
+        }
+
+        let missing_path = dir.path().join("missing.sock");
+        let missing = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(missing_path),
+                None,
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let error = missing
+            .nested_container_support()
+            .expect_err("missing socket must fail");
+        assert!(matches!(error, EtherError::Runtime(_)), "{error:?}");
+        assert!(error.to_string().contains("nested containers"), "{error}");
+
+        let denied_path = dir.path().join("denied.sock");
+        let _denied_listener = UnixListener::bind(&denied_path).expect("bind denied listener");
+        std::fs::set_permissions(&denied_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod denied socket");
+        if UnixStream::connect(&denied_path).is_err() {
+            let denied = SocketContainerRuntime::new(
+                detected(
+                    RuntimeProvider::DockerSystem,
+                    Endpoint::UnixSocket(denied_path),
+                    None,
+                    false,
+                    Vec::new(),
+                ),
+                Arc::new(MockTransport::new(Vec::new())),
+                Arc::new(RecordingCommandRunner::new()),
+            );
+            let error = denied
+                .nested_container_support()
+                .expect_err("permission denied socket must fail");
+            assert!(
+                matches!(error, EtherError::SocketPermissionDenied(_)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_runtime_serializes_socket_mounts_for_docker_and_rootless_podman() {
+        let docker_transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-docker"}))),
+            Ok(response(204, b"")),
+        ]);
+        let docker_requests = docker_transport.requests_handle();
+        let docker = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(docker_transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let docker_spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/var/run/docker.sock",
+                "/var/run/docker.sock",
+                false,
+            )],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("docker spec");
+        block_on(docker.start_container(&docker_spec)).expect("docker start");
+
+        let podman_transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-podman"}))),
+            Ok(response(204, b"")),
+        ]);
+        let podman_requests = podman_transport.requests_handle();
+        let podman = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(podman_transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let podman_spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/run/user/1000/podman/podman.sock",
+                "/var/run/docker.sock",
+                false,
+            )
+            .with_option("z")],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("podman spec");
+        block_on(podman.start_container(&podman_spec)).expect("podman start");
+
+        let docker_recorded = docker_requests.lock().expect("docker requests").clone();
+        let docker_body: Value =
+            serde_json::from_slice(&docker_recorded[0].body).expect("docker create json");
+        assert_eq!(
+            docker_body["HostConfig"]["Mounts"][0],
+            serde_json::json!({
+                "Type": "bind",
+                "Source": "/var/run/docker.sock",
+                "Target": "/var/run/docker.sock",
+                "ReadOnly": false,
+            })
+        );
+        assert!(
+            docker_body["HostConfig"].get("Binds").is_none(),
+            "{docker_body}"
+        );
+
+        let podman_recorded = podman_requests.lock().expect("podman requests").clone();
+        let podman_body: Value =
+            serde_json::from_slice(&podman_recorded[0].body).expect("podman create json");
+        assert_eq!(
+            podman_body["HostConfig"]["Binds"],
+            serde_json::json!(["/run/user/1000/podman/podman.sock:/var/run/docker.sock:z"])
+        );
+        assert_eq!(podman_body["HostConfig"]["Mounts"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn container_create_socket_permission_denied_maps_to_socket_permission_denied() {
+        let transport = MockTransport::new(vec![Ok(json_response(
+            500,
+            serde_json::json!({"message": "permission denied while mounting container socket"}),
+        ))]);
+        let runtime = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/var/run/docker.sock",
+                "/var/run/docker.sock",
+                false,
+            )],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("spec");
+
+        let error = block_on(runtime.start_container(&spec)).expect_err("permission denied");
+        assert!(
+            matches!(error, EtherError::SocketPermissionDenied(_)),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("nested container socket mount failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("[cloud.ministack].nested_containers"),
+            "{message}"
+        );
     }
 
     #[test]

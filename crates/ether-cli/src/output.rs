@@ -1,6 +1,7 @@
 use ether_core::{
-    ministack_container_name, sandbox_network_name, EtherCliError, EtherCliResponse, InitOutcome,
-    PruneReport, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+    ministack_container_name, sandbox_network_name, EtherCliError, EtherCliResponse, EtherManifest,
+    InitOutcome, PruneReport, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord,
+    SandboxStatusReport,
 };
 use serde::Serialize;
 
@@ -34,6 +35,26 @@ impl EnvData {
 }
 
 #[derive(Debug, Serialize)]
+pub struct NestedData {
+    pub enabled: bool,
+    pub runtime_socket: Option<String>,
+    pub full_image: bool,
+    pub image: String,
+    pub docker_network: String,
+    pub ministack_hostname: String,
+    pub services: String,
+    pub rds_base_port: u16,
+    pub elasticache_base_port: u16,
+    pub opensearch_base_port: u16,
+    pub opensearch_dataplane: bool,
+    pub opensearch_dashboards: bool,
+    pub lambda_executor: String,
+    pub lambda_strict: bool,
+    pub elasticache_cluster_mode_real: bool,
+    pub ministack_rds_public_endpoint: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct UpData {
     pub status: String,
     pub worktree: Option<String>,
@@ -47,16 +68,29 @@ pub struct UpData {
     pub seeded_buckets: Vec<String>,
     pub seeded_tables: Vec<String>,
     pub env: EnvData,
+    pub image: String,
+    pub nested: NestedData,
+    pub warnings: Vec<String>,
 }
 
 impl UpData {
     pub fn build(
         record: &SandboxRecord,
+        manifest: &EtherManifest,
         bindings: &SandboxEnvBindings,
         worktree: Option<&str>,
         edition: &str,
         manifest_source: &str,
     ) -> Self {
+        let image = record
+            .image
+            .clone()
+            .unwrap_or_else(|| manifest.ministack().image().to_string());
+        let network_name = record
+            .network_name
+            .clone()
+            .unwrap_or_else(|| sandbox_network_name(&record.id));
+        let nested = manifest.ministack().nested();
         Self {
             status: record.state.as_str().to_string(),
             worktree: worktree.map(str::to_string),
@@ -67,10 +101,7 @@ impl UpData {
                 .container_name
                 .clone()
                 .unwrap_or_else(|| ministack_container_name(&record.id)),
-            network_name: record
-                .network_name
-                .clone()
-                .unwrap_or_else(|| sandbox_network_name(&record.id)),
+            network_name: network_name.clone(),
             endpoint_url: record
                 .endpoint_url
                 .clone()
@@ -79,6 +110,26 @@ impl UpData {
             seeded_buckets: record.seeded_buckets.clone(),
             seeded_tables: record.seeded_tables.clone(),
             env: EnvData::from_bindings(bindings),
+            image: image.clone(),
+            nested: NestedData {
+                enabled: record.nested_containers,
+                runtime_socket: record.runtime_socket.clone(),
+                full_image: manifest.ministack().full_image(),
+                image,
+                docker_network: network_name,
+                ministack_hostname: record.id.as_str().to_string(),
+                services: manifest.ministack().services().join(","),
+                rds_base_port: nested.rds_base_port(),
+                elasticache_base_port: nested.elasticache_base_port(),
+                opensearch_base_port: nested.opensearch_base_port(),
+                opensearch_dataplane: nested.opensearch_dataplane(),
+                opensearch_dashboards: nested.opensearch_dashboards(),
+                lambda_executor: nested.lambda_executor().as_str().to_string(),
+                lambda_strict: nested.lambda_strict(),
+                elasticache_cluster_mode_real: nested.elasticache_cluster_mode_real(),
+                ministack_rds_public_endpoint: nested.ministack_rds_public_endpoint(),
+            },
+            warnings: record.warnings.clone(),
         }
     }
 }
@@ -213,14 +264,18 @@ pub fn render_up_json(sandbox_id: &str, data: &UpData) -> String {
 }
 
 pub fn render_up_human(data: &UpData) -> String {
-    format!(
+    let mut rendered = format!(
         "status: {}\nsandbox: {}\ncontainer: {}\nnetwork: {}\nendpoint: {}\n",
         data.status,
         data.env.ether_sandbox_id,
         data.container_name,
         data.network_name,
         data.endpoint_url
-    )
+    );
+    for warning in &data.warnings {
+        rendered.push_str(&format!("warning: {warning}\n"));
+    }
+    rendered
 }
 
 pub fn render_status_json(data: &StatusData) -> String {

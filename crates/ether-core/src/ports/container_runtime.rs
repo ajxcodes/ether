@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, NetworkId,
-    PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo,
+    NestedContainerSupport, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
 };
 
 #[async_trait::async_trait]
@@ -10,6 +10,12 @@ pub trait ContainerRuntime: Send + Sync {
     fn capabilities(&self) -> Result<RuntimeCapabilities, EtherError>;
 
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError>;
+
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        Ok(NestedContainerSupport::unsupported(
+            "runtime does not support nested containers; starting MiniStack without a mounted runtime socket",
+        ))
+    }
 
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError>;
 

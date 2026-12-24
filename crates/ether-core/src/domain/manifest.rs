@@ -3,9 +3,14 @@ use super::{EtherError, SandboxId};
 pub const DEFAULT_SANDBOX_NAME: &str = "ether";
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_MINISTACK_IMAGE: &str = "ministackorg/ministack:latest";
+pub const DEFAULT_MINISTACK_FULL_IMAGE: &str = "ministackorg/ministack:full";
 pub const DEFAULT_MINISTACK_PORT: u16 = 4566;
 pub const DEFAULT_MINISTACK_SERVICES: [&str; 5] =
     ["s3", "dynamodb", "sqs", "eventbridge", "lambda"];
+pub const DEFAULT_RDS_BASE_PORT: u16 = 15432;
+pub const DEFAULT_ELASTICACHE_BASE_PORT: u16 = 16379;
+pub const DEFAULT_OPENSEARCH_BASE_PORT: u16 = 14571;
+pub const DEFAULT_LAMBDA_EXECUTOR: &str = "local";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -106,6 +111,8 @@ impl EtherManifest {
                 .collect(),
             init_buckets: Vec::new(),
             init_tables: Vec::new(),
+            full_image: false,
+            nested: NestedContainerConfig::default(),
         };
         Self {
             sandbox,
@@ -204,6 +211,162 @@ impl CloudConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LambdaExecutor {
+    Local,
+    Docker,
+}
+
+impl LambdaExecutor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Docker => "docker",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, EtherError> {
+        match raw.trim() {
+            "local" => Ok(Self::Local),
+            "docker" => Ok(Self::Docker),
+            _ => Err(EtherError::InvalidManifest(format!(
+                "[cloud.ministack].lambda_executor must be \"local\" or \"docker\" (got {raw:?})"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedContainerConfig {
+    nested_containers: bool,
+    rds_base_port: u16,
+    elasticache_base_port: u16,
+    opensearch_base_port: u16,
+    opensearch_dataplane: bool,
+    opensearch_dashboards: bool,
+    lambda_executor: LambdaExecutor,
+    lambda_strict: bool,
+    elasticache_cluster_mode_real: bool,
+    ministack_rds_public_endpoint: bool,
+}
+
+impl Default for NestedContainerConfig {
+    fn default() -> Self {
+        Self {
+            nested_containers: true,
+            rds_base_port: DEFAULT_RDS_BASE_PORT,
+            elasticache_base_port: DEFAULT_ELASTICACHE_BASE_PORT,
+            opensearch_base_port: DEFAULT_OPENSEARCH_BASE_PORT,
+            opensearch_dataplane: false,
+            opensearch_dashboards: false,
+            lambda_executor: LambdaExecutor::Local,
+            lambda_strict: false,
+            elasticache_cluster_mode_real: false,
+            ministack_rds_public_endpoint: false,
+        }
+    }
+}
+
+impl NestedContainerConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        nested_containers: bool,
+        rds_base_port: i64,
+        elasticache_base_port: i64,
+        opensearch_base_port: i64,
+        opensearch_dataplane: bool,
+        opensearch_dashboards: bool,
+        lambda_executor: impl Into<String>,
+        lambda_strict: bool,
+        elasticache_cluster_mode_real: bool,
+        ministack_rds_public_endpoint: bool,
+    ) -> Result<Self, EtherError> {
+        let rds_base_port = validate_port("[cloud.ministack].rds_base_port", rds_base_port)?;
+        let elasticache_base_port = validate_port(
+            "[cloud.ministack].elasticache_base_port",
+            elasticache_base_port,
+        )?;
+        let opensearch_base_port = validate_port(
+            "[cloud.ministack].opensearch_base_port",
+            opensearch_base_port,
+        )?;
+        if rds_base_port == elasticache_base_port
+            || rds_base_port == opensearch_base_port
+            || elasticache_base_port == opensearch_base_port
+        {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack] nested base ports must be distinct".to_string(),
+            ));
+        }
+        if opensearch_dashboards && !opensearch_dataplane {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].opensearch_dashboards requires opensearch_dataplane = true"
+                    .to_string(),
+            ));
+        }
+        if elasticache_cluster_mode_real && !nested_containers {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].elasticache_cluster_mode_real requires nested_containers = true"
+                    .to_string(),
+            ));
+        }
+        let lambda_executor_raw = lambda_executor.into();
+        let lambda_executor = LambdaExecutor::parse(&lambda_executor_raw)?;
+        Ok(Self {
+            nested_containers,
+            rds_base_port,
+            elasticache_base_port,
+            opensearch_base_port,
+            opensearch_dataplane,
+            opensearch_dashboards,
+            lambda_executor,
+            lambda_strict,
+            elasticache_cluster_mode_real,
+            ministack_rds_public_endpoint,
+        })
+    }
+
+    pub fn nested_containers(&self) -> bool {
+        self.nested_containers
+    }
+
+    pub fn rds_base_port(&self) -> u16 {
+        self.rds_base_port
+    }
+
+    pub fn elasticache_base_port(&self) -> u16 {
+        self.elasticache_base_port
+    }
+
+    pub fn opensearch_base_port(&self) -> u16 {
+        self.opensearch_base_port
+    }
+
+    pub fn opensearch_dataplane(&self) -> bool {
+        self.opensearch_dataplane
+    }
+
+    pub fn opensearch_dashboards(&self) -> bool {
+        self.opensearch_dashboards
+    }
+
+    pub fn lambda_executor(&self) -> LambdaExecutor {
+        self.lambda_executor
+    }
+
+    pub fn lambda_strict(&self) -> bool {
+        self.lambda_strict
+    }
+
+    pub fn elasticache_cluster_mode_real(&self) -> bool {
+        self.elasticache_cluster_mode_real
+    }
+
+    pub fn ministack_rds_public_endpoint(&self) -> bool {
+        self.ministack_rds_public_endpoint
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiniStackConfig {
     enabled: bool,
@@ -212,6 +375,8 @@ pub struct MiniStackConfig {
     services: Vec<String>,
     init_buckets: Vec<String>,
     init_tables: Vec<String>,
+    full_image: bool,
+    nested: NestedContainerConfig,
 }
 
 impl MiniStackConfig {
@@ -241,7 +406,22 @@ impl MiniStackConfig {
             services,
             init_buckets,
             init_tables,
+            full_image: false,
+            nested: NestedContainerConfig::default(),
         })
+    }
+
+    pub fn with_full_image(mut self, full_image: bool) -> Self {
+        self.full_image = full_image;
+        if full_image && self.image == DEFAULT_MINISTACK_IMAGE {
+            self.image = DEFAULT_MINISTACK_FULL_IMAGE.to_string();
+        }
+        self
+    }
+
+    pub fn with_nested(mut self, nested: NestedContainerConfig) -> Self {
+        self.nested = nested;
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -266,6 +446,18 @@ impl MiniStackConfig {
 
     pub fn init_tables(&self) -> &[String] {
         &self.init_tables
+    }
+
+    pub fn full_image(&self) -> bool {
+        self.full_image
+    }
+
+    pub fn nested(&self) -> &NestedContainerConfig {
+        &self.nested
+    }
+
+    pub fn nested_containers(&self) -> bool {
+        self.nested.nested_containers()
     }
 }
 
@@ -632,5 +824,108 @@ mod tests {
         assert_eq!(ministack.image(), "custom/image:1");
         assert_eq!(ministack.port(), 4566);
         assert_eq!(ministack.services().len(), 2);
+    }
+
+    #[test]
+    fn ministack_nested_defaults_and_full_image_resolution() {
+        let manifest = EtherManifest::zero_file_default();
+        let ministack = manifest.ministack();
+        assert!(!ministack.full_image());
+        assert_eq!(ministack.image(), "ministackorg/ministack:latest");
+        assert!(ministack.nested_containers());
+        let nested = ministack.nested();
+        assert!(nested.nested_containers());
+        assert_eq!(nested.rds_base_port(), 15432);
+        assert_eq!(nested.elasticache_base_port(), 16379);
+        assert_eq!(nested.opensearch_base_port(), 14571);
+        assert!(!nested.opensearch_dataplane());
+        assert!(!nested.opensearch_dashboards());
+        assert_eq!(nested.lambda_executor(), LambdaExecutor::Local);
+        assert_eq!(nested.lambda_executor().as_str(), "local");
+        assert!(!nested.lambda_strict());
+        assert!(!nested.elasticache_cluster_mode_real());
+        assert!(!nested.ministack_rds_public_endpoint());
+
+        let full = MiniStackConfig::new(
+            true,
+            DEFAULT_MINISTACK_IMAGE,
+            DEFAULT_MINISTACK_PORT as i64,
+            vec!["s3".to_string()],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("ministack config")
+        .with_full_image(true);
+        assert_eq!(full.image(), "ministackorg/ministack:full");
+        assert!(full.full_image());
+
+        let custom = MiniStackConfig::new(
+            true,
+            "custom/image:1",
+            DEFAULT_MINISTACK_PORT as i64,
+            vec!["s3".to_string()],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("custom image config")
+        .with_full_image(true);
+        assert_eq!(custom.image(), "custom/image:1");
+        assert!(custom.full_image());
+    }
+
+    #[test]
+    fn ministack_nested_config_validation_rejects_bad_ports_and_flags() {
+        for invalid_port in [0, 70000] {
+            let error = NestedContainerConfig::new(
+                true,
+                invalid_port,
+                16379,
+                14571,
+                false,
+                false,
+                "local",
+                false,
+                false,
+                false,
+            )
+            .expect_err("invalid rds port must fail");
+            assert!(matches!(error, EtherError::InvalidManifest(_)));
+            let message = error.to_string();
+            assert!(
+                message.contains("[cloud.ministack].rds_base_port"),
+                "{message}"
+            );
+            assert!(message.contains("1..=65535"), "{message}");
+        }
+
+        let error = NestedContainerConfig::new(
+            true, 15432, 16379, 14571, false, false, "remote", false, false, false,
+        )
+        .expect_err("invalid lambda executor must fail");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error
+            .to_string()
+            .contains("[cloud.ministack].lambda_executor"));
+
+        let error = NestedContainerConfig::new(
+            true, 15432, 16379, 14571, false, true, "local", false, false, false,
+        )
+        .expect_err("dashboards without dataplane must fail");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error.to_string().contains("opensearch_dataplane"));
+
+        let error = NestedContainerConfig::new(
+            false, 15432, 16379, 14571, false, false, "local", false, true, false,
+        )
+        .expect_err("real cluster mode without nested containers must fail");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error.to_string().contains("nested_containers"));
+
+        let error = NestedContainerConfig::new(
+            true, 15432, 15432, 14571, false, false, "local", false, false, false,
+        )
+        .expect_err("equal base ports must fail");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error.to_string().contains("must be distinct"));
     }
 }
