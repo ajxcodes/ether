@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-1-5",
+  "title": "Phase 1.5: Service Mesh",
+  "collectorBranch": "phase/1-5-service-mesh",
+  "baseBranch": "main",
+  "milestone": { "title": "Phase 1.5: Service Mesh" },
+  "label": "phase:1-5",
+  "umbrellaIssue": 15,
+  "excludedIssues": [],
+  "issues": [
+    {
+      "number": 16,
+      "rationale": "Wire the MiniStack container to the host container runtime (socket mount, DOCKER_NETWORK, env/feature flags) so nested service containers can spawn at all.",
+      "mode": "plan",
+      "risks": ["Rootless Podman/Docker socket mapping and mount permissions vary by host; must fail clearly when nesting is unavailable."]
+    },
+    {
+      "number": 17,
+      "rationale": "Provision real RDS Postgres/MySQL (+ pgvector) containers through MiniStack and expose deterministic connection env/JSON bindings.",
+      "mode": "plan",
+      "risks": ["Port allocation and host-reachable endpoint behavior differ between DOCKER_NETWORK and public-endpoint modes."]
+    },
+    {
+      "number": 18,
+      "rationale": "Provision real ElastiCache Redis/Valkey and Memcached containers through MiniStack with deterministic endpoint/env bindings.",
+      "mode": "plan",
+      "risks": ["Cluster-mode-real requires DOCKER_NETWORK; port collisions and cleanup of nested containers must be handled."]
+    },
+    {
+      "number": 19,
+      "rationale": "Declaratively provision Secrets Manager, SQS, SNS and EventBridge resources via MiniStack with secret redaction.",
+      "mode": "plan",
+      "risks": ["Credentials/secrets must never leak into events, logs, status or JSON output."]
+    },
+    {
+      "number": 20,
+      "rationale": "Provision ECS clusters, task definitions and real Docker task containers through MiniStack.",
+      "mode": "plan",
+      "risks": ["ECS task networking and reaper timing may leave orphaned containers on failure unless cleanup is explicit."]
+    },
+    {
+      "number": 21,
+      "rationale": "Provision OpenSearch real dataplane/Dashboards, API Gateway v2 HTTP APIs with Lambda proxy, and Lambda Docker execution.",
+      "mode": "plan",
+      "risks": ["OpenSearch dataplane and API Gateway v2/Lambda paths are heavier; live smoke must stay bounded and deterministic."]
+    },
+    {
+      "number": 22,
+      "rationale": "Harden cleanup/recovery, add the live CI service smoke matrix and fullstack E2E smoke app, and sync docs/codeloop contracts.",
+      "mode": "plan",
+      "risks": ["Nested containers spawned by MiniStack do not carry ether labels; prune/down must verify zero orphans across crash/kill scenarios."]
+    }
+  ],
+  "mergePolicy": { "method": "merge", "allowNoChecks": false },
+  "waitPolicy": {
+    "checkTimeoutSeconds": 900,
+    "checkIntervalSeconds": 30,
+    "noChecksGraceSeconds": 30,
+    "commentGraceSeconds": 30,
+    "maxTriageRounds": 3,
+    "maxReviewRounds": 3
+  },
+  "release": {
+    "targetVersion": "0.1.5",
+    "baseBranch": "main",
+    "expectedSemVerLabel": "release:patch",
+    "tagPolicy": "required",
+    "tagPrefix": "v",
+    "tagWaitTimeoutSeconds": 900,
+    "versionSource": { "kind": "regex", "file": "Cargo.toml", "pattern": "\\[workspace\\.package\\]\\s*\\nversion\\s*=\\s*\"([^\"]+)\"" }
+  },
+  "postRelease": {
+    "checks": [
+      {
+        "id": "release-tag-verification",
+        "title": "Verify v0.1.5 release tag and release workflow result",
+        "type": "checklist",
+        "items": [
+          "Confirm the v0.1.5 tag exists on main and points at the release merge commit",
+          "Confirm the auto-tag workflow published the GitHub Release for v0.1.5"
+        ],
+        "readOnly": true
+      }
+    ]
+  },
+  "standingRules": [
+    "Keep the working tree clean between issues.",
+    "Stay within the ordered issue list; do not start a later issue before the previous one is closed.",
+    "Run live container smoke checks with Docker/Podman socket available and leave zero orphaned nested containers."
+  ],
+  "stopConditions": [
+    "Stop on ambiguous GitHub or git state.",
+    "Stop if a required CI check is missing or failing and cannot be resolved through triage.",
+    "Stop if nested-container socket/network prerequisites are unavailable and cannot be remediated."
+  ],
+  "reporting": { "updateUmbrella": true, "redactPatterns": [] }
+}
