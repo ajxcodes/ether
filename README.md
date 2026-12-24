@@ -1,0 +1,296 @@
+# Ether
+
+Ether is a declarative local cloud sandbox CLI and pure-Rust core crate. Phase 1
+provides a deterministic six-command lifecycle (`doctor`, `init`, `up`, `down`,
+`status`, `prune`) for a single MiniStack sandbox with AWS-compatible S3,
+DynamoDB, SQS, EventBridge and Lambda endpoints, append-only JSONL lifecycle
+events, and a stable JSON envelope contract for `codeloop` (#100) and `codedeck`
+(#18).
+
+Current version: **0.1.0**.
+
+## Quickstart
+
+Build the workspace and run the full Phase 1 lifecycle from a project directory:
+
+```bash
+cargo build --workspace
+ether init --json
+ether doctor --json
+ether up --json
+# Export the AWS bindings printed in data.env:
+#   AWS_ENDPOINT_URL, AWS_DEFAULT_REGION, AWS_REGION,
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ETHER_SANDBOX_ID
+export AWS_ENDPOINT_URL="http://localhost:4566"
+export AWS_DEFAULT_REGION="us-east-1"
+export AWS_REGION="us-east-1"
+export AWS_ACCESS_KEY_ID="ether-local"
+export AWS_SECRET_ACCESS_KEY="ether-local"
+export ETHER_SANDBOX_ID="ether"
+aws --endpoint-url "$AWS_ENDPOINT_URL" s3 mb s3://smoke-bucket
+printf 'ether-e2e-payload' > object.txt
+aws --endpoint-url "$AWS_ENDPOINT_URL" s3api put-object \
+  --bucket smoke-bucket --key e2e/object.txt --body object.txt
+aws --endpoint-url "$AWS_ENDPOINT_URL" s3api get-object \
+  --bucket smoke-bucket --key e2e/object.txt object.out
+cmp object.txt object.out
+ether status --json
+ether down --json
+ether prune --all --json
+```
+
+The default sandbox id is `"ether"`. To exercise the issue-mandated
+`.ether/sandboxes/default.events.jsonl` path, set `name = "default"` in the
+`[sandbox]` section of `.ether.toml` before `ether up --json`; the live
+container smoke script does this explicitly.
+
+## CLI Reference
+
+All commands accept the global flags anywhere on the command line:
+
+- `--json` — emit the deterministic JSON envelope instead of human text.
+- `--worktree <ID>` — attach a worktree identifier to `up`, `status`, `down`,
+  and `prune` output; accepted before or after the subcommand.
+
+Commands:
+
+| Command | Flags | Behavior |
+| --- | --- | --- |
+| `doctor` | none (plus global flags) | Detect the container runtime endpoint and report health, engine, version, socket path, rootless mode, arch, OS, and remediation warnings. |
+| `init` | `--force` | Write a starter `.ether.toml` and add `.ether/` to `.gitignore`. Without `--force`, an existing `.ether.toml` is left unchanged. |
+| `up` | none (plus global flags) | Ensure the MiniStack image and network, start the sandbox container, wait for health, seed buckets/tables, record events, and print AWS environment bindings. |
+| `down` | none (plus global flags) | Stop and remove the sandbox container and bridge network, save a `STOPPED` checkpoint, and emit `SANDBOX_STOPPED`. |
+| `status` | none (plus global flags) | Reconcile the checkpoint with runtime inspection and endpoint health, reporting state, container details, health, uptime, ports, and endpoint URL. |
+| `prune` | `--all`, `--sandbox <ID>` | Remove managed/orphaned sandbox containers, networks, and checkpoints, and emit `SANDBOX_PRUNED` for each removed sandbox. `--all` prunes every sandbox; `--sandbox <ID>` scopes removal to one sandbox id. |
+
+## Deterministic JSON Contract
+
+`--json` writes exactly one compact JSON line ending in `\n` to stdout. The
+top-level envelope field order is fixed:
+
+1. `ok` — boolean success indicator.
+2. `command` — one of `doctor`, `init`, `up`, `down`, `status`, `prune`.
+3. `sandbox_id` — resolved sandbox id where known (for example `up`), else `null`.
+4. `timestamp` — always `null` for deterministic output.
+5. `data` — command-specific payload, or `null` on failure.
+6. `error` — `null` on success, or `{ "code", "message" }` on failure.
+
+Stable `error.code` values are `invalid_sandbox_id`, `invalid_manifest`,
+`manifest_read`, `manifest_parse`, `runtime`, `state`, `event`, `socket`,
+`port_conflict`, `socket_permission_denied`, `not_implemented`, and `workspace`.
+Failures exit non-zero while still printing the JSON envelope to stdout.
+
+### `doctor --json`
+
+Example envelope with all `doctor` data fields (`edition`, `status`, `engine`,
+`version`, `socket_path`, `rootless`, `arch`, `os`, `warnings`):
+
+```json
+{"ok":true,"command":"doctor","sandbox_id":null,"timestamp":null,"data":{"edition":"oss","status":"ok","engine":"docker","version":"27.0.1","socket_path":"/var/run/docker.sock","rootless":false,"arch":"x86_64","os":"linux","warnings":[]},"error":null}
+```
+
+### `init --json`
+
+Example envelope with all `init` data fields (`manifest`, `gitignore`,
+`manifest_written`, `gitignore_updated`):
+
+```json
+{"ok":true,"command":"init","sandbox_id":null,"timestamp":null,"data":{"manifest":".ether.toml","gitignore":".gitignore","manifest_written":true,"gitignore_updated":true},"error":null}
+```
+
+### `up --json`
+
+Example envelope with all `up` data fields (`status`, `worktree`, `edition`,
+`manifest_source`, `container_id`, `container_name`, `network_name`,
+`endpoint_url`, `port`, `seeded_buckets`, `seeded_tables`, `env`). The `env`
+object key order is `AWS_ENDPOINT_URL`, `AWS_DEFAULT_REGION`, `AWS_REGION`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `ETHER_SANDBOX_ID`:
+
+```json
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"}},"error":null}
+```
+
+### `status --json`
+
+Example envelope with all `status` data fields (`status`, `worktree`,
+`edition`, `sandbox_id`, `container_id`, `container_name`, `container_running`,
+`container_state`, `health`, `uptime_seconds`, `ports` entries with
+`container_port` and `host_port`, `endpoint_url`):
+
+```json
+{"ok":true,"command":"status","sandbox_id":null,"timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","sandbox_id":"ether","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","container_running":true,"container_state":"running","health":"ok","uptime_seconds":12,"ports":[{"container_port":4566,"host_port":4566}],"endpoint_url":"http://localhost:4566"},"error":null}
+```
+
+### `down --json`
+
+Example envelope with all `down` data fields (`status`, `worktree`, `edition`,
+`sandbox_id`, `container_name`, `network_name`):
+
+```json
+{"ok":true,"command":"down","sandbox_id":null,"timestamp":null,"data":{"status":"STOPPED","worktree":null,"edition":"oss","sandbox_id":"ether","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether"},"error":null}
+```
+
+### `prune --json`
+
+Example envelope with all `prune` data fields (`worktree`, `edition`,
+`removed_sandboxes`, `removed_networks`):
+
+```json
+{"ok":true,"command":"prune","sandbox_id":null,"timestamp":null,"data":{"worktree":null,"edition":"oss","removed_sandboxes":["ether"],"removed_networks":["ether-net-ether"]},"error":null}
+```
+
+### Error envelope
+
+Example failure envelope:
+
+```json
+{"ok":false,"command":"up","sandbox_id":"ether","timestamp":null,"data":null,"error":{"code":"invalid_manifest","message":"[cloud.ministack].port must be in range 1..=65535 (got 70000)"}}
+```
+
+## `.ether.toml` Configuration Reference
+
+`ether` reads a single `.ether.toml` manifest at the workspace root. If the file
+is absent, `ether` uses the zero-file default blueprint: `[sandbox].name =
+"ether"`, `airgap = false`, `startup_timeout_ms = 15000`, MiniStack enabled at
+port `4566` with image `ministackorg/ministack:latest` and services
+`["s3", "dynamodb", "sqs", "eventbridge", "lambda"]`.
+
+### Default manifest example
+
+```toml
+[sandbox]
+name = "ether"
+airgap = false
+startup_timeout_ms = 15000
+
+[cloud.ministack]
+enabled = true
+image = "ministackorg/ministack:latest"
+port = 4566
+services = ["s3", "dynamodb", "sqs", "eventbridge", "lambda"]
+init_buckets = []
+init_tables = []
+```
+
+Sections and fields:
+
+- `[sandbox]`
+  - `name` (string, required): sandbox id used in container names
+    (`ether-sandbox-<id>-ministack`), network names (`ether-net-<id>`), and
+    state/event paths. Default: `"ether"`.
+  - `airgap` (boolean, default `false`): reserved airgap toggle.
+  - `startup_timeout_ms` (integer > 0, default `15000`): healthcheck wait budget
+    in milliseconds.
+- `[cloud.ministack]`
+  - `enabled` (boolean, default `true`): MiniStack provisioning toggle.
+  - `image` (string, default `"ministackorg/ministack:latest"`): container image.
+  - `port` (integer, default `4566`): host port in `1..=65535`.
+  - `services` (array of strings, default
+    `["s3", "dynamodb", "sqs", "eventbridge", "lambda"]`): enabled service names.
+  - `init_buckets` (array of strings, default `[]`): buckets seeded by `up`.
+  - `init_tables` (array of strings, default `[]`): DynamoDB tables seeded by `up`.
+- `[services.postgres]` (forward-compatible schema-only section): `enabled`
+  (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`),
+  `database` (string), `user` (string).
+- `[services.redis]` (forward-compatible schema-only section): `enabled`
+  (boolean, default `true`), `image` (string), `port` (integer, `1..=65535`).
+- `[sink]` (forward-compatible schema-only section): `enabled` (boolean, default
+  `true`), `webhook_url` (string), `smtp_host` (string), `smtp_port` (integer,
+  `1..=65535`), `smtp_from` (string), `smtp_to` (array of strings).
+
+Validation rules: ports must be in `1..=65535`; service names must start with an
+ASCII lowercase letter, may contain only ASCII lowercase letters, digits, `-`
+or `_`, must be `1..=32` characters, and must not contain duplicates; list
+entries must be non-empty and unique; unknown keys or sections are rejected as
+`manifest_parse` errors, and invalid values are reported as `invalid_manifest`.
+
+### Forward-compatible manifest example
+
+```toml
+[sandbox]
+name = "demo"
+airgap = true
+startup_timeout_ms = 30000
+
+[cloud.ministack]
+enabled = true
+image = "ministackorg/ministack:latest"
+port = 4566
+services = ["s3", "dynamodb"]
+init_buckets = ["demo-bucket"]
+init_tables = ["demo-table"]
+
+[services.postgres]
+enabled = true
+image = "postgres:16"
+port = 5432
+database = "ether"
+user = "ether"
+
+[services.redis]
+enabled = true
+image = "redis:7"
+port = 6379
+
+[sink]
+enabled = true
+webhook_url = "https://example.invalid/webhook"
+smtp_host = "localhost"
+smtp_port = 1025
+smtp_from = "ether@example.invalid"
+smtp_to = ["dev@example.invalid"]
+```
+
+## Runtime State and Telemetry
+
+- Checkpoint: `.ether/sandboxes/<sandbox-id>.json` stores `schema_version`, `id`,
+  `state`, `container_id`, `container_name`, `network_id`, `network_name`,
+  `endpoint_url`, `port`, `image`, `started_at_unix_secs`,
+  `updated_at_unix_secs`, `seeded_buckets`, and `seeded_tables`. `prune` removes
+  the checkpoint.
+- Events: `.ether/sandboxes/<sandbox-id>.events.jsonl` is append-only JSONL.
+  Each line is one compact object with fixed key order `schema_version`,
+  `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
+  `SANDBOX_INITIALIZED`, `IMAGE_VERIFIED`, `CONTAINER_STARTED`,
+  `HEALTHCHECK_PASSED`, `SEED_COMPLETED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`,
+  and `SANDBOX_ERROR`.
+- Successful lifecycle order is five `up` events (`SANDBOX_INITIALIZED`,
+  `IMAGE_VERIFIED`, `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`,
+  `SEED_COMPLETED`), then `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on
+  `prune`. `status` emits no events and `prune` keeps the append-only event file.
+- Environment overrides: `ETHER_CONTAINER_SOCKET` selects an explicit container
+  socket path; `DOCKER_HOST` participates in runtime endpoint detection.
+- Cargo features: `oss` is the default build edition; `pro` enables the
+  open-core pro hook. Both feature sets expose the same lifecycle and JSON
+  contract.
+- Versioning: the workspace version is `0.1.0`; `Cargo.toml` is the single source
+  of truth and both crates inherit it.
+
+## Consumer Contracts
+
+### `codeloop` (#100) JSON consumption
+
+`codeloop` drives sandbox lifecycle by invoking
+`ether --json --worktree <id> status|up|down|prune` (the `--worktree` flag may
+also follow the subcommand). It should parse one line from stdout, check `ok`,
+read `data` on success, and branch on `error.code` on failure:
+
+- `invalid_manifest` / `manifest_parse` / `manifest_read`: surface manifest
+  remediation and do not retry blindly.
+- `runtime`, `socket`, `socket_permission_denied`, `port_conflict`: report the
+  runtime or port issue and stop or retry after remediation.
+- `invalid_sandbox_id`, `state`, `event`, `not_implemented`, `workspace`: treat
+  as configuration or host-state errors.
+
+The exit code is non-zero whenever `ok` is `false`; the JSON envelope is still
+written to stdout so automation never has to parse human text.
+
+### `codedeck` (#18) CLI/JSON and `src-tauri` integration
+
+`codedeck` can consume `ether` as a CLI by spawning `ether --json <command>` and
+parsing the same envelope, or embed the pure-Rust `ether-core` crate directly in
+its `src-tauri` backend. Use `ether-core` with `default-features = false` and
+select `features = ["oss"]` or `features = ["pro"]`; call the use cases with
+`tokio` as described in [ARCHITECTURE.md](ARCHITECTURE.md), and render the
+`EtherCliResponse` envelope in the application layer. `ether-core` emits no
+stdout or CLI presentation.

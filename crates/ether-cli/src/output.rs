@@ -1,0 +1,345 @@
+use ether_core::{
+    ministack_container_name, sandbox_network_name, EtherCliError, EtherCliResponse, InitOutcome,
+    PruneReport, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct EnvData {
+    #[serde(rename = "AWS_ENDPOINT_URL")]
+    pub aws_endpoint_url: String,
+    #[serde(rename = "AWS_DEFAULT_REGION")]
+    pub aws_default_region: String,
+    #[serde(rename = "AWS_REGION")]
+    pub aws_region: String,
+    #[serde(rename = "AWS_ACCESS_KEY_ID")]
+    pub aws_access_key_id: String,
+    #[serde(rename = "AWS_SECRET_ACCESS_KEY")]
+    pub aws_secret_access_key: String,
+    #[serde(rename = "ETHER_SANDBOX_ID")]
+    pub ether_sandbox_id: String,
+}
+
+impl EnvData {
+    pub fn from_bindings(bindings: &SandboxEnvBindings) -> Self {
+        Self {
+            aws_endpoint_url: bindings.aws_endpoint_url.clone(),
+            aws_default_region: bindings.aws_default_region.clone(),
+            aws_region: bindings.aws_region.clone(),
+            aws_access_key_id: bindings.aws_access_key_id.clone(),
+            aws_secret_access_key: bindings.aws_secret_access_key.clone(),
+            ether_sandbox_id: bindings.ether_sandbox_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpData {
+    pub status: String,
+    pub worktree: Option<String>,
+    pub edition: String,
+    pub manifest_source: String,
+    pub container_id: Option<String>,
+    pub container_name: String,
+    pub network_name: String,
+    pub endpoint_url: String,
+    pub port: u16,
+    pub seeded_buckets: Vec<String>,
+    pub seeded_tables: Vec<String>,
+    pub env: EnvData,
+}
+
+impl UpData {
+    pub fn build(
+        record: &SandboxRecord,
+        bindings: &SandboxEnvBindings,
+        worktree: Option<&str>,
+        edition: &str,
+        manifest_source: &str,
+    ) -> Self {
+        Self {
+            status: record.state.as_str().to_string(),
+            worktree: worktree.map(str::to_string),
+            edition: edition.to_string(),
+            manifest_source: manifest_source.to_string(),
+            container_id: record.container_id.clone(),
+            container_name: record
+                .container_name
+                .clone()
+                .unwrap_or_else(|| ministack_container_name(&record.id)),
+            network_name: record
+                .network_name
+                .clone()
+                .unwrap_or_else(|| sandbox_network_name(&record.id)),
+            endpoint_url: record
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| bindings.aws_endpoint_url.clone()),
+            port: record.port.unwrap_or(0),
+            seeded_buckets: record.seeded_buckets.clone(),
+            seeded_tables: record.seeded_tables.clone(),
+            env: EnvData::from_bindings(bindings),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortData {
+    pub container_port: u16,
+    pub host_port: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusData {
+    pub status: String,
+    pub worktree: Option<String>,
+    pub edition: String,
+    pub sandbox_id: String,
+    pub container_id: Option<String>,
+    pub container_name: String,
+    pub container_running: bool,
+    pub container_state: String,
+    pub health: String,
+    pub uptime_seconds: Option<u64>,
+    pub ports: Vec<PortData>,
+    pub endpoint_url: Option<String>,
+}
+
+impl StatusData {
+    pub fn build(report: &SandboxStatusReport, worktree: Option<&str>, edition: &str) -> Self {
+        Self {
+            status: report.state.as_str().to_string(),
+            worktree: worktree.map(str::to_string),
+            edition: edition.to_string(),
+            sandbox_id: report.sandbox_id.as_str().to_string(),
+            container_id: report.container_id.clone(),
+            container_name: report.container_name.clone(),
+            container_running: report.container_running,
+            container_state: report.container_state.clone(),
+            health: report.health.clone(),
+            uptime_seconds: report.uptime_seconds,
+            ports: report
+                .ports
+                .iter()
+                .map(|port| PortData {
+                    container_port: port.container_port,
+                    host_port: port.host_port,
+                })
+                .collect(),
+            endpoint_url: report.endpoint_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DownData {
+    pub status: String,
+    pub worktree: Option<String>,
+    pub edition: String,
+    pub sandbox_id: String,
+    pub container_name: String,
+    pub network_name: String,
+}
+
+impl DownData {
+    pub fn build(record: &SandboxRecord, worktree: Option<&str>, edition: &str) -> Self {
+        Self {
+            status: record.state.as_str().to_string(),
+            worktree: worktree.map(str::to_string),
+            edition: edition.to_string(),
+            sandbox_id: record.id.as_str().to_string(),
+            container_name: record
+                .container_name
+                .clone()
+                .unwrap_or_else(|| ministack_container_name(&record.id)),
+            network_name: record
+                .network_name
+                .clone()
+                .unwrap_or_else(|| sandbox_network_name(&record.id)),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PruneData {
+    pub worktree: Option<String>,
+    pub edition: String,
+    pub removed_sandboxes: Vec<String>,
+    pub removed_networks: Vec<String>,
+}
+
+impl PruneData {
+    pub fn build(report: &PruneReport, worktree: Option<&str>, edition: &str) -> Self {
+        Self {
+            worktree: worktree.map(str::to_string),
+            edition: edition.to_string(),
+            removed_sandboxes: report
+                .removed
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect(),
+            removed_networks: report
+                .removed_networks
+                .iter()
+                .map(|network| network.as_str().to_string())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorData<'a> {
+    pub edition: &'a str,
+    pub status: &'a str,
+    pub engine: &'a str,
+    pub version: Option<&'a str>,
+    pub socket_path: Option<&'a str>,
+    pub rootless: bool,
+    pub arch: &'a str,
+    pub os: &'a str,
+    pub warnings: &'a [String],
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitData<'a> {
+    pub manifest: &'a str,
+    pub gitignore: &'a str,
+    pub manifest_written: bool,
+    pub gitignore_updated: bool,
+}
+
+pub fn render_up_json(sandbox_id: &str, data: &UpData) -> String {
+    EtherCliResponse::success("up", Some(sandbox_id.to_string()), data).to_json_line()
+}
+
+pub fn render_up_human(data: &UpData) -> String {
+    format!(
+        "status: {}\nsandbox: {}\ncontainer: {}\nnetwork: {}\nendpoint: {}\n",
+        data.status,
+        data.env.ether_sandbox_id,
+        data.container_name,
+        data.network_name,
+        data.endpoint_url
+    )
+}
+
+pub fn render_status_json(data: &StatusData) -> String {
+    EtherCliResponse::success("status", None, data).to_json_line()
+}
+
+pub fn render_status_human(data: &StatusData) -> String {
+    format!(
+        "status: {}\nsandbox: {}\nhealth: {}\ncontainer: {} ({})\nuptime_seconds: {}\n",
+        data.status,
+        data.sandbox_id,
+        data.health,
+        data.container_name,
+        data.container_state,
+        data.uptime_seconds
+            .map(|seconds| seconds.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    )
+}
+
+pub fn render_down_json(data: &DownData) -> String {
+    EtherCliResponse::success("down", None, data).to_json_line()
+}
+
+pub fn render_down_human(data: &DownData) -> String {
+    format!(
+        "status: {}\nsandbox: {}\ncontainer: {}\nnetwork: {}\n",
+        data.status, data.sandbox_id, data.container_name, data.network_name
+    )
+}
+
+pub fn render_prune_json(data: &PruneData) -> String {
+    EtherCliResponse::success("prune", None, data).to_json_line()
+}
+
+pub fn render_prune_human(data: &PruneData) -> String {
+    let sandboxes = if data.removed_sandboxes.is_empty() {
+        "none".to_string()
+    } else {
+        data.removed_sandboxes.join(", ")
+    };
+    let networks = if data.removed_networks.is_empty() {
+        "none".to_string()
+    } else {
+        data.removed_networks.join(", ")
+    };
+    format!("removed_sandboxes: {sandboxes}\nremoved_networks: {networks}\n")
+}
+
+pub fn render_init_json(outcome: &InitOutcome) -> String {
+    let data = InitData {
+        manifest: ".ether.toml",
+        gitignore: ".gitignore",
+        manifest_written: outcome.manifest_written,
+        gitignore_updated: outcome.gitignore_updated,
+    };
+    EtherCliResponse::success("init", None, data).to_json_line()
+}
+
+pub fn render_doctor_json(report: &RuntimeHealthReport, edition: &str) -> String {
+    let data = DoctorData {
+        edition,
+        status: report.status.as_str(),
+        engine: &report.engine,
+        version: report.version.as_deref(),
+        socket_path: report.socket_path.as_deref(),
+        rootless: report.rootless,
+        arch: &report.arch,
+        os: &report.os,
+        warnings: &report.warnings,
+    };
+    EtherCliResponse::success("doctor", None, data).to_json_line()
+}
+
+pub fn render_error_json(command: &str, sandbox_id: Option<&str>, error: &EtherCliError) -> String {
+    EtherCliResponse::<serde_json::Value>::failure(
+        command,
+        sandbox_id.map(str::to_string),
+        error.clone(),
+    )
+    .to_json_line()
+}
+
+pub fn render_init_human(outcome: &InitOutcome) -> String {
+    let manifest_state = if outcome.manifest_written {
+        "written"
+    } else {
+        "unchanged"
+    };
+    let gitignore_state = if outcome.gitignore_updated {
+        "updated"
+    } else {
+        "unchanged"
+    };
+    format!("init: .ether.toml {manifest_state}, .gitignore {gitignore_state}\n")
+}
+
+pub fn render_doctor_human(report: &RuntimeHealthReport, _edition: &str) -> String {
+    let mut rendered = String::new();
+    rendered.push_str(&format!("status: {}\n", report.status.as_str()));
+    rendered.push_str(&format!("engine: {}\n", report.engine));
+    rendered.push_str(&format!(
+        "version: {}\n",
+        report.version.as_deref().unwrap_or("none")
+    ));
+    rendered.push_str(&format!(
+        "socket_path: {}\n",
+        report.socket_path.as_deref().unwrap_or("none")
+    ));
+    rendered.push_str(&format!("rootless: {}\n", report.rootless));
+    rendered.push_str(&format!("arch: {}\n", report.arch));
+    rendered.push_str(&format!("os: {}\n", report.os));
+    if report.warnings.is_empty() {
+        rendered.push_str("warnings: none\n");
+    } else {
+        rendered.push_str("warnings:\n");
+        for warning in &report.warnings {
+            rendered.push_str(&format!("  - {warning}\n"));
+        }
+    }
+    rendered
+}

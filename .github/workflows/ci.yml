@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, 'phase/**', 'feature/**']
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run actionlint
+        uses: rhysd/actionlint@v1.7.12
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Rust Format Check
+        run: cargo fmt --all -- --check
+      - name: Rust Clippy Lint (oss)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust Clippy Lint (pro)
+        run: cargo clippy --workspace --all-targets --features pro -- -D warnings
+
+  test:
+    name: Test (${{ matrix.feature }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [oss, pro]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build workspace
+        run: cargo build --workspace --features ${{ matrix.feature }}
+      - name: Test workspace
+        run: cargo test --workspace --features ${{ matrix.feature }}
+      - name: Verify zero OpenSSL C dependencies
+        run: bash scripts/check-no-openssl.sh
+
+  smoke:
+    name: CLI Smoke (${{ matrix.feature }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [oss, pro]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run CLI smoke suite
+        run: bash scripts/smoke-cli.sh ${{ matrix.feature }}
+
+  container-smoke:
+    name: Container Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run container smoke suite
+        env:
+          ETHER_REQUIRE_DOCKER: "1"
+        run: bash scripts/smoke-container.sh
+
+  tag:
+    name: Auto-Tag & Release
+    runs-on: ubuntu-latest
+    needs: [lint, test, smoke, container-smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+      - name: Run Auto-Tag
+        id: auto-tag
+        uses: ajxcodes/auto-tag@latest
+        with:
+          github-token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+          default-bump: patch
+          package-json: 'false'
+          create-release: 'true'
+      - name: Update Floating Tags
+        if: steps.auto-tag.outputs.bumped == 'true'
+        run: |
+          NEW_TAG="${{ steps.auto-tag.outputs.new-tag }}"
+          MAJOR_TAG=$(echo "$NEW_TAG" | cut -d. -f1)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$MAJOR_TAG" "$NEW_TAG"
+          git tag -f "${MAJOR_TAG}.x" "$NEW_TAG"
+          git tag -f "latest" "$NEW_TAG"
+          git push -f origin "$MAJOR_TAG" "${MAJOR_TAG}.x" "latest"

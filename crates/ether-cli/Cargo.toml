@@ -1,0 +1,22 @@
+[package]
+name = "ether-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ether"
+path = "src/main.rs"
+
+[features]
+default = ["oss"]
+oss = ["ether-core/oss"]
+pro = ["ether-core/pro"]
+
+[dependencies]
+ether-core = { path = "../ether-core", default-features = false }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }

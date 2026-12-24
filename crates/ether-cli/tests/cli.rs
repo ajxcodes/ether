@@ -1,0 +1,1747 @@
+#![deny(unused_must_use)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn ether(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ether"))
+        .args(args)
+        .output()
+        .expect("failed to execute ether binary")
+}
+
+fn ether_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ether"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to execute ether binary")
+}
+
+fn ether_with_env(args: &[&str], envs: &[(&str, &str)], remove: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ether"));
+    command.args(args);
+    for key in remove {
+        command.env_remove(key);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to execute ether binary")
+}
+
+fn ether_in_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)], remove: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ether"));
+    command.current_dir(dir);
+    command.args(args);
+    for key in remove {
+        command.env_remove(key);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to execute ether binary")
+}
+
+fn stdout(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "ether failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("stdout must be utf8")
+}
+
+fn expected_edition() -> &'static str {
+    if cfg!(feature = "pro") {
+        "pro"
+    } else {
+        "oss"
+    }
+}
+
+fn unique_temp_path(prefix: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("{prefix}-{}-{count}", std::process::id()))
+}
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        let path = unique_temp_path(prefix);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn assert_envelope_key_order(raw: &str) {
+    assert!(
+        raw.ends_with('\n') && raw.matches('\n').count() == 1,
+        "JSON output must be one line ending in a single newline: {raw:?}"
+    );
+    let keys = [
+        "\"ok\":",
+        "\"command\":",
+        "\"sandbox_id\":",
+        "\"timestamp\":",
+        "\"data\":",
+        "\"error\":",
+    ];
+    assert!(raw.starts_with("{\"ok\":"), "envelope: {raw}");
+    let mut cursor = 0;
+    for key in keys {
+        let position = raw[cursor..]
+            .find(key)
+            .unwrap_or_else(|| panic!("missing key {key:?} in {raw:?}"));
+        cursor += position + key.len();
+    }
+}
+
+fn parse_json(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|error| panic!("invalid JSON ({error}): {raw:?}"))
+}
+
+#[test]
+fn version_prints_crate_version() {
+    let output = stdout(ether(&["--version"]));
+    assert_eq!(output, "ether 0.1.0\n");
+}
+
+#[test]
+fn help_documents_phase_one_command_surface() {
+    let output = stdout(ether(&["--help"]));
+    for token in [
+        "doctor",
+        "init",
+        "up",
+        "down",
+        "status",
+        "prune",
+        "--json",
+        "--worktree",
+    ] {
+        assert!(
+            output.contains(token),
+            "help output must mention {token:?}: {output}"
+        );
+    }
+}
+
+#[test]
+fn json_output_uses_deterministic_envelope_for_no_runtime_status() {
+    let workspace = TempWorkspace::new("ether-cli-status");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let first = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(
+        first, second,
+        "status output must be byte-identical across runs"
+    );
+    assert_envelope_key_order(&first);
+    let value = parse_json(&first);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "status");
+    assert_eq!(value["data"]["status"], "STOPPED");
+    assert_eq!(value["data"]["health"], "stopped");
+}
+
+#[test]
+fn worktree_flag_is_accepted_before_and_after_subcommand() {
+    let workspace = TempWorkspace::new("ether-cli-worktree");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let before = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "--worktree", "wt-1", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let after = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json", "--worktree", "wt-1"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(before, after);
+    assert!(before.contains("\"worktree\":\"wt-1\""));
+    assert_eq!(
+        before,
+        format!(
+            "{{\"ok\":true,\"command\":\"status\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"status\":\"STOPPED\",\"worktree\":\"wt-1\",\"edition\":\"{}\",\"sandbox_id\":\"ether\",\"container_id\":null,\"container_name\":\"ether-sandbox-ether-ministack\",\"container_running\":false,\"container_state\":\"unknown\",\"health\":\"stopped\",\"uptime_seconds\":null,\"ports\":[],\"endpoint_url\":null}},\"error\":null}}\n",
+            expected_edition()
+        )
+    );
+}
+
+#[test]
+fn up_json_uses_zero_file_default_blueprint_without_ether_toml() {
+    let workspace = TempWorkspace::new("ether-cli-up-default");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "runtime");
+    assert!(!workspace.path().join(".ether.toml").exists());
+    assert!(!workspace.path().join(".ether").exists());
+}
+
+#[test]
+fn up_json_reports_invalid_manifest_error_envelope() {
+    let workspace = TempWorkspace::new("ether-cli-up-invalid");
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        "[sandbox]\nname = \"demo\"\n\n[cloud.ministack]\nport = 70000\n",
+    )
+    .expect("write manifest");
+
+    let output = ether_in(workspace.path(), &["up", "--json"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "invalid_manifest");
+    let message = value["error"]["message"]
+        .as_str()
+        .expect("error message string");
+    assert!(message.contains("port"), "{message}");
+    assert!(message.contains("65535"), "{message}");
+
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        "[sandbox]\nname = \"demo\"\n\n[cloud.ministack]\nservices = [\"s3\", \"S3!\"]\n",
+    )
+    .expect("write manifest");
+    let output = ether_in(workspace.path(), &["up", "--json"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "invalid_manifest");
+    let message = value["error"]["message"]
+        .as_str()
+        .expect("error message string");
+    assert!(message.to_lowercase().contains("service"), "{message}");
+    assert!(message.contains("S3!"), "{message}");
+}
+
+#[test]
+fn init_json_writes_valid_manifest_and_gitignore_idempotently() {
+    let workspace = TempWorkspace::new("ether-cli-init");
+    fs::write(workspace.path().join(".gitignore"), "node_modules/\n").expect("write gitignore");
+
+    let first = stdout(ether_in(workspace.path(), &["init", "--json"]));
+    let first_value = parse_json(&first);
+    assert_eq!(first_value["ok"], true);
+    assert_eq!(first_value["command"], "init");
+    assert_eq!(first_value["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(first_value["timestamp"], serde_json::Value::Null);
+    assert_eq!(first_value["error"], serde_json::Value::Null);
+    assert_eq!(
+        first_value["data"],
+        serde_json::json!({
+            "manifest": ".ether.toml",
+            "gitignore": ".gitignore",
+            "manifest_written": true,
+            "gitignore_updated": true,
+        })
+    );
+
+    let manifest_path = workspace.path().join(".ether.toml");
+    let manifest_bytes = fs::read(&manifest_path).expect("manifest written");
+    let manifest_text = String::from_utf8(manifest_bytes.clone()).expect("manifest utf8");
+    assert!(manifest_text.starts_with('#'));
+    let parsed =
+        ether_core::FileManifestLoader::load_ether_manifest(&manifest_path).expect("parseable");
+    assert_eq!(parsed, ether_core::EtherManifest::zero_file_default());
+
+    let gitignore_path = workspace.path().join(".gitignore");
+    let gitignore_bytes = fs::read(&gitignore_path).expect("gitignore updated");
+    let gitignore_text = String::from_utf8(gitignore_bytes.clone()).expect("gitignore utf8");
+    let lines: Vec<&str> = gitignore_text.lines().map(str::trim).collect();
+    assert_eq!(lines.iter().filter(|line| **line == ".ether/").count(), 1);
+    assert!(lines.contains(&"node_modules/"));
+
+    let second = stdout(ether_in(workspace.path(), &["init", "--json"]));
+    let second_value = parse_json(&second);
+    assert_eq!(second_value["ok"], true);
+    assert_eq!(second_value["data"]["manifest_written"], false);
+    assert_eq!(second_value["data"]["gitignore_updated"], false);
+    assert_eq!(fs::read(&manifest_path).expect("manifest"), manifest_bytes);
+    assert_eq!(
+        fs::read(&gitignore_path).expect("gitignore"),
+        gitignore_bytes
+    );
+}
+
+#[test]
+fn init_force_rewrites_manifest_and_json_reports_writes() {
+    let workspace = TempWorkspace::new("ether-cli-init-force");
+    let initial = stdout(ether_in(workspace.path(), &["init", "--json"]));
+    let initial_value = parse_json(&initial);
+    assert_eq!(initial_value["data"]["manifest_written"], true);
+    assert_eq!(initial_value["data"]["gitignore_updated"], true);
+
+    let manifest_path = workspace.path().join(".ether.toml");
+    let template_bytes = fs::read(&manifest_path).expect("manifest");
+    let gitignore_path = workspace.path().join(".gitignore");
+    let gitignore_bytes = fs::read(&gitignore_path).expect("gitignore");
+
+    fs::write(&manifest_path, "[sandbox]\nname = \"edited\"\n").expect("modify manifest");
+    let forced = stdout(ether_in(workspace.path(), &["init", "--force", "--json"]));
+    let forced_value = parse_json(&forced);
+    assert_eq!(forced_value["ok"], true);
+    assert_eq!(forced_value["command"], "init");
+    assert_eq!(forced_value["data"]["manifest_written"], true);
+    assert_eq!(forced_value["data"]["gitignore_updated"], false);
+    assert_eq!(fs::read(&manifest_path).expect("manifest"), template_bytes);
+    assert_eq!(
+        fs::read(&gitignore_path).expect("gitignore"),
+        gitignore_bytes
+    );
+    let gitignore_text = String::from_utf8(gitignore_bytes).expect("gitignore utf8");
+    assert_eq!(
+        gitignore_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| *line == ".ether/")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn json_envelope_uses_standardized_contract_for_all_subcommands() {
+    let workspace = TempWorkspace::new("ether-cli-envelope");
+    let missing_socket = workspace.path().join("missing-podman.sock");
+    let missing_socket_string = missing_socket.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_socket_string.as_str())];
+
+    let doctor_first = stdout(ether_in_with_env(
+        workspace.path(),
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let doctor_second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(doctor_first, doctor_second);
+    assert_envelope_key_order(&doctor_first);
+    assert_eq!(
+        parse_json(&doctor_first)["timestamp"],
+        serde_json::Value::Null
+    );
+
+    let status_first = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let status_second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(status_first, status_second);
+    assert_envelope_key_order(&status_first);
+    let status_value = parse_json(&status_first);
+    assert_eq!(status_value["ok"], true);
+    assert_eq!(status_value["command"], "status");
+    assert_eq!(status_value["timestamp"], serde_json::Value::Null);
+
+    let up_output = ether_in_with_env(workspace.path(), &["--json", "up"], &env, &["DOCKER_HOST"]);
+    assert!(!up_output.status.success());
+    let up_raw = String::from_utf8(up_output.stdout).expect("stdout must be utf8");
+    assert_envelope_key_order(&up_raw);
+    let up_value = parse_json(&up_raw);
+    assert_eq!(up_value["ok"], false);
+    assert_eq!(up_value["command"], "up");
+    assert_eq!(up_value["timestamp"], serde_json::Value::Null);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "down"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&down_raw);
+    let down_value = parse_json(&down_raw);
+    assert_eq!(down_value["ok"], true);
+    assert_eq!(down_value["command"], "down");
+    assert_eq!(down_value["timestamp"], serde_json::Value::Null);
+    assert_eq!(down_value["data"]["status"], "STOPPED");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "prune", "--all"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&prune_raw);
+    let prune_value = parse_json(&prune_raw);
+    assert_eq!(prune_value["ok"], true);
+    assert_eq!(prune_value["command"], "prune");
+    assert_eq!(prune_value["timestamp"], serde_json::Value::Null);
+
+    let init_workspace = TempWorkspace::new("ether-cli-envelope-init");
+    let init_first = stdout(ether_in(init_workspace.path(), &["init", "--json"]));
+    assert_envelope_key_order(&init_first);
+    assert_eq!(
+        parse_json(&init_first)["timestamp"],
+        serde_json::Value::Null
+    );
+    let init_second = stdout(ether_in(init_workspace.path(), &["init", "--json"]));
+    let init_third = stdout(ether_in(init_workspace.path(), &["init", "--json"]));
+    assert_eq!(init_second, init_third);
+    assert_envelope_key_order(&init_second);
+}
+
+#[test]
+fn doctor_json_emits_standardized_envelope_with_nested_report() {
+    let workspace = TempWorkspace::new("ether-cli-doctor-standard");
+    let missing = workspace.path().join("missing-podman.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let output = ether_in_with_env(
+        workspace.path(),
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    );
+    assert!(
+        output.status.success(),
+        "unavailable runtime is a valid diagnostic: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    assert_envelope_key_order(&raw);
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "doctor");
+    assert_eq!(value["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(value["timestamp"], serde_json::Value::Null);
+    assert_eq!(value["error"], serde_json::Value::Null);
+    let data = value["data"].as_object().expect("data object");
+    assert_eq!(data.len(), 9);
+    let expected_fields = [
+        "\"edition\":",
+        "\"status\":",
+        "\"engine\":",
+        "\"version\":",
+        "\"socket_path\":",
+        "\"rootless\":",
+        "\"arch\":",
+        "\"os\":",
+        "\"warnings\":",
+    ];
+    let mut cursor = raw.find("\"data\":").expect("data key");
+    for field in expected_fields {
+        let position = raw[cursor..]
+            .find(field)
+            .unwrap_or_else(|| panic!("missing data field {field:?} in {raw:?}"));
+        cursor += position + field.len();
+    }
+    assert_eq!(value["data"]["edition"], expected_edition());
+    assert_eq!(value["data"]["status"], "unavailable");
+    assert_eq!(value["data"]["engine"], "none");
+    assert_eq!(value["data"]["version"], serde_json::Value::Null);
+    assert_eq!(value["data"]["socket_path"], serde_json::Value::Null);
+    assert_eq!(value["data"]["rootless"], false);
+    assert_eq!(value["data"]["arch"], std::env::consts::ARCH);
+    assert_eq!(value["data"]["os"], std::env::consts::OS);
+    assert!(value["data"]["warnings"].is_array());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_json_reports_detected_runtime_schema() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = unique_temp_path("ether-cli-doctor-mock");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let socket_path = dir.join("podman.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+
+    let server = thread::spawn(move || {
+        while !stop_thread.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                request.extend_from_slice(&buffer[..read]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let request_line = request.split(|&byte| byte == b'\n').next().unwrap_or(&[]);
+                    let request_text = String::from_utf8_lossy(request_line);
+                    let body: &[u8] = if request_text.contains("/_ping") {
+                        b"OK"
+                    } else {
+                        br#"{"Version":"5.2.1","ApiVersion":"5.2.1","Rootless":true}"#
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let first = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &[("ETHER_CONTAINER_SOCKET", socket_string.as_str())],
+        &["DOCKER_HOST"],
+    ));
+    let second = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &[("ETHER_CONTAINER_SOCKET", socket_string.as_str())],
+        &["DOCKER_HOST"],
+    ));
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().expect("mock server thread");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(first, second, "doctor JSON must be deterministic");
+    assert_eq!(first.matches('\n').count(), 1);
+    assert_envelope_key_order(&first);
+    let report = parse_json(&first);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["command"], "doctor");
+    assert_eq!(report["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(report["timestamp"], serde_json::Value::Null);
+    assert_eq!(report["error"], serde_json::Value::Null);
+    assert_eq!(report["data"]["edition"], expected_edition());
+    assert_eq!(report["data"]["status"], "ok");
+    assert_eq!(report["data"]["engine"], "podman");
+    assert_eq!(report["data"]["version"], "5.2.1");
+    assert_eq!(report["data"]["socket_path"], socket_string);
+    assert_eq!(report["data"]["rootless"], true);
+    assert_eq!(report["data"]["arch"], std::env::consts::ARCH);
+    assert_eq!(report["data"]["os"], std::env::consts::OS);
+    assert_eq!(report["data"]["warnings"], serde_json::json!([]));
+
+    let socket_json = serde_json::to_string(&socket_string).expect("socket json");
+    let expected = format!(
+        "{{\"ok\":true,\"command\":\"doctor\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"edition\":\"{}\",\"status\":\"ok\",\"engine\":\"podman\",\"version\":\"5.2.1\",\"socket_path\":{socket_json},\"rootless\":true,\"arch\":\"{}\",\"os\":\"{}\",\"warnings\":[]}},\"error\":null}}\n",
+        expected_edition(),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    assert_eq!(first, expected);
+}
+
+#[test]
+fn doctor_json_reports_unavailable_schema_deterministically() {
+    let missing = unique_temp_path("ether-cli-doctor-missing").join("podman.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let first = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let second = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+
+    assert_eq!(first, second, "doctor JSON must be deterministic");
+    assert!(first.ends_with('\n') && first.matches('\n').count() == 1);
+    let report = parse_json(&first);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["command"], "doctor");
+    assert_eq!(report["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(report["timestamp"], serde_json::Value::Null);
+    assert_eq!(report["error"], serde_json::Value::Null);
+    assert_eq!(report["data"]["edition"], expected_edition());
+    assert_eq!(report["data"]["status"], "unavailable");
+    assert_eq!(report["data"]["engine"], "none");
+    assert_eq!(report["data"]["version"], serde_json::Value::Null);
+    assert_eq!(report["data"]["socket_path"], serde_json::Value::Null);
+    assert_eq!(report["data"]["rootless"], false);
+    assert_eq!(report["data"]["arch"], std::env::consts::ARCH);
+    assert_eq!(report["data"]["os"], std::env::consts::OS);
+    let warnings = report["data"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert!(warnings
+        .iter()
+        .any(|warning| warning.as_str().unwrap_or_default().contains("override")));
+
+    let expected_warnings = vec![
+        format!("explicit container socket override is not a usable socket: {missing_string}"),
+        "no supported container runtime endpoint detected".to_string(),
+        "hint: grant Docker socket access with: sudo usermod -aG docker \"$USER\" && newgrp docker"
+            .to_string(),
+        "hint: start the rootless Podman socket with: systemctl --user enable --now podman.socket"
+            .to_string(),
+    ];
+    let warnings_json = serde_json::to_string(&expected_warnings).expect("warnings json");
+    let expected = format!(
+        "{{\"ok\":true,\"command\":\"doctor\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"edition\":\"{}\",\"status\":\"unavailable\",\"engine\":\"none\",\"version\":null,\"socket_path\":null,\"rootless\":false,\"arch\":\"{}\",\"os\":\"{}\",\"warnings\":{warnings_json}}},\"error\":null}}\n",
+        expected_edition(),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    assert_eq!(first, expected);
+}
+
+#[test]
+fn doctor_human_output_is_deterministic() {
+    let missing = unique_temp_path("ether-cli-doctor-human").join("podman.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let first = stdout(ether_with_env(&["doctor"], &env, &["DOCKER_HOST"]));
+    let second = stdout(ether_with_env(&["doctor"], &env, &["DOCKER_HOST"]));
+
+    assert_eq!(first, second, "doctor human output must be deterministic");
+    for label in [
+        "status:",
+        "engine:",
+        "version:",
+        "socket_path:",
+        "rootless:",
+        "arch:",
+        "os:",
+        "warnings:",
+    ] {
+        assert!(
+            first.contains(&format!("\n{label}")) || first.starts_with(label),
+            "human output must contain {label:?}: {first}"
+        );
+    }
+    let expected = format!(
+        "status: unavailable\nengine: none\nversion: none\nsocket_path: none\nrootless: false\narch: {}\nos: {}\nwarnings:\n  - explicit container socket override is not a usable socket: {missing_string}\n  - no supported container runtime endpoint detected\n  - hint: grant Docker socket access with: sudo usermod -aG docker \"$USER\" && newgrp docker\n  - hint: start the rootless Podman socket with: systemctl --user enable --now podman.socket\n",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    assert_eq!(first, expected);
+}
+
+#[cfg(unix)]
+mod mock_support {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    pub struct MockState {
+        pub alive: bool,
+        pub port: u16,
+        pub port_conflict: bool,
+        pub sandbox_id: String,
+        pub objects: BTreeMap<String, Vec<u8>>,
+    }
+
+    fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            204 => "No Content",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "OK",
+        }
+    }
+
+    fn route(
+        method: &str,
+        path: &str,
+        body: &[u8],
+        state: &Arc<Mutex<MockState>>,
+    ) -> (u16, &'static str, Vec<u8>) {
+        let base = path.split('?').next().unwrap_or(path);
+        if method == "GET" && base == "/_ping" {
+            return (200, "text/plain", b"OK".to_vec());
+        }
+        if method == "GET" && base == "/version" {
+            return (
+                200,
+                "application/json",
+                b"{\"Version\":\"5.2.1\",\"ApiVersion\":\"5.2.1\",\"Rootless\":true}".to_vec(),
+            );
+        }
+        if method == "GET" && (base == "/_ministack/health" || base == "/_localstack/health") {
+            return (200, "application/json", b"{\"status\":\"ok\"}".to_vec());
+        }
+        if method == "POST" && base == "/images/create" {
+            return (
+                200,
+                "application/json",
+                b"{\"Id\":\"sha256:ministack\"}".to_vec(),
+            );
+        }
+        if method == "POST" && base == "/networks/create" {
+            return (200, "application/json", b"{\"Id\":\"net-123\"}".to_vec());
+        }
+        if method == "GET" && base == "/networks" {
+            let sandbox_id = state.lock().expect("state mutex").sandbox_id.clone();
+            return (
+                200,
+                "application/json",
+                format!("[{{\"Id\":\"net-123\",\"Name\":\"ether-net-{sandbox_id}\"}}]")
+                    .into_bytes(),
+            );
+        }
+        if method == "DELETE" && base.starts_with("/networks/") {
+            return (204, "application/json", Vec::new());
+        }
+        if method == "POST" && base == "/containers/create" {
+            state.lock().expect("state mutex").alive = true;
+            return (200, "application/json", b"{\"Id\":\"ctr-123\"}".to_vec());
+        }
+        if method == "POST" && base == "/containers/prune" {
+            let (existed, sandbox_id) = {
+                let mut guard = state.lock().expect("state mutex");
+                let existed = guard.alive;
+                guard.alive = false;
+                (existed, guard.sandbox_id.clone())
+            };
+            let deleted = if existed {
+                format!("[\"ether-sandbox-{sandbox_id}-ministack\"]")
+            } else {
+                "[]".to_string()
+            };
+            return (
+                200,
+                "application/json",
+                format!("{{\"ContainersDeleted\":{deleted},\"SpaceReclaimed\":0}}").into_bytes(),
+            );
+        }
+        if method == "POST" && base.starts_with("/containers/") && base.ends_with("/start") {
+            let port_conflict = state.lock().expect("state mutex").port_conflict;
+            if port_conflict {
+                return (
+                    500,
+                    "application/json",
+                    b"{\"message\":\"Bind for 127.0.0.1:4566 failed: port is already allocated\"}"
+                        .to_vec(),
+                );
+            }
+            state.lock().expect("state mutex").alive = true;
+            return (204, "application/json", Vec::new());
+        }
+        if method == "POST" && base.starts_with("/containers/") && base.ends_with("/stop") {
+            return (204, "application/json", Vec::new());
+        }
+        if method == "DELETE" && base.starts_with("/containers/") {
+            state.lock().expect("state mutex").alive = false;
+            return (204, "application/json", Vec::new());
+        }
+        if method == "GET" && base == "/containers/json" {
+            let (alive, sandbox_id) = {
+                let guard = state.lock().expect("state mutex");
+                (guard.alive, guard.sandbox_id.clone())
+            };
+            let body = if alive {
+                format!(
+                    "[{{\"Id\":\"ctr-123\",\"Names\":[\"/ether-sandbox-{sandbox_id}-ministack\"],\"State\":\"running\",\"Status\":\"Up\"}}]"
+                )
+            } else {
+                "[]".to_string()
+            };
+            return (200, "application/json", body.into_bytes());
+        }
+        if method == "GET" && base.starts_with("/containers/") && base.ends_with("/json") {
+            let (alive, port, sandbox_id) = {
+                let guard = state.lock().expect("state mutex");
+                (guard.alive, guard.port, guard.sandbox_id.clone())
+            };
+            if !alive {
+                return (
+                    404,
+                    "application/json",
+                    b"{\"message\":\"No such container\"}".to_vec(),
+                );
+            }
+            let body = format!(
+                "{{\"Id\":\"ctr-123\",\"Name\":\"/ether-sandbox-{sandbox_id}-ministack\",\"State\":{{\"Running\":true,\"Status\":\"running\",\"ExitCode\":0,\"StartedAt\":\"2026-12-24T00:00:00Z\"}},\"NetworkSettings\":{{\"Ports\":{{\"4566/tcp\":[{{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"{port}\"}}]}}}}}}"
+            );
+            return (200, "application/json", body.into_bytes());
+        }
+        if method == "PUT" {
+            let trimmed = base.trim_start_matches('/');
+            if let Some((bucket, key)) = trimmed.split_once('/') {
+                if !bucket.is_empty() && !key.is_empty() {
+                    state
+                        .lock()
+                        .expect("state mutex")
+                        .objects
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                }
+            }
+            return (200, "application/xml", Vec::new());
+        }
+        if method == "GET" {
+            let trimmed = base.trim_start_matches('/');
+            if let Some((bucket, key)) = trimmed.split_once('/') {
+                if !bucket.is_empty() && !key.is_empty() {
+                    let stored = state
+                        .lock()
+                        .expect("state mutex")
+                        .objects
+                        .get(&format!("{bucket}/{key}"))
+                        .cloned();
+                    return match stored {
+                        Some(data) => (200, "application/octet-stream", data),
+                        None => (
+                            404,
+                            "application/xml",
+                            b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                        ),
+                    };
+                }
+            }
+            return (
+                404,
+                "application/json",
+                b"{\"message\":\"unhandled\"}".to_vec(),
+            );
+        }
+        if method == "POST" && base == "/" {
+            return (
+                200,
+                "application/json",
+                b"{\"TableDescription\":{\"TableName\":\"smoke-table\"}}".to_vec(),
+            );
+        }
+        if method == "HEAD" {
+            return (200, "application/json", Vec::new());
+        }
+        (
+            404,
+            "application/json",
+            b"{\"message\":\"unhandled\"}".to_vec(),
+        )
+    }
+
+    fn handle_stream<S: Read + Write>(stream: &mut S, state: &Arc<Mutex<MockState>>) {
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let Some(request_line) = lines.next() else {
+            return;
+        };
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let body_start = header_end + 4;
+        let mut body_len = raw.len().saturating_sub(body_start);
+        while body_len < content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    raw.extend_from_slice(&buffer[..read]);
+                    body_len += read;
+                }
+                Err(_) => break,
+            }
+        }
+        let body_end = (body_start + content_length).min(raw.len());
+        let body = &raw[body_start..body_end];
+
+        let (status, content_type, response_body) = route(&method, &path, body, state);
+        let header = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reason_phrase(status),
+            response_body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if status != 204 {
+            let _ = stream.write_all(&response_body);
+        }
+        let _ = stream.flush();
+    }
+
+    fn spawn_mock_server_with_options(
+        socket_path: &Path,
+        port_conflict: bool,
+        sandbox_id: &str,
+    ) -> (u16, Arc<Mutex<MockState>>) {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+        let port = tcp.local_addr().expect("local addr").port();
+        let state = Arc::new(Mutex::new(MockState {
+            alive: false,
+            port,
+            port_conflict,
+            sandbox_id: sandbox_id.to_string(),
+            objects: BTreeMap::new(),
+        }));
+
+        let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
+        let unix_state = state.clone();
+        let _ = thread::spawn(move || {
+            for stream in unix.incoming() {
+                let Ok(mut stream) = stream else { break };
+                handle_stream(&mut stream, &unix_state);
+            }
+        });
+
+        let tcp_state = state.clone();
+        let _ = thread::spawn(move || {
+            for stream in tcp.incoming() {
+                let Ok(mut stream) = stream else { break };
+                handle_stream(&mut stream, &tcp_state);
+            }
+        });
+
+        (port, state)
+    }
+
+    pub fn spawn_mock_server(socket_path: &Path) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, false, "ether")
+    }
+
+    pub fn spawn_mock_server_with_port_conflict(
+        socket_path: &Path,
+    ) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, true, "ether")
+    }
+
+    pub fn spawn_mock_server_named(
+        socket_path: &Path,
+        sandbox_id: &str,
+    ) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, false, sandbox_id)
+    }
+}
+
+#[cfg(unix)]
+fn mock_http_request(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect mock tcp port");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("write request headers");
+    stream.write_all(body).expect("write request body");
+    stream.flush().expect("flush request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response header terminator");
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("response status code");
+    (status, raw[header_end + 4..].to_vec())
+}
+
+#[cfg(unix)]
+fn assert_iso8601_utc_millis(timestamp: &str) {
+    let bytes = timestamp.as_bytes();
+    assert_eq!(bytes.len(), 24, "timestamp must be 24 chars: {timestamp}");
+    let digit_positions = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22];
+    for position in digit_positions {
+        assert!(
+            bytes[position].is_ascii_digit(),
+            "timestamp digit expected at {position}: {timestamp}"
+        );
+    }
+    for (position, expected) in [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'.'),
+        (23, b'Z'),
+    ] {
+        assert_eq!(
+            bytes[position], expected,
+            "timestamp separator mismatch at {position}: {timestamp}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn full_lifecycle_e2e_with_s3_roundtrip_and_ordered_events() {
+    let workspace = TempWorkspace::new("ether-cli-e2e");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server_named(&socket_path, "default");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let init_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["init", "--json"],
+        &env,
+        &remove,
+    ));
+    let init = parse_json(&init_raw);
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["command"], "init");
+    assert_eq!(init["data"]["manifest"], ".ether.toml");
+    let manifest_path = workspace.path().join(".ether.toml");
+    assert!(manifest_path.exists());
+    fs::write(
+        &manifest_path,
+        format!(
+            "[sandbox]\nname = \"default\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\n"
+        ),
+    )
+    .expect("write default sandbox manifest");
+
+    let doctor_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["doctor", "--json"],
+        &env,
+        &remove,
+    ));
+    let doctor = parse_json(&doctor_raw);
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["command"], "doctor");
+    assert_eq!(doctor["data"]["status"], "ok");
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&up_raw);
+    let up = parse_json(&up_raw);
+    assert_eq!(up["ok"], true);
+    assert_eq!(up["command"], "up");
+    assert_eq!(up["sandbox_id"], "default");
+    let data = &up["data"];
+    assert_eq!(data["status"], "RUNNING");
+    assert_eq!(data["worktree"], serde_json::Value::Null);
+    assert_eq!(data["edition"], expected_edition());
+    assert_eq!(data["manifest_source"], "file");
+    assert_eq!(data["container_name"], "ether-sandbox-default-ministack");
+    assert_eq!(data["network_name"], "ether-net-default");
+    assert_eq!(data["endpoint_url"], format!("http://localhost:{port}"));
+    assert_eq!(
+        data["env"]["AWS_ENDPOINT_URL"],
+        format!("http://localhost:{port}")
+    );
+    let endpoint = data["env"]["AWS_ENDPOINT_URL"]
+        .as_str()
+        .expect("AWS_ENDPOINT_URL string");
+    let host_port = endpoint
+        .strip_prefix("http://localhost:")
+        .expect("localhost endpoint")
+        .parse::<u16>()
+        .expect("endpoint port");
+    assert_eq!(host_port, port);
+
+    let bucket = "ether-e2e-bucket";
+    let key = "e2e/object.txt";
+    let payload = b"ether-e2e-payload";
+    let (bucket_status, _) = mock_http_request(host_port, "PUT", &format!("/{bucket}"), b"");
+    assert!(
+        matches!(bucket_status, 200 | 204 | 409),
+        "bucket PUT status: {bucket_status}"
+    );
+    let (put_status, _) = mock_http_request(host_port, "PUT", &format!("/{bucket}/{key}"), payload);
+    assert_eq!(put_status, 200);
+    let (get_status, get_body) =
+        mock_http_request(host_port, "GET", &format!("/{bucket}/{key}"), b"");
+    assert_eq!(get_status, 200);
+    assert_eq!(get_body, payload);
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["data"]["status"], "RUNNING");
+    assert_eq!(status["data"]["sandbox_id"], "default");
+    assert_eq!(status["data"]["health"], "ok");
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(down["data"]["sandbox_id"], "default");
+    assert_eq!(
+        down["data"]["container_name"],
+        "ether-sandbox-default-ministack"
+    );
+    assert_eq!(down["data"]["network_name"], "ether-net-default");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["default"])
+    );
+    assert_eq!(
+        prune["data"]["removed_networks"],
+        serde_json::json!(["ether-net-default"])
+    );
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/default.json");
+    assert!(!checkpoint_path.exists(), "prune must remove checkpoint");
+
+    let events_path = workspace
+        .path()
+        .join(".ether/sandboxes/default.events.jsonl");
+    let event_raw = fs::read_to_string(&events_path).expect("read events");
+    let lines: Vec<&str> = event_raw.lines().collect();
+    let expected_kinds = [
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+        "SANDBOX_STOPPED",
+        "SANDBOX_PRUNED",
+    ];
+    assert_eq!(lines.len(), expected_kinds.len(), "event lines: {lines:?}");
+    for (line, expected_kind) in lines.iter().zip(expected_kinds.iter()) {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && !line.contains(": "),
+            "event line must be compact JSON: {line}"
+        );
+        let positions = [
+            line.find("\"schema_version\":1").expect("schema_version"),
+            line.find("\"sandbox_id\":\"default\"").expect("sandbox_id"),
+            line.find("\"kind\":").expect("kind"),
+            line.find("\"timestamp\":").expect("timestamp"),
+            line.find("\"duration_ms\":").expect("duration_ms"),
+            line.find("\"detail\":").expect("detail"),
+        ];
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "event keys out of order: {line}"
+        );
+        let event = parse_json(line);
+        assert_eq!(event["schema_version"], 1);
+        assert_eq!(event["sandbox_id"], "default");
+        assert_eq!(event["kind"], *expected_kind);
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert_iso8601_utc_millis(timestamp);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn up_status_down_prune_lifecycle_uses_mock_runtime_and_records_events() {
+    let workspace = TempWorkspace::new("ether-cli-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\ninit_buckets = [\"smoke-bucket\"]\ninit_tables = [\"smoke-table\"]\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&up_raw);
+    let up = parse_json(&up_raw);
+    assert_eq!(up["ok"], true);
+    assert_eq!(up["command"], "up");
+    assert_eq!(up["sandbox_id"], "ether");
+    assert_eq!(up["timestamp"], serde_json::Value::Null);
+    assert_eq!(up["error"], serde_json::Value::Null);
+    let data = &up["data"];
+    assert_eq!(data["status"], "RUNNING");
+    assert_eq!(data["manifest_source"], "file");
+    assert_eq!(data["container_name"], "ether-sandbox-ether-ministack");
+    assert_eq!(data["network_name"], "ether-net-ether");
+    assert_eq!(data["endpoint_url"], format!("http://localhost:{port}"));
+    assert_eq!(data["seeded_buckets"], serde_json::json!(["smoke-bucket"]));
+    assert_eq!(data["seeded_tables"], serde_json::json!(["smoke-table"]));
+    assert_eq!(
+        data["env"]["AWS_ENDPOINT_URL"],
+        format!("http://localhost:{port}")
+    );
+    assert_eq!(data["env"]["AWS_ACCESS_KEY_ID"], "ether-local");
+    assert_eq!(data["env"]["AWS_SECRET_ACCESS_KEY"], "ether-local");
+    let env_position = up_raw.find("\"env\":").expect("env key present");
+    let env_slice = &up_raw[env_position..];
+    let mut cursor = 0usize;
+    for key in [
+        "AWS_ENDPOINT_URL",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "ETHER_SANDBOX_ID",
+    ] {
+        let needle = format!("\"{key}\":");
+        let position = env_slice[cursor..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing env key {key} in {env_slice:?}"));
+        cursor += position + needle.len();
+    }
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    assert!(checkpoint_path.exists());
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["id"], "ether");
+    assert_eq!(checkpoint["state"], "RUNNING");
+
+    let events_path = workspace.path().join(".ether/sandboxes/ether.events.jsonl");
+    let event_lines: Vec<String> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let event_values: Vec<serde_json::Value> = event_lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    let kinds: Vec<&str> = event_values
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind string"))
+        .collect();
+    for expected in [
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected}: {kinds:?}");
+    }
+    for line in &event_lines {
+        let positions = [
+            line.find("\"schema_version\":1").expect("schema_version"),
+            line.find("\"sandbox_id\":\"ether\"").expect("sandbox_id"),
+            line.find("\"kind\":").expect("kind"),
+            line.find("\"timestamp\":").expect("timestamp"),
+            line.find("\"duration_ms\":").expect("duration_ms"),
+            line.find("\"detail\":").expect("detail"),
+        ];
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "event keys out of order: {line}"
+        );
+    }
+    for event in &event_values {
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert_eq!(timestamp.len(), 24, "timestamp: {timestamp}");
+        assert_eq!(timestamp.as_bytes()[10], b'T', "timestamp: {timestamp}");
+        assert!(timestamp.ends_with('Z'), "timestamp: {timestamp}");
+    }
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["status"], "RUNNING");
+    assert_eq!(status["data"]["sandbox_id"], "ether");
+    assert_eq!(status["data"]["health"], "ok");
+    assert_eq!(status["data"]["container_running"], true);
+    assert_eq!(
+        status["data"]["ports"],
+        serde_json::json!([{"container_port": 4566, "host_port": port}])
+    );
+    assert!(status["data"]["uptime_seconds"].as_u64().is_some());
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(
+        down["data"]["container_name"],
+        "ether-sandbox-ether-ministack"
+    );
+    assert_eq!(down["data"]["network_name"], "ether-net-ether");
+
+    let stopped_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let stopped = parse_json(&stopped_raw);
+    assert_eq!(stopped["data"]["status"], "STOPPED");
+    assert_eq!(stopped["data"]["health"], "stopped");
+    assert_eq!(stopped["data"]["container_running"], false);
+
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["state"], "STOPPED");
+    let latest_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert_eq!(
+        latest_events.last().expect("last event")["kind"],
+        "SANDBOX_STOPPED"
+    );
+
+    let _ = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(prune["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    assert_eq!(
+        prune["data"]["removed_networks"],
+        serde_json::json!(["ether-net-ether"])
+    );
+    assert!(!checkpoint_path.exists());
+    let final_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(final_events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_PRUNED"));
+}
+
+#[test]
+fn up_json_reports_runtime_error_when_no_runtime_detected() {
+    let workspace = TempWorkspace::new("ether-cli-up-no-runtime");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let output = ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &[("ETHER_CONTAINER_SOCKET", missing_string.as_str())],
+        &["DOCKER_HOST"],
+    );
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    assert_envelope_key_order(&raw);
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "runtime");
+}
+
+#[test]
+fn status_and_prune_json_work_without_runtime_and_reconcile_checkpoints() {
+    let workspace = TempWorkspace::new("ether-cli-no-runtime");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["status"], "STOPPED");
+    assert_eq!(status["data"]["health"], "stopped");
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    assert!(!checkpoint_path.exists());
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert!(checkpoint_path.exists());
+    let events_path = workspace.path().join(".ether/sandboxes/ether.events.jsonl");
+    let events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_STOPPED"));
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    assert_eq!(prune["data"]["removed_networks"], serde_json::json!([]));
+    assert!(!checkpoint_path.exists());
+    let final_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(final_events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_PRUNED"));
+}
+
+#[test]
+fn doctor_json_reports_unavailable_socket_remediation_hints() {
+    let missing = unique_temp_path("ether-cli-doctor-hints").join("podman.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+
+    let json_raw = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let report = parse_json(&json_raw);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["status"], "unavailable");
+    let warnings = report["data"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("sudo usermod -aG docker \"$USER\" && newgrp docker")));
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("systemctl --user enable --now podman.socket")));
+
+    let human = stdout(ether_with_env(&["doctor"], &env, &["DOCKER_HOST"]));
+    assert!(human.contains("sudo usermod -aG docker \"$USER\" && newgrp docker"));
+    assert!(human.contains("systemctl --user enable --now podman.socket"));
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reconciles_externally_killed_container_with_mock_runtime() {
+    let workspace = TempWorkspace::new("ether-cli-killed-container");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let _ = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    state.lock().expect("state mutex").alive = false;
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["status"], "STOPPED");
+    assert_eq!(status["data"]["container_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["container_state"], "missing");
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["state"], "STOPPED");
+    assert_eq!(checkpoint["container_id"], serde_json::Value::Null);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert!(prune["data"]["removed_sandboxes"]
+        .as_array()
+        .expect("removed sandboxes")
+        .iter()
+        .any(|value| value == "ether"));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_port_conflict_error_code() {
+    let workspace = TempWorkspace::new("ether-cli-port-conflict");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (_port, _state) = mock_support::spawn_mock_server_with_port_conflict(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = 4566\n",
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "port_conflict");
+    let message = value["error"]["message"]
+        .as_str()
+        .expect("error message string");
+    assert!(message.contains("4566"), "{message}");
+    assert!(message.contains("[cloud.ministack].port"), "{message}");
+    assert!(!workspace
+        .path()
+        .join(".ether/sandboxes/ether.json")
+        .exists());
+}
+
+#[cfg(unix)]
+fn permission_denied_socket(
+    workspace: &TempWorkspace,
+) -> Option<(PathBuf, std::os::unix::net::UnixListener)> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let socket_path = workspace.path().join("docker.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o000))
+        .expect("chmod permission denied socket");
+    if UnixStream::connect(&socket_path).is_ok() {
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        return None;
+    }
+    Some((socket_path, listener))
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_json_reports_permission_denied_socket_with_remediation_hint() {
+    let workspace = TempWorkspace::new("ether-cli-doctor-permission");
+    let Some((socket_path, _listener)) = permission_denied_socket(&workspace) else {
+        return;
+    };
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_with_env(
+        &["doctor", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let report = parse_json(&raw);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data"]["status"], "unavailable");
+    let warnings = report["data"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("container socket permission denied")));
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or_default()
+        .contains("sudo usermod -aG docker \"$USER\" && newgrp docker")));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_socket_permission_denied_code() {
+    let workspace = TempWorkspace::new("ether-cli-up-permission");
+    let Some((socket_path, _listener)) = permission_denied_socket(&workspace) else {
+        return;
+    };
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "socket_permission_denied");
+}

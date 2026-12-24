@@ -1,0 +1,233 @@
+#![deny(unused_must_use)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve repository root")
+}
+
+fn read_repo_file(path: &str) -> String {
+    fs::read_to_string(repo_root().join(path))
+        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
+}
+
+#[test]
+fn repository_ci_and_codeloop_config_enforce_quality_gates() {
+    let config = read_repo_file(".codeloop/config.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&config).expect("valid .codeloop/config.json");
+    let gates = parsed["verification"]["gates"]
+        .as_array()
+        .expect("verification gates array");
+    let commands: Vec<&str> = gates
+        .iter()
+        .map(|gate| gate["command"].as_str().expect("gate command"))
+        .collect();
+    for required in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test --workspace",
+        "bash scripts/smoke-cli.sh oss",
+        "bash scripts/smoke-cli.sh pro",
+    ] {
+        assert!(
+            commands.contains(&required),
+            "missing required quality gate: {required}"
+        );
+    }
+
+    let legacy_path = repo_root().join(".agyloop.json");
+    let metadata = fs::symlink_metadata(&legacy_path).expect("legacy config exists");
+    assert!(
+        metadata.file_type().is_symlink(),
+        ".agyloop.json must be a symlink"
+    );
+    let legacy = read_repo_file(".agyloop.json");
+    assert_eq!(
+        legacy, config,
+        ".agyloop.json must match .codeloop/config.json"
+    );
+
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for token in [
+        "rhysd/actionlint@v1.7.12",
+        "ajxcodes/auto-tag",
+        "package-json: 'false'",
+        "create-release: 'true'",
+        "$MAJOR_TAG",
+        "${MAJOR_TAG}.x",
+        "latest",
+        "'phase/**'",
+        "'feature/**'",
+        "scripts/smoke-cli.sh",
+        "CLI Smoke",
+    ] {
+        assert!(ci.contains(token), "ci.yml must contain {token:?}");
+    }
+
+    let critique = read_repo_file(".github/workflows/critique.yml");
+    for token in [
+        "ajxcodes/critique",
+        "standards_path: '.github/critique.md'",
+        "update_pr_description",
+        "post_inline_comments",
+        "post_summary_comment",
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+    ] {
+        assert!(
+            critique.contains(token),
+            "critique.yml must contain {token:?}"
+        );
+    }
+}
+
+#[test]
+fn repository_ci_runs_container_smoke() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("container-smoke"),
+        "ci.yml must define container-smoke"
+    );
+    assert!(
+        ci.contains("scripts/smoke-container.sh"),
+        "ci.yml must invoke scripts/smoke-container.sh"
+    );
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    assert!(
+        tag_section.contains("container-smoke"),
+        "tag.needs must list container-smoke: {tag_section}"
+    );
+
+    let script = read_repo_file("scripts/smoke-container.sh");
+    assert!(script.contains("ETHER_REQUIRE_DOCKER"));
+    assert!(script.contains("prune --all"));
+}
+
+#[test]
+fn openssl_guard_covers_oss_and_pro_feature_sets() {
+    let script = read_repo_file("scripts/check-no-openssl.sh");
+    assert!(
+        script.contains("for feature in oss pro"),
+        "check-no-openssl.sh must loop over both feature sets: {script}"
+    );
+    assert!(
+        script.contains("--no-default-features --features"),
+        "check-no-openssl.sh must resolve each feature set explicitly: {script}"
+    );
+}
+
+#[test]
+fn e2e_container_smoke_covers_s3_roundtrip_and_event_sequence() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "s3-smoke.py",
+        "AWS_ENDPOINT_URL",
+        ".ether/sandboxes/default.events.jsonl",
+        "prune --all",
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+        "SANDBOX_STOPPED",
+        "SANDBOX_PRUNED",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/s3-smoke.py").is_file(),
+        "scripts/s3-smoke.py must exist"
+    );
+    let s3_smoke = read_repo_file("scripts/s3-smoke.py");
+    for token in ["SigV4", "HMAC", "SHA-256", "PUT", "GET"] {
+        assert!(
+            s3_smoke.contains(token),
+            "scripts/s3-smoke.py must contain {token:?}"
+        );
+    }
+}
+
+#[test]
+fn release_version_and_v0_1_0_tag_contract() {
+    let cargo = read_repo_file("Cargo.toml");
+    let workspace_package = cargo
+        .split_once("[workspace.package]")
+        .map(|(_, section)| section)
+        .expect("Cargo.toml must define [workspace.package]");
+    let workspace_package = workspace_package
+        .split_once("\n[")
+        .map(|(section, _)| section)
+        .unwrap_or(workspace_package);
+    assert!(
+        workspace_package
+            .lines()
+            .any(|line| line.trim() == "version = \"0.1.0\""),
+        "workspace package version must be 0.1.0: {workspace_package}"
+    );
+
+    for manifest_path in [
+        "crates/ether-core/Cargo.toml",
+        "crates/ether-cli/Cargo.toml",
+    ] {
+        let manifest = read_repo_file(manifest_path);
+        assert!(
+            manifest.contains("version.workspace = true"),
+            "{manifest_path} must inherit the workspace version"
+        );
+    }
+
+    let lock = read_repo_file("Cargo.lock");
+    for crate_name in ["ether-cli", "ether-core"] {
+        let expected = format!("name = \"{crate_name}\"\nversion = \"0.1.0\"");
+        assert!(
+            lock.contains(&expected),
+            "Cargo.lock must pin {crate_name} to 0.1.0"
+        );
+    }
+
+    let phase: serde_json::Value =
+        serde_json::from_str(&read_repo_file(".codeloop/phases/phase-1.json"))
+            .expect("valid .codeloop/phases/phase-1.json");
+    assert_eq!(phase["collectorBranch"], "phase/1-core-scaffold");
+    assert_eq!(phase["baseBranch"], "main");
+    assert_eq!(phase["release"]["targetVersion"], "0.1.0");
+    assert_eq!(phase["release"]["tagPrefix"], "v");
+    assert_eq!(phase["release"]["tagPolicy"], "required");
+
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    for token in [
+        "needs: [lint, test, smoke, container-smoke]",
+        "github.ref == 'refs/heads/main'",
+        "ajxcodes/auto-tag",
+        "create-release: 'true'",
+        "package-json: 'false'",
+    ] {
+        assert!(
+            tag_section.contains(token),
+            "tag job must contain {token:?}: {tag_section}"
+        );
+    }
+    for job in ["lint", "test", "smoke", "container-smoke"] {
+        assert!(
+            tag_section.contains(job),
+            "tag.needs must include {job}: {tag_section}"
+        );
+    }
+}

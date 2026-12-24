@@ -10,3 +10,7 @@
 .agyloop/phases/
 .agyloop/*.bak
 .worktrees/
+
+# Rust build artifacts and editor backups
+/target/
+**/*.rs.bk
