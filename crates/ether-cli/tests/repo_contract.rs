@@ -125,3 +125,109 @@ fn openssl_guard_covers_oss_and_pro_feature_sets() {
         "check-no-openssl.sh must resolve each feature set explicitly: {script}"
     );
 }
+
+#[test]
+fn e2e_container_smoke_covers_s3_roundtrip_and_event_sequence() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "s3-smoke.py",
+        "AWS_ENDPOINT_URL",
+        ".ether/sandboxes/default.events.jsonl",
+        "prune --all",
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+        "SANDBOX_STOPPED",
+        "SANDBOX_PRUNED",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/s3-smoke.py").is_file(),
+        "scripts/s3-smoke.py must exist"
+    );
+    let s3_smoke = read_repo_file("scripts/s3-smoke.py");
+    for token in ["SigV4", "HMAC", "SHA-256", "PUT", "GET"] {
+        assert!(
+            s3_smoke.contains(token),
+            "scripts/s3-smoke.py must contain {token:?}"
+        );
+    }
+}
+
+#[test]
+fn release_version_and_v0_1_0_tag_contract() {
+    let cargo = read_repo_file("Cargo.toml");
+    let workspace_package = cargo
+        .split_once("[workspace.package]")
+        .map(|(_, section)| section)
+        .expect("Cargo.toml must define [workspace.package]");
+    let workspace_package = workspace_package
+        .split_once("\n[")
+        .map(|(section, _)| section)
+        .unwrap_or(workspace_package);
+    assert!(
+        workspace_package
+            .lines()
+            .any(|line| line.trim() == "version = \"0.1.0\""),
+        "workspace package version must be 0.1.0: {workspace_package}"
+    );
+
+    for manifest_path in [
+        "crates/ether-core/Cargo.toml",
+        "crates/ether-cli/Cargo.toml",
+    ] {
+        let manifest = read_repo_file(manifest_path);
+        assert!(
+            manifest.contains("version.workspace = true"),
+            "{manifest_path} must inherit the workspace version"
+        );
+    }
+
+    let lock = read_repo_file("Cargo.lock");
+    for crate_name in ["ether-cli", "ether-core"] {
+        let expected = format!("name = \"{crate_name}\"\nversion = \"0.1.0\"");
+        assert!(
+            lock.contains(&expected),
+            "Cargo.lock must pin {crate_name} to 0.1.0"
+        );
+    }
+
+    let phase: serde_json::Value =
+        serde_json::from_str(&read_repo_file(".codeloop/phases/phase-1.json"))
+            .expect("valid .codeloop/phases/phase-1.json");
+    assert_eq!(phase["collectorBranch"], "phase/1-core-scaffold");
+    assert_eq!(phase["baseBranch"], "main");
+    assert_eq!(phase["release"]["targetVersion"], "0.1.0");
+    assert_eq!(phase["release"]["tagPrefix"], "v");
+    assert_eq!(phase["release"]["tagPolicy"], "required");
+
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    for token in [
+        "needs: [lint, test, smoke, container-smoke]",
+        "github.ref == 'refs/heads/main'",
+        "ajxcodes/auto-tag",
+        "create-release: 'true'",
+        "package-json: 'false'",
+    ] {
+        assert!(
+            tag_section.contains(token),
+            "tag job must contain {token:?}: {tag_section}"
+        );
+    }
+    for job in ["lint", "test", "smoke", "container-smoke"] {
+        assert!(
+            tag_section.contains(job),
+            "tag.needs must include {job}: {tag_section}"
+        );
+    }
+}

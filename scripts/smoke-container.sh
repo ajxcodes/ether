@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 if [ ! -S /var/run/docker.sock ]; then
   if [ "${ETHER_REQUIRE_DOCKER:-0}" = "1" ]; then
     echo "docker socket /var/run/docker.sock is required (ETHER_REQUIRE_DOCKER=1)" >&2
@@ -10,8 +12,8 @@ if [ ! -S /var/run/docker.sock ]; then
   exit 0
 fi
 
-cargo build --workspace
-BIN="$(pwd)/target/debug/ether"
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --workspace
+BIN="$REPO_ROOT/target/debug/ether"
 SANDBOX="$(mktemp -d)"
 
 cleanup() {
@@ -61,6 +63,38 @@ run_capture() {
 cd "$SANDBOX"
 unset DOCKER_HOST
 
+echo "==> init"
+run_capture init init.json "$BIN" init --json
+python3 - init.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "init", resp
+assert resp["data"]["manifest"] == ".ether.toml", resp["data"]
+PY
+python3 - .ether.toml <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+assert "[sandbox]" in text and 'name = "ether"' in text, text
+lines = text.splitlines(keepends=True)
+in_sandbox = False
+rewritten = False
+for index, line in enumerate(lines):
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        in_sandbox = stripped == "[sandbox]"
+        continue
+    if in_sandbox and not rewritten and re.match(r'^name\s*=\s*"ether"\s*$', stripped):
+        newline = "\n" if line.endswith("\n") else ""
+        lines[index] = 'name = "default"' + newline
+        rewritten = True
+assert rewritten, "generated manifest did not contain [sandbox].name = \"ether\""
+open(path, "w", encoding="utf-8").write("".join(lines))
+PY
+
 echo "==> doctor"
 run_capture doctor doctor.json "$BIN" doctor --json
 python3 - doctor.json <<'PY'
@@ -78,15 +112,6 @@ assert resp["data"]["engine"] in {
 }, resp["data"]
 PY
 
-echo "==> init"
-run_capture init init.json "$BIN" init --json
-python3 - init.json <<'PY'
-import json, sys
-
-resp = json.load(open(sys.argv[1], encoding="utf-8"))
-assert resp["ok"] is True and resp["command"] == "init", resp
-PY
-
 echo "==> up"
 run_capture up up.json timeout 180 "$BIN" up --json
 python3 - up.json <<'PY'
@@ -94,9 +119,24 @@ import json, sys
 
 resp = json.load(open(sys.argv[1], encoding="utf-8"))
 assert resp["ok"] is True and resp["command"] == "up", resp
+assert resp["sandbox_id"] == "default", resp
 assert resp["data"]["status"] == "RUNNING", resp["data"]
+assert resp["data"]["manifest_source"] == "file", resp["data"]
 assert resp["data"]["env"]["AWS_ENDPOINT_URL"].startswith("http://localhost:"), resp["data"]
+for key in [
+    "AWS_ENDPOINT_URL",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "ETHER_SANDBOX_ID",
+]:
+    assert key in resp["data"]["env"], key
+assert resp["data"]["env"]["ETHER_SANDBOX_ID"] == "default", resp["data"]["env"]
 PY
+
+echo "==> s3 round trip"
+run_capture s3 s3.txt python3 "$REPO_ROOT/scripts/s3-smoke.py" up.json "ether-e2e-bucket" "e2e/object.txt" "ether-e2e-payload"
 
 echo "==> status"
 run_capture status status.json "$BIN" status --json
@@ -106,6 +146,7 @@ import json, sys
 resp = json.load(open(sys.argv[1], encoding="utf-8"))
 assert resp["ok"] is True and resp["command"] == "status", resp
 assert resp["data"]["status"] == "RUNNING", resp["data"]
+assert resp["data"]["sandbox_id"] == "default", resp["data"]
 PY
 
 echo "==> down"
@@ -116,6 +157,7 @@ import json, sys
 resp = json.load(open(sys.argv[1], encoding="utf-8"))
 assert resp["ok"] is True and resp["command"] == "down", resp
 assert resp["data"]["status"] == "STOPPED", resp["data"]
+assert resp["data"]["sandbox_id"] == "default", resp["data"]
 PY
 
 echo "==> prune"
@@ -125,6 +167,45 @@ import json, sys
 
 resp = json.load(open(sys.argv[1], encoding="utf-8"))
 assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "default" in resp["data"]["removed_sandboxes"], resp["data"]
+PY
+
+python3 - "$SANDBOX/.ether/sandboxes/default.events.jsonl" "$SANDBOX/.ether/sandboxes/default.json" <<'PY'
+import json
+import re
+import sys
+
+events_path, checkpoint_path = sys.argv[1], sys.argv[2]
+lines = open(events_path, encoding="utf-8").read().splitlines()
+expected_kinds = [
+    "SANDBOX_INITIALIZED",
+    "IMAGE_VERIFIED",
+    "CONTAINER_STARTED",
+    "HEALTHCHECK_PASSED",
+    "SEED_COMPLETED",
+    "SANDBOX_STOPPED",
+    "SANDBOX_PRUNED",
+]
+assert len(lines) == len(expected_kinds), lines
+events = [json.loads(line) for line in lines]
+assert [event["kind"] for event in events] == expected_kinds, events
+for event in events:
+    assert list(event.keys()) == [
+        "schema_version",
+        "sandbox_id",
+        "kind",
+        "timestamp",
+        "duration_ms",
+        "detail",
+    ], list(event.keys())
+    assert event["schema_version"] == 1, event
+    assert event["sandbox_id"] == "default", event
+    assert re.match(
+        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", event["timestamp"]
+    ), event
+import os
+
+assert not os.path.exists(checkpoint_path), checkpoint_path
 PY
 
 echo "Container smoke passed"
