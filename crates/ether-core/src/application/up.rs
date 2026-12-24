@@ -1,75 +1,390 @@
-use crate::domain::{
-    EtherError, LifecycleEvent, LifecycleEventKind, Manifest, SandboxId, SandboxRecord,
-};
-use crate::ports::{ContainerRuntime, EventSink, SandboxStateRepository};
+use std::collections::BTreeMap;
 
-pub struct UpUseCase<'a, R, S, E> {
-    runtime: &'a mut R,
-    repository: &'a mut S,
-    events: &'a mut E,
+use crate::domain::{
+    format_iso8601_utc, managed_labels, ministack_container_name, ministack_endpoint_url,
+    sandbox_network_name, ContainerSpec, EtherError, EtherManifest, LifecycleEvent,
+    LifecycleEventKind, PortBinding, SandboxId, SandboxRecord, SandboxState,
+};
+use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
+
+const MINISTACK_CONTAINER_PORT: u16 = 4566;
+
+pub struct UpUseCase<'a> {
+    runtime: &'a dyn ContainerRuntime,
+    repository: &'a mut dyn SandboxStateRepository,
+    events: &'a mut dyn EventSink,
+    clock: &'a dyn Clock,
+    cloud: &'a dyn CloudProvisioner,
 }
 
-impl<'a, R, S, E> UpUseCase<'a, R, S, E>
-where
-    R: ContainerRuntime,
-    S: SandboxStateRepository,
-    E: EventSink,
-{
-    pub fn new(runtime: &'a mut R, repository: &'a mut S, events: &'a mut E) -> Self {
+impl<'a> UpUseCase<'a> {
+    pub fn new(
+        runtime: &'a dyn ContainerRuntime,
+        repository: &'a mut dyn SandboxStateRepository,
+        events: &'a mut dyn EventSink,
+        clock: &'a dyn Clock,
+        cloud: &'a dyn CloudProvisioner,
+    ) -> Self {
         Self {
             runtime,
             repository,
             events,
+            clock,
+            cloud,
         }
     }
 
-    pub fn execute(&mut self, manifest: &Manifest) -> Result<SandboxRecord, EtherError> {
-        let requested_id = SandboxId::new(manifest.name())?;
-        self.events.emit(&LifecycleEvent::new(
-            requested_id,
-            LifecycleEventKind::UpRequested,
-        ))?;
+    pub async fn execute(&mut self, manifest: &EtherManifest) -> Result<SandboxRecord, EtherError> {
+        if !manifest.ministack().enabled() {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].enabled must be true for ether up".to_string(),
+            ));
+        }
 
-        let record = self.runtime.up(manifest)?;
+        let id = SandboxId::new(manifest.sandbox().name())?;
+        let start_ms = self.clock.now_unix_millis();
+        let container_name = ministack_container_name(&id);
+        let network_name = sandbox_network_name(&id);
+        let port = manifest.ministack().port();
+        let endpoint = ministack_endpoint_url(port);
+        let image = manifest.ministack().image();
+
+        self.emit_event(
+            &id,
+            LifecycleEventKind::SandboxInitialized,
+            start_ms,
+            Some(0),
+            None,
+        )?;
+
+        if let Err(error) = self.runtime.ensure_image(image).await {
+            return Err(self.fail_event(&id, start_ms, error));
+        }
+        self.emit_event(
+            &id,
+            LifecycleEventKind::ImageVerified,
+            self.clock.now_unix_millis(),
+            Some(elapsed_ms(self.clock, start_ms)),
+            None,
+        )?;
+
+        let network_labels = managed_labels(&id, "network");
+        let network_id = match self
+            .runtime
+            .ensure_network(&network_name, &network_labels)
+            .await
+        {
+            Ok(network_id) => network_id,
+            Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+        };
+
+        let spec = match ContainerSpec::new(
+            container_name.clone(),
+            image.to_string(),
+            managed_labels(&id, "ministack"),
+            BTreeMap::new(),
+            Vec::new(),
+            Some(network_name.clone()),
+        ) {
+            Ok(spec) => spec.with_port_binding(PortBinding::new(MINISTACK_CONTAINER_PORT, port)),
+            Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+        };
+
+        let instance = match self.runtime.start_container(&spec).await {
+            Ok(instance) => instance,
+            Err(error) => {
+                let _ = self
+                    .runtime
+                    .stop_and_remove_container(&container_name)
+                    .await;
+                let _ = self.runtime.remove_network(&network_name).await;
+                return Err(self.fail_event(&id, start_ms, error));
+            }
+        };
+
+        self.emit_event(
+            &id,
+            LifecycleEventKind::ContainerStarted,
+            self.clock.now_unix_millis(),
+            Some(elapsed_ms(self.clock, start_ms)),
+            None,
+        )?;
+
+        let started_secs = self.clock.now_unix_secs();
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container(instance.id, container_name.clone())
+            .with_network(network_id.as_str().to_string(), network_name.clone())
+            .with_endpoint(endpoint.clone(), port)
+            .with_image(image.to_string())
+            .with_timestamps(Some(started_secs), Some(started_secs));
         self.repository.save(&record)?;
-        self.events.emit(&LifecycleEvent::new(
-            record.id.clone(),
-            LifecycleEventKind::UpCompleted,
-        ))?;
 
-        Ok(record)
+        let mut phase_error: Option<EtherError> = None;
+
+        if let Err(error) = self
+            .cloud
+            .wait_until_ready(&endpoint, manifest.sandbox().startup_timeout_ms())
+        {
+            phase_error = Some(error);
+        }
+        if phase_error.is_none() {
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::HealthcheckPassed,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                None,
+            ) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() {
+            for bucket in manifest.ministack().init_buckets() {
+                if let Err(error) = self.cloud.ensure_bucket(&endpoint, bucket) {
+                    phase_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if phase_error.is_none() {
+            for table in manifest.ministack().init_tables() {
+                if let Err(error) = self.cloud.ensure_table(&endpoint, table) {
+                    phase_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if phase_error.is_none() {
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::SeedCompleted,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                None,
+            ) {
+                phase_error = Some(error);
+            }
+        }
+
+        if let Some(error) = phase_error {
+            return Err(self
+                .fail_and_cleanup(&id, &container_name, &network_name, record, start_ms, error)
+                .await);
+        }
+
+        let now_secs = self.clock.now_unix_secs();
+        let final_record = record
+            .with_seeding(
+                manifest.ministack().init_buckets().to_vec(),
+                manifest.ministack().init_tables().to_vec(),
+            )
+            .with_timestamps(Some(started_secs), Some(now_secs));
+        self.repository.save(&final_record)?;
+        Ok(final_record)
     }
+
+    fn emit_event(
+        &mut self,
+        id: &SandboxId,
+        kind: LifecycleEventKind,
+        timestamp_ms: u64,
+        duration_ms: Option<u64>,
+        detail: Option<String>,
+    ) -> Result<(), EtherError> {
+        let mut event = LifecycleEvent::new(id.clone(), kind, format_iso8601_utc(timestamp_ms));
+        if let Some(duration_ms) = duration_ms {
+            event = event.with_duration_ms(duration_ms);
+        }
+        if let Some(detail) = detail {
+            event = event.with_detail(detail);
+        }
+        self.events.emit(&event)
+    }
+
+    fn fail_event(&mut self, id: &SandboxId, start_ms: u64, error: EtherError) -> EtherError {
+        let now_ms = self.clock.now_unix_millis();
+        let _ = self.emit_event(
+            id,
+            LifecycleEventKind::SandboxError,
+            now_ms,
+            Some(now_ms.saturating_sub(start_ms)),
+            Some(error.to_string()),
+        );
+        error
+    }
+
+    async fn fail_and_cleanup(
+        &mut self,
+        id: &SandboxId,
+        container_name: &str,
+        network_name: &str,
+        mut record: SandboxRecord,
+        start_ms: u64,
+        error: EtherError,
+    ) -> EtherError {
+        let failure = self.fail_event(id, start_ms, error);
+        let _ = self.runtime.stop_and_remove_container(container_name).await;
+        let _ = self.runtime.remove_network(network_name).await;
+        record.state = SandboxState::Failed;
+        record.updated_at_unix_secs = Some(self.clock.now_unix_secs());
+        let _ = self.repository.save(&record);
+        failure
+    }
+}
+
+fn elapsed_ms(clock: &dyn Clock, start_ms: u64) -> u64 {
+    clock.now_unix_millis().saturating_sub(start_ms)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::test_support::{
-        CallLog, RecordingEventSink, RecordingRepository, RecordingRuntime,
+        CallLog, FixedClock, RecordingCloudProvisioner, RecordingEventSink, RecordingRepository,
+        RecordingRuntime,
     };
+    use crate::domain::{CloudConfig, MiniStackConfig, SandboxConfig, ServicesConfig};
+
+    fn test_manifest(init_buckets: Vec<String>, init_tables: Vec<String>) -> EtherManifest {
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox config"),
+            CloudConfig::new(
+                MiniStackConfig::new(
+                    true,
+                    "ministackorg/ministack:latest",
+                    4566,
+                    vec!["s3".to_string(), "dynamodb".to_string()],
+                    init_buckets,
+                    init_tables,
+                )
+                .expect("ministack config"),
+            ),
+            ServicesConfig::new(None, None),
+            None,
+        )
+    }
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(future)
+    }
 
     #[test]
-    fn up_orchestrates_request_runtime_persistence_completion_in_order() {
+    fn up_orchestrates_image_network_container_health_seed_and_events() {
         let calls = CallLog::new();
-        let mut runtime = RecordingRuntime::new(calls.clone());
+        let runtime = RecordingRuntime::new(calls.clone());
         let mut repository = RecordingRepository::new(calls.clone());
         let mut events = RecordingEventSink::new(calls.clone());
-        let manifest =
-            Manifest::new("sbx-1", "ghcr.io/example/demo:1", None).expect("valid manifest");
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = test_manifest(
+            vec!["sbx-bucket".to_string()],
+            vec!["sbx-table".to_string()],
+        );
 
-        let record = UpUseCase::new(&mut runtime, &mut repository, &mut events)
-            .execute(&manifest)
-            .expect("up succeeds");
+        let record = run_async(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
 
-        assert_eq!(record.state, crate::domain::SandboxState::Running);
         assert_eq!(
             calls.snapshot(),
             vec![
-                "events.emit:up_requested",
-                "runtime.up",
-                "repo.save",
-                "events.emit:up_completed",
+                "events.emit:SANDBOX_INITIALIZED".to_string(),
+                "runtime.ensure_image:ministackorg/ministack:latest".to_string(),
+                "events.emit:IMAGE_VERIFIED".to_string(),
+                "runtime.ensure_network:ether-net-sbx-1".to_string(),
+                "runtime.start_container:ether-sandbox-sbx-1-ministack".to_string(),
+                "events.emit:CONTAINER_STARTED".to_string(),
+                "repo.save".to_string(),
+                "cloud.wait_until_ready:http://localhost:4566".to_string(),
+                "events.emit:HEALTHCHECK_PASSED".to_string(),
+                "cloud.ensure_bucket:sbx-bucket".to_string(),
+                "cloud.ensure_table:sbx-table".to_string(),
+                "events.emit:SEED_COMPLETED".to_string(),
+                "repo.save".to_string(),
             ]
+        );
+
+        let spec = runtime.captured_spec().expect("captured container spec");
+        assert_eq!(spec.network.as_deref(), Some("ether-net-sbx-1"));
+        assert_eq!(spec.ports, vec![PortBinding::new(4566, 4566)]);
+        assert_eq!(
+            spec.labels.get("ether.managed").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            spec.labels.get("ether.sandbox").map(String::as_str),
+            Some("sbx-1")
+        );
+        assert_eq!(
+            spec.labels.get("ether.role").map(String::as_str),
+            Some("ministack")
+        );
+        let network_labels = runtime
+            .captured_network_labels()
+            .expect("captured network labels");
+        assert_eq!(
+            network_labels.get("ether.role").map(String::as_str),
+            Some("network")
+        );
+
+        assert_eq!(record.state, SandboxState::Running);
+        assert_eq!(
+            record.endpoint_url.as_deref(),
+            Some("http://localhost:4566")
+        );
+        assert_eq!(record.seeded_buckets, vec!["sbx-bucket".to_string()]);
+        assert_eq!(record.seeded_tables, vec!["sbx-table".to_string()]);
+    }
+
+    #[test]
+    fn up_emits_error_event_and_cleans_up_resources_when_seed_fails() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone()).with_failing_bucket("sbx-bucket");
+        let manifest = test_manifest(vec!["sbx-bucket".to_string()], Vec::new());
+
+        let result = run_async(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(result.is_err());
+
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        assert!(
+            last.detail
+                .as_deref()
+                .is_some_and(|detail| !detail.is_empty()),
+            "error event must carry detail"
+        );
+        let recorded_calls = calls.snapshot();
+        assert!(
+            recorded_calls
+                .iter()
+                .any(|call| call == "events.emit:SANDBOX_ERROR"),
+            "{recorded_calls:?}"
+        );
+        assert!(
+            recorded_calls
+                .iter()
+                .any(|call| call
+                    == "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack"),
+            "{recorded_calls:?}"
+        );
+        assert!(
+            recorded_calls
+                .iter()
+                .any(|call| call == "runtime.remove_network:ether-net-sbx-1"),
+            "{recorded_calls:?}"
         );
     }
 }

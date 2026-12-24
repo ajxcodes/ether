@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::domain::{
     ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, LifecycleEvent,
-    LifecycleEventKind, Manifest, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus, SandboxId, SandboxRecord, SandboxState,
+    LifecycleEventKind, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    RuntimeStatus, SandboxId, SandboxRecord,
 };
-use crate::ports::{ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles};
+use crate::ports::{
+    Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct CallLog {
@@ -34,15 +36,18 @@ impl CallLog {
 pub struct RecordingRuntime {
     calls: CallLog,
     capabilities: RuntimeCapabilities,
-    up_record: SandboxRecord,
-    down_record: SandboxRecord,
-    prune_report: PruneReport,
     health: RuntimeHealthReport,
+    network_id: NetworkId,
+    inspect_status: Option<ContainerStatus>,
+    list_statuses: Vec<ContainerStatus>,
+    prune_report: PruneReport,
+    prune_network_ids: Vec<NetworkId>,
+    captured_spec: Arc<Mutex<Option<ContainerSpec>>>,
+    captured_network_labels: Arc<Mutex<Option<BTreeMap<String, String>>>>,
 }
 
 impl RecordingRuntime {
     pub fn new(calls: CallLog) -> Self {
-        let id = SandboxId::new("sbx-1").expect("valid default sandbox id");
         let health = RuntimeHealthReport::new(
             RuntimeStatus::Ok,
             "fake-runtime",
@@ -58,11 +63,49 @@ impl RecordingRuntime {
             calls,
             capabilities: RuntimeCapabilities::new("fake-runtime", Some("1.2.3".to_string()), true)
                 .expect("valid default capabilities"),
-            up_record: SandboxRecord::new(id.clone(), SandboxState::Running),
-            down_record: SandboxRecord::new(id.clone(), SandboxState::Stopped),
-            prune_report: PruneReport::new(vec![id]),
             health,
+            network_id: NetworkId::new("fake-network-id").expect("valid network id"),
+            inspect_status: None,
+            list_statuses: Vec::new(),
+            prune_report: PruneReport::new(Vec::new()),
+            prune_network_ids: Vec::new(),
+            captured_spec: Arc::new(Mutex::new(None)),
+            captured_network_labels: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_inspect(mut self, status: Option<ContainerStatus>) -> Self {
+        self.inspect_status = status;
+        self
+    }
+
+    pub fn with_list_containers(mut self, statuses: Vec<ContainerStatus>) -> Self {
+        self.list_statuses = statuses;
+        self
+    }
+
+    pub fn with_prune_report(mut self, report: PruneReport) -> Self {
+        self.prune_report = report;
+        self
+    }
+
+    pub fn with_prune_networks(mut self, networks: Vec<NetworkId>) -> Self {
+        self.prune_network_ids = networks;
+        self
+    }
+
+    pub fn captured_spec(&self) -> Option<ContainerSpec> {
+        self.captured_spec
+            .lock()
+            .expect("spec mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_network_labels(&self) -> Option<BTreeMap<String, String>> {
+        self.captured_network_labels
+            .lock()
+            .expect("network labels mutex poisoned")
+            .clone()
     }
 }
 
@@ -72,50 +115,38 @@ impl ContainerRuntime for RecordingRuntime {
         Ok(self.capabilities.clone())
     }
 
-    fn up(&mut self, manifest: &Manifest) -> Result<SandboxRecord, EtherError> {
-        self.calls.push("runtime.up");
-        if self.up_record.id.as_str() != manifest.name() {
-            let id = SandboxId::new(manifest.name())?;
-            return Ok(SandboxRecord::new(id, self.up_record.state));
-        }
-        Ok(self.up_record.clone())
-    }
-
-    fn down(&mut self, _id: &SandboxId) -> Result<SandboxRecord, EtherError> {
-        self.calls.push("runtime.down");
-        Ok(self.down_record.clone())
-    }
-
-    fn list(&self) -> Result<Vec<SandboxRecord>, EtherError> {
-        Ok(vec![self.up_record.clone()])
-    }
-
-    fn prune(&mut self) -> Result<PruneReport, EtherError> {
-        self.calls.push("runtime.prune");
-        Ok(self.prune_report.clone())
-    }
-
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
         self.calls.push("runtime.probe_health");
         Ok(self.health.clone())
     }
 
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
-        self.calls.push("runtime.ensure_image");
+        self.calls.push(format!("runtime.ensure_image:{image}"));
         Ok(ImageInfo::new(image, Some("fake-image-id".to_string())))
     }
 
     async fn ensure_network(
         &self,
-        _name: &str,
-        _labels: &std::collections::BTreeMap<String, String>,
+        name: &str,
+        labels: &BTreeMap<String, String>,
     ) -> Result<NetworkId, EtherError> {
-        self.calls.push("runtime.ensure_network");
-        NetworkId::new("fake-network-id")
+        self.calls.push(format!("runtime.ensure_network:{name}"));
+        *self
+            .captured_network_labels
+            .lock()
+            .expect("network labels mutex poisoned") = Some(labels.clone());
+        Ok(self.network_id.clone())
+    }
+
+    async fn remove_network(&self, name: &str) -> Result<(), EtherError> {
+        self.calls.push(format!("runtime.remove_network:{name}"));
+        Ok(())
     }
 
     async fn start_container(&self, spec: &ContainerSpec) -> Result<ContainerInstance, EtherError> {
-        self.calls.push("runtime.start_container");
+        self.calls
+            .push(format!("runtime.start_container:{}", spec.name));
+        *self.captured_spec.lock().expect("spec mutex poisoned") = Some(spec.clone());
         Ok(ContainerInstance::new(
             "fake-container-id",
             spec.name.clone(),
@@ -127,24 +158,35 @@ impl ContainerRuntime for RecordingRuntime {
         &self,
         name_or_id: &str,
     ) -> Result<Option<ContainerStatus>, EtherError> {
-        self.calls.push("runtime.inspect_container");
-        Ok(Some(ContainerStatus::new(
-            "fake-container-id",
-            name_or_id,
-            true,
-            "running",
-            None,
-        )))
+        self.calls
+            .push(format!("runtime.inspect_container:{name_or_id}"));
+        Ok(self.inspect_status.clone())
     }
 
-    async fn stop_and_remove_container(&self, _name_or_id: &str) -> Result<(), EtherError> {
-        self.calls.push("runtime.stop_and_remove_container");
+    async fn list_containers(&self) -> Result<Vec<ContainerStatus>, EtherError> {
+        self.calls.push("runtime.list_containers");
+        Ok(self.list_statuses.clone())
+    }
+
+    async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
+        self.calls
+            .push(format!("runtime.stop_and_remove_container:{name_or_id}"));
         Ok(())
     }
 
-    async fn prune_by_label(&self, _label_filter: &str) -> Result<PruneReport, EtherError> {
-        self.calls.push("runtime.prune_by_label");
+    async fn prune_by_label(&self, label_filter: &str) -> Result<PruneReport, EtherError> {
+        self.calls
+            .push(format!("runtime.prune_by_label:{label_filter}"));
         Ok(self.prune_report.clone())
+    }
+
+    async fn prune_networks_by_label(
+        &self,
+        label_filter: &str,
+    ) -> Result<Vec<NetworkId>, EtherError> {
+        self.calls
+            .push(format!("runtime.prune_networks_by_label:{label_filter}"));
+        Ok(self.prune_network_ids.clone())
     }
 }
 
@@ -192,23 +234,142 @@ impl SandboxStateRepository for RecordingRepository {
 
 pub struct RecordingEventSink {
     calls: CallLog,
+    events: Arc<Mutex<Vec<LifecycleEvent>>>,
 }
 
 impl RecordingEventSink {
     pub fn new(calls: CallLog) -> Self {
-        Self { calls }
+        Self {
+            calls,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn events(&self) -> Vec<LifecycleEvent> {
+        self.events.lock().expect("events mutex poisoned").clone()
     }
 }
 
 impl EventSink for RecordingEventSink {
     fn emit(&mut self, event: &LifecycleEvent) -> Result<(), EtherError> {
-        let call = if event.kind == LifecycleEventKind::Pruned {
-            format!("events.emit:pruned:{}", event.sandbox_id.as_str())
+        self.events
+            .lock()
+            .expect("events mutex poisoned")
+            .push(event.clone());
+        let call = if event.kind == LifecycleEventKind::SandboxPruned {
+            format!("events.emit:SANDBOX_PRUNED:{}", event.sandbox_id.as_str())
         } else {
             format!("events.emit:{}", event.kind.as_str())
         };
         self.calls.push(call);
         Ok(())
+    }
+}
+
+pub struct RecordingCloudProvisioner {
+    calls: CallLog,
+    healthy: bool,
+    ready_error: Option<String>,
+    failing_bucket: Option<String>,
+    failing_table: Option<String>,
+}
+
+impl RecordingCloudProvisioner {
+    pub fn new(calls: CallLog) -> Self {
+        Self {
+            calls,
+            healthy: true,
+            ready_error: None,
+            failing_bucket: None,
+            failing_table: None,
+        }
+    }
+
+    pub fn with_healthy(mut self, healthy: bool) -> Self {
+        self.healthy = healthy;
+        self
+    }
+
+    pub fn with_ready_error(mut self, error: impl Into<String>) -> Self {
+        self.ready_error = Some(error.into());
+        self
+    }
+
+    pub fn with_failing_bucket(mut self, bucket: impl Into<String>) -> Self {
+        self.failing_bucket = Some(bucket.into());
+        self
+    }
+
+    pub fn with_failing_table(mut self, table: impl Into<String>) -> Self {
+        self.failing_table = Some(table.into());
+        self
+    }
+}
+
+impl CloudProvisioner for RecordingCloudProvisioner {
+    fn probe_health(&self, endpoint_url: &str) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.probe_health:{endpoint_url}"));
+        Ok(self.healthy)
+    }
+
+    fn wait_until_ready(&self, endpoint_url: &str, _timeout_ms: u64) -> Result<(), EtherError> {
+        self.calls
+            .push(format!("cloud.wait_until_ready:{endpoint_url}"));
+        match &self.ready_error {
+            Some(error) => Err(EtherError::Runtime(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn ensure_bucket(&self, endpoint_url: &str, bucket: &str) -> Result<(), EtherError> {
+        self.calls.push(format!("cloud.ensure_bucket:{bucket}"));
+        let _ = endpoint_url;
+        if self.failing_bucket.as_deref() == Some(bucket) {
+            return Err(EtherError::Runtime(format!(
+                "bucket seeding failed: {bucket}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_table(&self, endpoint_url: &str, table: &str) -> Result<(), EtherError> {
+        self.calls.push(format!("cloud.ensure_table:{table}"));
+        let _ = endpoint_url;
+        if self.failing_table.as_deref() == Some(table) {
+            return Err(EtherError::Runtime(format!(
+                "table seeding failed: {table}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FixedClock {
+    millis: Arc<Mutex<u64>>,
+}
+
+impl FixedClock {
+    pub fn new(unix_millis: u64) -> Self {
+        Self {
+            millis: Arc::new(Mutex::new(unix_millis)),
+        }
+    }
+
+    pub fn advance_millis(&self, delta: u64) {
+        let mut guard = self.millis.lock().expect("clock mutex poisoned");
+        *guard += delta;
+    }
+
+    pub fn advance_secs(&self, delta: u64) {
+        self.advance_millis(delta * 1000);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now_unix_millis(&self) -> u64 {
+        *self.millis.lock().expect("clock mutex poisoned")
     }
 }
 

@@ -41,14 +41,40 @@ impl RuntimeCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortBinding {
+    pub container_port: u16,
+    pub host_port: u16,
+}
+
+impl PortBinding {
+    pub const fn new(container_port: u16, host_port: u16) -> Self {
+        Self {
+            container_port,
+            host_port,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneReport {
     pub removed: Vec<SandboxId>,
+    pub removed_networks: Vec<NetworkId>,
 }
 
 impl PruneReport {
     pub fn new(removed: Vec<SandboxId>) -> Self {
-        Self { removed }
+        Self {
+            removed,
+            removed_networks: Vec::new(),
+        }
+    }
+
+    pub fn from_parts(removed: Vec<SandboxId>, removed_networks: Vec<NetworkId>) -> Self {
+        Self {
+            removed,
+            removed_networks,
+        }
     }
 }
 
@@ -174,6 +200,7 @@ pub struct ContainerSpec {
     pub env: BTreeMap<String, String>,
     pub mounts: Vec<VolumeMount>,
     pub network: Option<String>,
+    pub ports: Vec<PortBinding>,
 }
 
 impl ContainerSpec {
@@ -204,7 +231,18 @@ impl ContainerSpec {
             env,
             mounts,
             network,
+            ports: Vec::new(),
         })
+    }
+
+    pub fn with_port_binding(mut self, binding: PortBinding) -> Self {
+        self.ports.push(binding);
+        self
+    }
+
+    pub fn with_network(mut self, network: impl Into<String>) -> Self {
+        self.network = Some(network.into());
+        self
     }
 }
 
@@ -232,6 +270,8 @@ pub struct ContainerStatus {
     pub running: bool,
     pub state: String,
     pub exit_code: Option<i32>,
+    pub started_at: Option<String>,
+    pub ports: Vec<PortBinding>,
 }
 
 impl ContainerStatus {
@@ -248,7 +288,15 @@ impl ContainerStatus {
             running,
             state: state.into(),
             exit_code,
+            started_at: None,
+            ports: Vec::new(),
         }
+    }
+
+    pub fn with_details(mut self, started_at: Option<String>, ports: Vec<PortBinding>) -> Self {
+        self.started_at = started_at;
+        self.ports = ports;
+        self
     }
 }
 

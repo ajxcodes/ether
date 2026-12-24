@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     name = "ether",
     version,
     about = "Ether sandbox lifecycle CLI",
-    after_help = "Phase 1 command surface: doctor, init, up, down, status, prune. Global flags --json and --worktree <ID> may appear before or after the subcommand."
+    after_help = "Sandbox lifecycle commands: doctor, init, up, down, status, prune. Global flags --json and --worktree <ID> may appear before or after the subcommand."
 )]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit deterministic JSON output")]
@@ -34,14 +34,21 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Bring up a sandbox (Phase 1 stub)
+    /// Start the sandbox MiniStack container, seed resources, and print env bindings
     Up,
-    /// Tear down a sandbox (Phase 1 stub)
+    /// Stop and remove the active sandbox container and bridge network
     Down,
-    /// Show sandbox status (Phase 1 stub)
+    /// Reconcile and report sandbox container state, health, ports, and uptime
     Status,
-    /// Remove stale sandboxes (Phase 1 stub)
-    Prune,
+    /// Reap managed and orphaned sandbox containers, networks, and checkpoints
+    Prune {
+        /// Remove all managed sandbox resources
+        #[arg(long)]
+        all: bool,
+        /// Remove resources for one sandbox id
+        #[arg(long, value_name = "ID")]
+        sandbox: Option<String>,
+    },
 }
 
 impl Command {
@@ -52,7 +59,7 @@ impl Command {
             Self::Up => "up",
             Self::Down => "down",
             Self::Status => "status",
-            Self::Prune => "prune",
+            Self::Prune { .. } => "prune",
         }
     }
 }

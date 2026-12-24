@@ -7,25 +7,32 @@ pub mod ports;
 
 pub use application::{
     DoctorDiagnosis, DoctorReport, DoctorUseCase, DownUseCase, InitOutcome, InitUseCase,
-    PruneUseCase, StatusUseCase, UpUseCase, ETHER_MANIFEST_TEMPLATE,
+    PruneScope, PruneUseCase, StatusUseCase, UpUseCase, ETHER_MANIFEST_TEMPLATE,
 };
 pub use contract::{EtherCliError, EtherCliResponse, SandboxEnvBindings};
 pub use domain::{
-    CloudConfig, ContainerInstance, ContainerSpec, ContainerStatus, EtherError, EtherManifest,
-    ImageInfo, LifecycleEvent, LifecycleEventKind, Manifest, MiniStackConfig, NetworkId,
-    PostgresConfig, PruneReport, RedisConfig, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus, SandboxConfig, SandboxId, SandboxRecord, SandboxState, ServicesConfig,
-    SinkConfig, VolumeMount,
+    format_iso8601_utc, managed_labels, ministack_container_name, ministack_endpoint_url,
+    sandbox_id_from_container_name, sandbox_network_name, CloudConfig, ContainerInstance,
+    ContainerSpec, ContainerStatus, EtherError, EtherManifest, ImageInfo, LifecycleEvent,
+    LifecycleEventKind, Manifest, MiniStackConfig, NetworkId, PortBinding, PostgresConfig,
+    PruneReport, RedisConfig, RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus,
+    SandboxConfig, SandboxId, SandboxRecord, SandboxState, SandboxStatusReport, ServicesConfig,
+    SinkConfig, VolumeMount, LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, MANAGED_LABEL,
 };
 pub use features::{build_edition, BuildEdition};
 #[cfg(unix)]
 pub use infrastructure::UnixSocketTransport;
 pub use infrastructure::{
-    detect_runtime_health, diagnose_runtime, DetectedRuntime, Endpoint, FileManifestLoader,
-    JsonlEventSink, RuntimeProvider, SocketContainerRuntime, SocketDetector, SocketTransport,
-    SystemEnvironment, SystemWorkspaceFiles, WslcRuntime, WslcVersion,
+    backoff_delays_until_timeout, detect_container_runtime, detect_runtime_health,
+    diagnose_runtime, next_backoff_ms, runtime_from_detected, sandbox_events_path,
+    sandbox_state_path, DetectedRuntime, Endpoint, FileManifestLoader, FileSandboxStateRepository,
+    HttpMinistackClient, JsonlEventSink, JsonlSandboxEventSink, RuntimeProvider,
+    SocketContainerRuntime, SocketDetector, SocketTransport, SystemClock, SystemEnvironment,
+    SystemWorkspaceFiles, WslcRuntime, WslcVersion,
 };
-pub use ports::{ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles};
+pub use ports::{
+    Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
+};
 
 #[cfg(feature = "pro")]
 pub mod pro {

@@ -85,3 +85,28 @@ fn repository_ci_and_codeloop_config_enforce_quality_gates() {
         );
     }
 }
+
+#[test]
+fn repository_ci_runs_container_smoke() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("container-smoke"),
+        "ci.yml must define container-smoke"
+    );
+    assert!(
+        ci.contains("scripts/smoke-container.sh"),
+        "ci.yml must invoke scripts/smoke-container.sh"
+    );
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    assert!(
+        tag_section.contains("container-smoke"),
+        "tag.needs must list container-smoke: {tag_section}"
+    );
+
+    let script = read_repo_file("scripts/smoke-container.sh");
+    assert!(script.contains("ETHER_REQUIRE_DOCKER"));
+    assert!(script.contains("prune --all"));
+}

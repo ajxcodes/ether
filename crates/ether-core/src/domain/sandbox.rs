@@ -1,6 +1,12 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
-use super::EtherError;
+use super::{EtherError, PortBinding};
+
+pub const LABEL_MANAGED_KEY: &str = "ether.managed";
+pub const LABEL_ROLE_KEY: &str = "ether.role";
+pub const LABEL_SANDBOX_KEY: &str = "ether.sandbox";
+pub const MANAGED_LABEL: &str = "ether.managed=true";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SandboxId(String);
@@ -29,24 +35,158 @@ impl fmt::Display for SandboxId {
     }
 }
 
+pub fn ministack_container_name(id: &SandboxId) -> String {
+    format!("ether-sandbox-{}-ministack", id.as_str())
+}
+
+pub fn sandbox_network_name(id: &SandboxId) -> String {
+    format!("ether-net-{}", id.as_str())
+}
+
+pub fn ministack_endpoint_url(port: u16) -> String {
+    format!("http://localhost:{port}")
+}
+
+pub fn sandbox_id_from_container_name(raw: &str) -> Option<SandboxId> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("ether-sandbox-") {
+        rest.strip_suffix("-ministack").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("codeloop-sandbox-") {
+        rest
+    } else {
+        trimmed
+    };
+    SandboxId::new(candidate).ok()
+}
+
+pub fn managed_labels(id: &SandboxId, role: &str) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_MANAGED_KEY.to_string(), "true".to_string());
+    labels.insert(LABEL_SANDBOX_KEY.to_string(), id.as_str().to_string());
+    labels.insert(LABEL_ROLE_KEY.to_string(), role.to_string());
+    labels
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxState {
     Defined,
     Running,
+    Degraded,
     Stopped,
     Failed,
+}
+
+impl SandboxState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Defined => "DEFINED",
+            Self::Running => "RUNNING",
+            Self::Degraded => "DEGRADED",
+            Self::Stopped => "STOPPED",
+            Self::Failed => "FAILED",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxRecord {
     pub id: SandboxId,
     pub state: SandboxState,
+    pub container_name: Option<String>,
+    pub container_id: Option<String>,
+    pub network_name: Option<String>,
+    pub network_id: Option<String>,
+    pub endpoint_url: Option<String>,
+    pub port: Option<u16>,
+    pub image: Option<String>,
+    pub started_at_unix_secs: Option<u64>,
+    pub updated_at_unix_secs: Option<u64>,
+    pub seeded_buckets: Vec<String>,
+    pub seeded_tables: Vec<String>,
 }
 
 impl SandboxRecord {
     pub fn new(id: SandboxId, state: SandboxState) -> Self {
-        Self { id, state }
+        Self {
+            id,
+            state,
+            container_name: None,
+            container_id: None,
+            network_name: None,
+            network_id: None,
+            endpoint_url: None,
+            port: None,
+            image: None,
+            started_at_unix_secs: None,
+            updated_at_unix_secs: None,
+            seeded_buckets: Vec::new(),
+            seeded_tables: Vec::new(),
+        }
     }
+
+    pub fn with_container(
+        mut self,
+        container_id: impl Into<String>,
+        container_name: impl Into<String>,
+    ) -> Self {
+        self.container_id = Some(container_id.into());
+        self.container_name = Some(container_name.into());
+        self
+    }
+
+    pub fn with_network(
+        mut self,
+        network_id: impl Into<String>,
+        network_name: impl Into<String>,
+    ) -> Self {
+        self.network_id = Some(network_id.into());
+        self.network_name = Some(network_name.into());
+        self
+    }
+
+    pub fn with_endpoint(mut self, endpoint_url: impl Into<String>, port: u16) -> Self {
+        self.endpoint_url = Some(endpoint_url.into());
+        self.port = Some(port);
+        self
+    }
+
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = Some(image.into());
+        self
+    }
+
+    pub fn with_seeding(mut self, buckets: Vec<String>, tables: Vec<String>) -> Self {
+        self.seeded_buckets = buckets;
+        self.seeded_tables = tables;
+        self
+    }
+
+    pub fn with_timestamps(
+        mut self,
+        started_at_unix_secs: Option<u64>,
+        updated_at_unix_secs: Option<u64>,
+    ) -> Self {
+        self.started_at_unix_secs = started_at_unix_secs;
+        self.updated_at_unix_secs = updated_at_unix_secs;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxStatusReport {
+    pub sandbox_id: SandboxId,
+    pub state: SandboxState,
+    pub container_id: Option<String>,
+    pub container_name: String,
+    pub container_running: bool,
+    pub container_state: String,
+    pub health: String,
+    pub uptime_seconds: Option<u64>,
+    pub ports: Vec<PortBinding>,
+    pub endpoint_url: Option<String>,
 }
 
 #[cfg(test)]
@@ -62,5 +202,28 @@ mod tests {
         let id = SandboxId::new("sbx-1_ok").expect("valid sandbox id");
         assert_eq!(id.as_str(), "sbx-1_ok");
         assert_eq!(id.to_string(), "sbx-1_ok");
+    }
+
+    #[test]
+    fn ministack_resource_names_and_sandbox_state_strings_are_stable() {
+        let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        assert_eq!(
+            ministack_container_name(&id),
+            "ether-sandbox-sbx-1-ministack"
+        );
+        assert_eq!(sandbox_network_name(&id), "ether-net-sbx-1");
+        assert_eq!(
+            sandbox_id_from_container_name("/ether-sandbox-sbx-1-ministack"),
+            Some(id.clone())
+        );
+        assert_eq!(
+            sandbox_id_from_container_name("codeloop-sandbox-demo")
+                .expect("codeloop id")
+                .as_str(),
+            "demo"
+        );
+        assert_eq!(SandboxState::Running.as_str(), "RUNNING");
+        assert_eq!(SandboxState::Degraded.as_str(), "DEGRADED");
+        assert_eq!(SandboxState::Stopped.as_str(), "STOPPED");
     }
 }

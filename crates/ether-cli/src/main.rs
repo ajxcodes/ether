@@ -7,8 +7,10 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    build_edition, EtherCliError, EtherError, FileManifestLoader, InitUseCase, RuntimeHealthReport,
-    RuntimeStatus, SystemWorkspaceFiles,
+    build_edition, detect_container_runtime, DownUseCase, EtherCliError, EtherError,
+    FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
+    JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
+    SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -74,23 +76,126 @@ async fn main() -> ExitCode {
                     return emit_error(&cli, command, None, &error);
                 }
             };
-            match FileManifestLoader::load_from_workspace(&cwd) {
-                Ok(manifest) => {
-                    let sandbox_id = manifest.sandbox().name();
-                    let manifest_source = if has_manifest_file(&cwd) {
-                        "file"
-                    } else {
-                        "zero-file-default"
+            let manifest = match FileManifestLoader::load_from_workspace(&cwd) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let sandbox_id = match SandboxId::new(manifest.sandbox().name()) {
+                Ok(id) => id,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let manifest_source = if has_manifest_file(&cwd) {
+                "file"
+            } else {
+                "zero-file-default"
+            };
+            let runtime = match detect_container_runtime() {
+                Ok(Some(runtime)) => runtime,
+                Ok(None) => {
+                    let error = EtherError::Runtime(
+                        "no supported container runtime endpoint detected".to_string(),
+                    );
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, Some(sandbox_id.as_str()), &error);
+                }
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, Some(sandbox_id.as_str()), &error);
+                }
+            };
+            let mut repository = FileSandboxStateRepository::new(&cwd);
+            let mut events = JsonlSandboxEventSink::new(&cwd);
+            let clock = SystemClock::new();
+            let cloud = HttpMinistackClient::new();
+            let result = UpUseCase::new(
+                runtime.as_ref(),
+                &mut repository,
+                &mut events,
+                &clock,
+                &cloud,
+            )
+            .execute(&manifest)
+            .await;
+            match result {
+                Ok(record) => {
+                    let port = record.port.unwrap_or_else(|| manifest.ministack().port());
+                    let bindings = match SandboxEnvBindings::for_ministack(record.id.as_str(), port)
+                    {
+                        Ok(bindings) => bindings,
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, Some(sandbox_id.as_str()), &error);
+                        }
                     };
+                    let data = output::UpData::build(
+                        &record,
+                        &bindings,
+                        cli.worktree.as_deref(),
+                        edition,
+                        manifest_source,
+                    );
                     let rendered = if cli.json {
-                        output::render_up_json(
-                            sandbox_id,
-                            cli.worktree.as_deref(),
-                            edition,
-                            manifest_source,
-                        )
+                        output::render_up_json(record.id.as_str(), &data)
                     } else {
-                        output::render_human(command, cli.worktree.as_deref(), edition)
+                        output::render_up_human(&data)
+                    };
+                    print!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    emit_error(&cli, command, Some(sandbox_id.as_str()), &error)
+                }
+            }
+        }
+        Command::Down => {
+            let cwd = match current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let manifest = match FileManifestLoader::load_from_workspace(&cwd) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let id = match SandboxId::new(manifest.sandbox().name()) {
+                Ok(id) => id,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let runtime = match detect_container_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let mut repository = FileSandboxStateRepository::new(&cwd);
+            let mut events = JsonlSandboxEventSink::new(&cwd);
+            let clock = SystemClock::new();
+            let result = DownUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                .execute(&id)
+                .await;
+            match result {
+                Ok(record) => {
+                    let data = output::DownData::build(&record, cli.worktree.as_deref(), edition);
+                    let rendered = if cli.json {
+                        output::render_down_json(&data)
+                    } else {
+                        output::render_down_human(&data)
                     };
                     print!("{rendered}");
                     ExitCode::SUCCESS
@@ -101,14 +206,112 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        _ => {
-            let rendered = if cli.json {
-                output::render_json(command, cli.worktree.as_deref(), edition)
-            } else {
-                output::render_human(command, cli.worktree.as_deref(), edition)
+        Command::Status => {
+            let cwd = match current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
             };
-            print!("{rendered}");
-            ExitCode::SUCCESS
+            let manifest = match FileManifestLoader::load_from_workspace(&cwd) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let id = match SandboxId::new(manifest.sandbox().name()) {
+                Ok(id) => id,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let runtime = match detect_container_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let mut repository = FileSandboxStateRepository::new(&cwd);
+            let cloud = HttpMinistackClient::new();
+            let clock = SystemClock::new();
+            let result = StatusUseCase::new(runtime.as_deref(), &mut repository, &cloud, &clock)
+                .execute(Some(&id))
+                .await;
+            match result {
+                Ok(reports) => {
+                    let Some(report) = reports.first() else {
+                        let error =
+                            EtherError::Runtime("status produced no sandbox report".to_string());
+                        let error = EtherCliError::from_domain(&error);
+                        return emit_error(&cli, command, None, &error);
+                    };
+                    let data = output::StatusData::build(report, cli.worktree.as_deref(), edition);
+                    let rendered = if cli.json {
+                        output::render_status_json(&data)
+                    } else {
+                        output::render_status_human(&data)
+                    };
+                    print!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    emit_error(&cli, command, None, &error)
+                }
+            }
+        }
+        Command::Prune { all: _, sandbox } => {
+            let cwd = match current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let scope = match sandbox {
+                Some(raw) => match SandboxId::new(raw.clone()) {
+                    Ok(id) => PruneScope::Sandbox(id),
+                    Err(error) => {
+                        let error = EtherCliError::from_domain(&error);
+                        return emit_error(&cli, command, None, &error);
+                    }
+                },
+                None => PruneScope::All,
+            };
+            let runtime = match detect_container_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    return emit_error(&cli, command, None, &error);
+                }
+            };
+            let mut repository = FileSandboxStateRepository::new(&cwd);
+            let mut events = JsonlSandboxEventSink::new(&cwd);
+            let clock = SystemClock::new();
+            let result =
+                PruneUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                    .execute(scope)
+                    .await;
+            match result {
+                Ok(report) => {
+                    let data = output::PruneData::build(&report, cli.worktree.as_deref(), edition);
+                    let rendered = if cli.json {
+                        output::render_prune_json(&data)
+                    } else {
+                        output::render_prune_human(&data)
+                    };
+                    print!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let error = EtherCliError::from_domain(&error);
+                    emit_error(&cli, command, None, &error)
+                }
+            }
         }
     }
 }

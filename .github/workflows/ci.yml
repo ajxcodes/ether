@@ -54,10 +54,21 @@ jobs:
       - name: Build and run CLI smoke suite
         run: bash scripts/smoke-cli.sh ${{ matrix.feature }}
 
+  container-smoke:
+    name: Container Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run container smoke suite
+        env:
+          ETHER_REQUIRE_DOCKER: "1"
+        run: bash scripts/smoke-container.sh
+
   tag:
     name: Auto-Tag & Release
     runs-on: ubuntu-latest
-    needs: [lint, test, smoke]
+    needs: [lint, test, smoke, container-smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write

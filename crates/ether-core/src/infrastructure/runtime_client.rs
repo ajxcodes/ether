@@ -3,8 +3,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, Manifest, NetworkId,
-    PruneReport, RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus, SandboxId, SandboxRecord,
+    sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
+    ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    RuntimeStatus,
 };
 use crate::infrastructure::socket::SocketTransport;
 use crate::infrastructure::socket_detection::{DetectedRuntime, Endpoint, RuntimeProvider};
@@ -162,7 +163,41 @@ fn parse_container_status(
         .and_then(|state| state.get("ExitCode"))
         .and_then(Value::as_i64)
         .and_then(|code| i32::try_from(code).ok());
-    Ok(ContainerStatus::new(id, name, running, state, exit_code))
+    let started_at = state_object
+        .and_then(|state| state.get("StartedAt"))
+        .or_else(|| value.get("StartedAt"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut ports = Vec::new();
+    if let Some(ports_object) = value
+        .get("NetworkSettings")
+        .and_then(|settings| settings.get("Ports"))
+        .and_then(Value::as_object)
+    {
+        for (key, bindings) in ports_object {
+            let Some(container_port) = key
+                .split('/')
+                .next()
+                .and_then(|port| port.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            let Some(items) = bindings.as_array() else {
+                continue;
+            };
+            for binding in items {
+                let Some(host_port) = binding
+                    .get("HostPort")
+                    .and_then(Value::as_str)
+                    .and_then(|port| port.parse::<u16>().ok())
+                else {
+                    continue;
+                };
+                ports.push(PortBinding::new(container_port, host_port));
+            }
+        }
+    }
+    Ok(ContainerStatus::new(id, name, running, state, exit_code).with_details(started_at, ports))
 }
 
 pub struct SocketContainerRuntime {
@@ -319,30 +354,6 @@ impl ContainerRuntime for SocketContainerRuntime {
         RuntimeCapabilities::new(self.runtime.provider.engine_name(), None, false)
     }
 
-    fn up(&mut self, _manifest: &Manifest) -> Result<SandboxRecord, EtherError> {
-        Err(EtherError::NotImplemented(
-            "socket runtime legacy up is not implemented".to_string(),
-        ))
-    }
-
-    fn down(&mut self, _id: &SandboxId) -> Result<SandboxRecord, EtherError> {
-        Err(EtherError::NotImplemented(
-            "socket runtime legacy down is not implemented".to_string(),
-        ))
-    }
-
-    fn list(&self) -> Result<Vec<SandboxRecord>, EtherError> {
-        Err(EtherError::NotImplemented(
-            "socket runtime legacy list is not implemented".to_string(),
-        ))
-    }
-
-    fn prune(&mut self) -> Result<PruneReport, EtherError> {
-        Err(EtherError::NotImplemented(
-            "socket runtime legacy prune is not implemented".to_string(),
-        ))
-    }
-
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
         let mut warnings = self.runtime.warnings.clone();
         if let Some((version, rootless)) = self.probe_socket_version() {
@@ -452,6 +463,19 @@ impl ContainerRuntime for SocketContainerRuntime {
         Err(EtherError::Runtime("network create failed".to_string()))
     }
 
+    async fn remove_network(&self, name: &str) -> Result<(), EtherError> {
+        let uri = format!("http://localhost/networks/{}", percent_encode(name));
+        let response = self
+            .transport
+            .exchange(http_request("DELETE", &uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("remove network request failed".to_string()))?;
+        if response.status().is_success() || response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("remove network failed".to_string()))
+        }
+    }
+
     async fn start_container(&self, spec: &ContainerSpec) -> Result<ContainerInstance, EtherError> {
         let env: Vec<Value> = spec
             .env
@@ -470,8 +494,24 @@ impl ContainerRuntime for SocketContainerRuntime {
                 })
             })
             .collect();
+        let mut exposed_ports = serde_json::Map::new();
+        let mut port_bindings = serde_json::Map::new();
+        for binding in &spec.ports {
+            let key = format!("{}/tcp", binding.container_port);
+            exposed_ports.insert(key.clone(), Value::Object(serde_json::Map::new()));
+            port_bindings.insert(
+                key,
+                Value::Array(vec![serde_json::json!({
+                    "HostIp": "127.0.0.1",
+                    "HostPort": binding.host_port.to_string(),
+                })]),
+            );
+        }
         let mut host_config = serde_json::Map::new();
         host_config.insert("Mounts".to_string(), Value::Array(mounts));
+        if !port_bindings.is_empty() {
+            host_config.insert("PortBindings".to_string(), Value::Object(port_bindings));
+        }
         if let Some(network) = &spec.network {
             host_config.insert("NetworkMode".to_string(), Value::String(network.clone()));
         }
@@ -485,6 +525,9 @@ impl ContainerRuntime for SocketContainerRuntime {
         );
         if !env.is_empty() {
             body.insert("Env".to_string(), Value::Array(env));
+        }
+        if !exposed_ports.is_empty() {
+            body.insert("ExposedPorts".to_string(), Value::Object(exposed_ports));
         }
         body.insert("HostConfig".to_string(), Value::Object(host_config));
         if let Some(network) = &spec.network {
@@ -557,6 +600,53 @@ impl ContainerRuntime for SocketContainerRuntime {
         parse_container_status(&value, name_or_id).map(Some)
     }
 
+    async fn list_containers(&self) -> Result<Vec<ContainerStatus>, EtherError> {
+        let response = self
+            .transport
+            .exchange(http_request(
+                "GET",
+                "http://localhost/containers/json?all=1",
+                Vec::new(),
+            ))
+            .map_err(|_| EtherError::Runtime("list containers request failed".to_string()))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list containers failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list containers response".to_string()))?;
+        let items = value.as_array().ok_or_else(|| {
+            EtherError::Runtime("list containers response is not an array".to_string())
+        })?;
+        let mut containers = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item
+                .get("Id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    EtherError::Runtime("container list entry missing Id".to_string())
+                })?;
+            let raw_name = item
+                .get("Names")
+                .and_then(Value::as_array)
+                .and_then(|names| names.first())
+                .and_then(Value::as_str)
+                .or_else(|| item.get("Name").and_then(Value::as_str))
+                .unwrap_or(id);
+            let name = raw_name.trim_start_matches('/').to_string();
+            let state = item
+                .get("State")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("Status").and_then(Value::as_str))
+                .unwrap_or("unknown")
+                .to_string();
+            let running = state.eq_ignore_ascii_case("running")
+                || state.to_ascii_lowercase().starts_with("up");
+            containers.push(ContainerStatus::new(id, name, running, state, None));
+        }
+        Ok(containers)
+    }
+
     async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
         let encoded = percent_encode(name_or_id);
         let stop_uri = format!("http://localhost/containers/{encoded}/stop");
@@ -603,13 +693,60 @@ impl ContainerRuntime for SocketContainerRuntime {
                     if normalized.is_empty() {
                         continue;
                     }
-                    if let Ok(id) = SandboxId::new(normalized) {
+                    if let Some(id) = sandbox_id_from_container_name(normalized) {
                         removed.push(id);
                     }
                 }
             }
         }
         Ok(PruneReport::new(removed))
+    }
+
+    async fn prune_networks_by_label(
+        &self,
+        label_filter: &str,
+    ) -> Result<Vec<NetworkId>, EtherError> {
+        let filters = serde_json::json!({ "label": [label_filter] }).to_string();
+        let uri = format!(
+            "http://localhost/networks?filters={}",
+            percent_encode(&filters)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("GET", &uri, Vec::new()))
+            .map_err(|_| EtherError::Runtime("list networks request failed".to_string()))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list networks failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list networks response".to_string()))?;
+        let items = value.as_array().ok_or_else(|| {
+            EtherError::Runtime("list networks response is not an array".to_string())
+        })?;
+        let mut removed = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item
+                .get("Id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| EtherError::Runtime("network entry missing Id".to_string()))?;
+            let delete_uri = format!("http://localhost/networks/{}", percent_encode(id));
+            let delete_response = self
+                .transport
+                .exchange(http_request("DELETE", &delete_uri, Vec::new()))
+                .map_err(|_| EtherError::Runtime("remove network request failed".to_string()))?;
+            if !(delete_response.status().is_success() || delete_response.status().as_u16() == 404)
+            {
+                return Err(EtherError::Runtime("prune networks failed".to_string()));
+            }
+            let name = item
+                .get("Name")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            removed.push(NetworkId::new(name)?);
+        }
+        Ok(removed)
     }
 }
 
@@ -689,7 +826,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::domain::VolumeMount;
+    use crate::domain::{SandboxId, VolumeMount};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedRequest {
@@ -1166,6 +1303,138 @@ mod tests {
                 ("GET", "/networks/ether-net"),
                 ("POST", "/containers/ctr-gone/stop"),
                 ("DELETE", "/containers/ctr-gone"),
+            ]
+        );
+    }
+
+    #[test]
+    fn container_runtime_binds_ministack_port_and_parses_inspect_details() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-123"}))),
+            Ok(response(204, b"")),
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Id": "ctr-123",
+                    "Name": "/ether-sandbox-sbx-1-ministack",
+                    "State": {
+                        "Running": true,
+                        "Status": "running",
+                        "ExitCode": 0,
+                        "StartedAt": "2026-12-24T00:00:00Z",
+                    },
+                    "NetworkSettings": {
+                        "Ports": {
+                            "4566/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4566"}]
+                        }
+                    },
+                }),
+            )),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("spec")
+        .with_port_binding(PortBinding::new(4566, 4566));
+        let instance = run_async(runtime.start_container(&spec)).expect("start");
+        assert_eq!(instance.id, "ctr-123");
+
+        let status = run_async(runtime.inspect_container("ether-sandbox-sbx-1-ministack"))
+            .expect("inspect")
+            .expect("container status");
+        assert_eq!(status.started_at.as_deref(), Some("2026-12-24T00:00:00Z"));
+        assert_eq!(status.ports, vec![PortBinding::new(4566, 4566)]);
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            (recorded[0].method.as_str(), recorded[0].path.as_str()),
+            (
+                "POST",
+                "/containers/create?name=ether-sandbox-sbx-1-ministack"
+            )
+        );
+        let create_body: Value =
+            serde_json::from_slice(&recorded[0].body).expect("create body json");
+        assert!(create_body["ExposedPorts"]
+            .get("4566/tcp")
+            .is_some_and(Value::is_object));
+        assert_eq!(
+            create_body["HostConfig"]["PortBindings"]["4566/tcp"][0],
+            serde_json::json!({"HostIp": "127.0.0.1", "HostPort": "4566"})
+        );
+    }
+
+    #[test]
+    fn container_runtime_lists_containers_and_removes_or_prunes_networks() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(
+                200,
+                serde_json::json!([{
+                    "Id": "ctr-1",
+                    "Names": ["/ether-sandbox-sbx-1-ministack"],
+                    "State": "running",
+                    "Status": "Up 2 minutes",
+                }]),
+            )),
+            Ok(response(204, b"")),
+            Ok(json_response(
+                200,
+                serde_json::json!([
+                    {"Id": "net-1", "Name": "ether-net-sbx-1"},
+                    {"Id": "net-2", "Name": "ether-net-sbx-2"},
+                ]),
+            )),
+            Ok(response(204, b"")),
+            Ok(response(204, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let containers = run_async(runtime.list_containers()).expect("list containers");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].id, "ctr-1");
+        assert_eq!(containers[0].name, "ether-sandbox-sbx-1-ministack");
+        assert!(containers[0].running);
+
+        run_async(runtime.remove_network("ether-net-sbx-1")).expect("remove network");
+        let networks = run_async(runtime.prune_networks_by_label("ether.managed=true"))
+            .expect("prune networks");
+        assert_eq!(
+            networks.iter().map(NetworkId::as_str).collect::<Vec<_>>(),
+            vec!["ether-net-sbx-1", "ether-net-sbx-2"]
+        );
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("GET", "/containers/json?all=1"),
+                ("DELETE", "/networks/ether-net-sbx-1"),
+                (
+                    "GET",
+                    "/networks?filters=%7B%22label%22%3A%5B%22ether.managed%3Dtrue%22%5D%7D"
+                ),
+                ("DELETE", "/networks/net-1"),
+                ("DELETE", "/networks/net-2"),
             ]
         );
     }
