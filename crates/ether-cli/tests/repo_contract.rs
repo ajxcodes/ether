@@ -251,3 +251,52 @@ fn release_version_and_v0_1_0_tag_contract() {
         );
     }
 }
+
+#[test]
+fn container_smoke_covers_rds_postgres_pgvector_and_orphan_cleanup() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "services.postgres",
+        "DATABASE_URL",
+        "pg-smoke.py",
+        "extensions",
+        "full_image",
+        "vector",
+        "init_sql",
+        "removed_rds_instances",
+        "ETHER_SMOKE_FULL_IMAGE",
+        "RDS_BASE_PORT",
+        "DOCKER_NETWORK",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    let pg_smoke = read_repo_file("scripts/pg-smoke.py");
+    for token in [
+        "StartupMessage",
+        "SCRAM-SHA-256",
+        "md5",
+        "SELECT",
+        "DataRow",
+    ] {
+        assert!(
+            pg_smoke.contains(token),
+            "scripts/pg-smoke.py must contain {token:?}"
+        );
+    }
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let container_smoke = ci
+        .split_once("  container-smoke:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define container-smoke job");
+    let container_smoke = container_smoke
+        .split_once("\n  tag:")
+        .map(|(section, _)| section)
+        .unwrap_or(container_smoke);
+    assert!(
+        container_smoke.contains("ETHER_SMOKE_FULL_IMAGE"),
+        "container-smoke job must set ETHER_SMOKE_FULL_IMAGE: {container_smoke}"
+    );
+}

@@ -1,6 +1,7 @@
 use crate::domain::{
-    ministack_container_name, ministack_endpoint_url, EtherError, PortBinding, SandboxId,
-    SandboxRecord, SandboxState, SandboxStatusReport, MINISTACK_CONTAINER_PORT,
+    ministack_container_name, ministack_endpoint_url, DatabaseStatusReport, EtherError,
+    PortBinding, SandboxId, SandboxRecord, SandboxState, SandboxStatusReport,
+    MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, SandboxStateRepository};
 
@@ -118,6 +119,44 @@ impl<'a> StatusUseCase<'a> {
                 None
             };
 
+            let database = match record.database.as_ref() {
+                None => None,
+                Some(database) => {
+                    let (status, available) = if database.status == "deleted" {
+                        ("deleted".to_string(), false)
+                    } else {
+                        let describe_endpoint = endpoint.clone().unwrap_or_else(|| {
+                            ministack_endpoint_url(record.port.unwrap_or(MINISTACK_CONTAINER_PORT))
+                        });
+                        match self
+                            .cloud
+                            .describe_db_instance(&describe_endpoint, &database.instance_identifier)
+                        {
+                            Ok(Some(instance)) => {
+                                let status = instance.status;
+                                let available = status == "available";
+                                (status, available)
+                            }
+                            Ok(None) => ("missing".to_string(), false),
+                            Err(_) => ("unknown".to_string(), false),
+                        }
+                    };
+                    Some(DatabaseStatusReport {
+                        engine: database.engine.as_str().to_string(),
+                        engine_version: database.engine_version.clone(),
+                        instance_class: database.instance_class.clone(),
+                        allocated_storage: database.allocated_storage,
+                        instance_identifier: database.instance_identifier.clone(),
+                        host: database.host.clone(),
+                        port: database.port,
+                        database: database.database.clone(),
+                        user: database.user.clone(),
+                        status,
+                        available,
+                    })
+                }
+            };
+
             let report = SandboxStatusReport {
                 sandbox_id: id,
                 state,
@@ -129,6 +168,7 @@ impl<'a> StatusUseCase<'a> {
                 uptime_seconds,
                 ports,
                 endpoint_url: endpoint,
+                database,
             };
 
             if let Some(mut existing) = persisted {
@@ -305,5 +345,177 @@ mod tests {
         assert_eq!(saved.state, SandboxState::Stopped);
         assert_eq!(saved.container_id, None);
         assert_eq!(saved.started_at_unix_secs, None);
+    }
+
+    use crate::domain::{
+        DatabaseEngine, ExecuteSqlRequest, RdsInstance, RdsInstanceRecord, RdsProvisionRequest,
+    };
+
+    fn database_record() -> RdsInstanceRecord {
+        RdsInstanceRecord {
+            service: "postgres".to_string(),
+            engine: DatabaseEngine::Postgres,
+            engine_version: "16".to_string(),
+            instance_class: "db.t3.micro".to_string(),
+            allocated_storage: 20,
+            instance_identifier: "ether-sbx-1-postgres".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 15432,
+            database: "ether".to_string(),
+            user: "ether".to_string(),
+            status: "available".to_string(),
+            nested_container_name: None,
+            extensions: Vec::new(),
+            init_sql_applied: false,
+        }
+    }
+
+    fn described_instance(status: &str) -> RdsInstance {
+        RdsInstance {
+            instance_identifier: "ether-sbx-1-postgres".to_string(),
+            engine: DatabaseEngine::Postgres,
+            engine_version: "16".to_string(),
+            instance_class: "db.t3.micro".to_string(),
+            allocated_storage: 20,
+            status: status.to_string(),
+            endpoint_address: Some("rds-internal".to_string()),
+            endpoint_port: Some(5432),
+            database: Some("ether".to_string()),
+            user: Some("ether".to_string()),
+            arn: None,
+        }
+    }
+
+    struct DescribeErrorCloud;
+
+    impl CloudProvisioner for DescribeErrorCloud {
+        fn probe_health(&self, _endpoint_url: &str) -> Result<bool, EtherError> {
+            Ok(false)
+        }
+
+        fn wait_until_ready(
+            &self,
+            _endpoint_url: &str,
+            _timeout_ms: u64,
+        ) -> Result<(), EtherError> {
+            Ok(())
+        }
+
+        fn ensure_bucket(&self, _endpoint_url: &str, _bucket: &str) -> Result<(), EtherError> {
+            Ok(())
+        }
+
+        fn ensure_table(&self, _endpoint_url: &str, _table: &str) -> Result<(), EtherError> {
+            Ok(())
+        }
+
+        fn ensure_db_instance(
+            &self,
+            _endpoint_url: &str,
+            _request: &RdsProvisionRequest,
+        ) -> Result<RdsInstance, EtherError> {
+            Err(EtherError::Runtime("unused".to_string()))
+        }
+
+        fn describe_db_instance(
+            &self,
+            _endpoint_url: &str,
+            _identifier: &str,
+        ) -> Result<Option<RdsInstance>, EtherError> {
+            Err(EtherError::Runtime("describe failed".to_string()))
+        }
+
+        fn delete_db_instance(
+            &self,
+            _endpoint_url: &str,
+            _identifier: &str,
+        ) -> Result<bool, EtherError> {
+            Ok(true)
+        }
+
+        fn execute_db_sql(
+            &self,
+            _endpoint_url: &str,
+            _request: &ExecuteSqlRequest,
+        ) -> Result<(), EtherError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn status_reports_database_state_when_postgres_configured() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_database(Some(database_record()));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_describe_result(Some(described_instance("available")));
+        let clock = FixedClock::new(1_120_000);
+
+        let reports =
+            block_on(StatusUseCase::new(None, &mut repository, &cloud, &clock).execute(Some(&id)))
+                .expect("status succeeds");
+        let database = reports[0].database.as_ref().expect("database report");
+        assert_eq!(database.engine, "postgres");
+        assert_eq!(database.instance_identifier, "ether-sbx-1-postgres");
+        assert_eq!(database.host, "127.0.0.1");
+        assert_eq!(database.port, 15432);
+        assert_eq!(database.database, "ether");
+        assert_eq!(database.user, "ether");
+        assert_eq!(database.status, "available");
+        assert!(database.available);
+        assert!(calls
+            .snapshot()
+            .contains(&"cloud.describe_db_instance:ether-sbx-1-postgres".to_string()));
+
+        let missing_calls = CallLog::new();
+        let mut missing_repository = RecordingRepository::new(missing_calls.clone())
+            .with_records(vec![SandboxRecord::new(id.clone(), SandboxState::Running)
+                .with_database(Some(database_record()))]);
+        let missing_cloud =
+            RecordingCloudProvisioner::new(missing_calls.clone()).with_rds_describe_result(None);
+        let reports = block_on(
+            StatusUseCase::new(None, &mut missing_repository, &missing_cloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds when missing");
+        let database = reports[0].database.as_ref().expect("database report");
+        assert_eq!(database.status, "missing");
+        assert!(!database.available);
+
+        let error_calls = CallLog::new();
+        let mut error_repository = RecordingRepository::new(error_calls.clone())
+            .with_records(vec![SandboxRecord::new(id.clone(), SandboxState::Running)
+                .with_database(Some(database_record()))]);
+        let error_cloud = DescribeErrorCloud;
+        let reports = block_on(
+            StatusUseCase::new(None, &mut error_repository, &error_cloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds when describe errors");
+        let database = reports[0].database.as_ref().expect("database report");
+        assert_eq!(database.status, "unknown");
+        assert!(!database.available);
+
+        let plain_calls = CallLog::new();
+        let plain_record = running_record("sbx-1", 1000);
+        let mut plain_repository =
+            RecordingRepository::new(plain_calls.clone()).with_records(vec![plain_record]);
+        let plain_cloud = RecordingCloudProvisioner::new(plain_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(None, &mut plain_repository, &plain_cloud, &clock)
+                .execute(Some(&id)),
+        )
+        .expect("status succeeds without database");
+        assert!(reports[0].database.is_none());
+        assert!(!plain_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("cloud.describe_db_instance")));
     }
 }

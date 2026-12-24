@@ -9,10 +9,11 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    build_edition, detect_container_runtime, DownUseCase, EtherCliError, EtherError,
-    FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
-    JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
-    SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
+    build_edition, detect_container_runtime, ministack_endpoint_url, rds_instance_identifier,
+    DownUseCase, EtherCliError, EtherError, FileManifestLoader, FileSandboxStateRepository,
+    HttpMinistackClient, InitUseCase, JsonlSandboxEventSink, PruneScope, PruneUseCase,
+    RuntimeHealthReport, RuntimeStatus, SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock,
+    SystemWorkspaceFiles, UpUseCase, DEFAULT_MINISTACK_PORT,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -186,10 +187,25 @@ async fn main() -> ExitCode {
                     return emit_error(&cli, command, None, &error);
                 }
             };
+            let database_identifier = match manifest.services().postgres() {
+                Some(postgres) if postgres.enabled() => {
+                    match rds_instance_identifier(&id, postgres.instance_identifier()) {
+                        Ok(identifier) => Some(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+                _ => None,
+            };
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
+            let cloud = HttpMinistackClient::new();
             let result = DownUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(database_identifier)
                 .execute(&id)
                 .await;
             match result {
@@ -292,11 +308,33 @@ async fn main() -> ExitCode {
                     return emit_error(&cli, command, None, &error);
                 }
             };
+            let cloud = HttpMinistackClient::new();
+            let mut db_instances = Vec::new();
+            let endpoint_url = match FileManifestLoader::load_from_workspace(&cwd) {
+                Ok(manifest) => {
+                    if let Some(postgres) = manifest.services().postgres() {
+                        if postgres.enabled() {
+                            if let Ok(id) = SandboxId::new(manifest.sandbox().name()) {
+                                if let Ok(identifier) =
+                                    rds_instance_identifier(&id, postgres.instance_identifier())
+                                {
+                                    db_instances.push(identifier);
+                                }
+                            }
+                        }
+                    }
+                    ministack_endpoint_url(manifest.ministack().port())
+                }
+                Err(_) => ministack_endpoint_url(DEFAULT_MINISTACK_PORT),
+            };
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
             let result =
                 PruneUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                    .with_cloud(&cloud)
+                    .with_endpoint_url(endpoint_url)
+                    .with_db_instances(db_instances)
                     .execute(scope)
                     .await;
             match result {

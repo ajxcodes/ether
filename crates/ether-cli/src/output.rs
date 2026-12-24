@@ -1,7 +1,7 @@
 use ether_core::{
-    ministack_container_name, sandbox_network_name, EtherCliError, EtherCliResponse, EtherManifest,
-    InitOutcome, PruneReport, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord,
-    SandboxStatusReport,
+    ministack_container_name, sandbox_network_name, DatabaseEnvBindings, EtherCliError,
+    EtherCliResponse, EtherManifest, InitOutcome, PruneReport, RuntimeHealthReport,
+    SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
 };
 use serde::Serialize;
 
@@ -19,19 +19,99 @@ pub struct EnvData {
     pub aws_secret_access_key: String,
     #[serde(rename = "ETHER_SANDBOX_ID")]
     pub ether_sandbox_id: String,
+    #[serde(rename = "DATABASE_URL", skip_serializing_if = "Option::is_none")]
+    pub database_url: Option<String>,
+    #[serde(rename = "PGHOST", skip_serializing_if = "Option::is_none")]
+    pub pg_host: Option<String>,
+    #[serde(rename = "PGPORT", skip_serializing_if = "Option::is_none")]
+    pub pg_port: Option<String>,
+    #[serde(rename = "PGUSER", skip_serializing_if = "Option::is_none")]
+    pub pg_user: Option<String>,
+    #[serde(rename = "PGPASSWORD", skip_serializing_if = "Option::is_none")]
+    pub pg_password: Option<String>,
+    #[serde(rename = "PGDATABASE", skip_serializing_if = "Option::is_none")]
+    pub pg_database: Option<String>,
+    #[serde(rename = "MYSQL_HOST", skip_serializing_if = "Option::is_none")]
+    pub mysql_host: Option<String>,
+    #[serde(rename = "MYSQL_TCP_PORT", skip_serializing_if = "Option::is_none")]
+    pub mysql_tcp_port: Option<String>,
+    #[serde(rename = "MYSQL_USER", skip_serializing_if = "Option::is_none")]
+    pub mysql_user: Option<String>,
+    #[serde(rename = "MYSQL_PASSWORD", skip_serializing_if = "Option::is_none")]
+    pub mysql_password: Option<String>,
+    #[serde(rename = "MYSQL_DATABASE", skip_serializing_if = "Option::is_none")]
+    pub mysql_database: Option<String>,
 }
 
 impl EnvData {
-    pub fn from_bindings(bindings: &SandboxEnvBindings) -> Self {
-        Self {
+    pub fn from_bindings(
+        bindings: &SandboxEnvBindings,
+        database: Option<&DatabaseEnvBindings>,
+    ) -> Self {
+        let mut data = Self {
             aws_endpoint_url: bindings.aws_endpoint_url.clone(),
             aws_default_region: bindings.aws_default_region.clone(),
             aws_region: bindings.aws_region.clone(),
             aws_access_key_id: bindings.aws_access_key_id.clone(),
             aws_secret_access_key: bindings.aws_secret_access_key.clone(),
             ether_sandbox_id: bindings.ether_sandbox_id.clone(),
+            database_url: None,
+            pg_host: None,
+            pg_port: None,
+            pg_user: None,
+            pg_password: None,
+            pg_database: None,
+            mysql_host: None,
+            mysql_tcp_port: None,
+            mysql_user: None,
+            mysql_password: None,
+            mysql_database: None,
+        };
+        if let Some(database) = database {
+            for (key, value) in database.env_pairs() {
+                match key {
+                    "DATABASE_URL" => data.database_url = Some(value),
+                    "PGHOST" => data.pg_host = Some(value),
+                    "PGPORT" => data.pg_port = Some(value),
+                    "PGUSER" => data.pg_user = Some(value),
+                    "PGPASSWORD" => data.pg_password = Some(value),
+                    "PGDATABASE" => data.pg_database = Some(value),
+                    "MYSQL_HOST" => data.mysql_host = Some(value),
+                    "MYSQL_TCP_PORT" => data.mysql_tcp_port = Some(value),
+                    "MYSQL_USER" => data.mysql_user = Some(value),
+                    "MYSQL_PASSWORD" => data.mysql_password = Some(value),
+                    "MYSQL_DATABASE" => data.mysql_database = Some(value),
+                    _ => {}
+                }
+            }
         }
+        data
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostgresServiceData {
+    pub engine: String,
+    pub engine_version: String,
+    pub instance_class: String,
+    pub allocated_storage: u16,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+    pub local_dummy_credentials: bool,
+    pub status: String,
+    pub available: bool,
+    pub extensions: Vec<String>,
+    pub init_sql_applied: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServicesData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<PostgresServiceData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,6 +151,8 @@ pub struct UpData {
     pub image: String,
     pub nested: NestedData,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<ServicesData>,
 }
 
 impl UpData {
@@ -91,6 +173,57 @@ impl UpData {
             .clone()
             .unwrap_or_else(|| sandbox_network_name(&record.id));
         let nested = manifest.ministack().nested();
+        let database_bindings = record.database.as_ref().and_then(|database| {
+            let (password, local_dummy_credentials) = match manifest.services().postgres() {
+                Some(postgres) => (
+                    postgres.resolved_password().to_string(),
+                    postgres.local_dummy_credentials(),
+                ),
+                None => ("<redacted>".to_string(), false),
+            };
+            DatabaseEnvBindings::new(
+                database.engine,
+                database.host.clone(),
+                database.port,
+                database.database.clone(),
+                database.user.clone(),
+                password,
+                local_dummy_credentials,
+            )
+            .ok()
+        });
+        let services = record.database.as_ref().map(|database| {
+            let (password, local_dummy_credentials) = match manifest.services().postgres() {
+                Some(postgres) => (
+                    if postgres.local_dummy_credentials() {
+                        postgres.resolved_password().to_string()
+                    } else {
+                        "<redacted>".to_string()
+                    },
+                    postgres.local_dummy_credentials(),
+                ),
+                None => ("<redacted>".to_string(), false),
+            };
+            ServicesData {
+                postgres: Some(PostgresServiceData {
+                    engine: database.engine.as_str().to_string(),
+                    engine_version: database.engine_version.clone(),
+                    instance_class: database.instance_class.clone(),
+                    allocated_storage: database.allocated_storage,
+                    instance_identifier: database.instance_identifier.clone(),
+                    host: database.host.clone(),
+                    port: database.port,
+                    database: database.database.clone(),
+                    user: database.user.clone(),
+                    password,
+                    local_dummy_credentials,
+                    status: database.status.clone(),
+                    available: database.is_available(),
+                    extensions: database.extensions.clone(),
+                    init_sql_applied: database.init_sql_applied,
+                }),
+            }
+        });
         Self {
             status: record.state.as_str().to_string(),
             worktree: worktree.map(str::to_string),
@@ -109,7 +242,7 @@ impl UpData {
             port: record.port.unwrap_or(0),
             seeded_buckets: record.seeded_buckets.clone(),
             seeded_tables: record.seeded_tables.clone(),
-            env: EnvData::from_bindings(bindings),
+            env: EnvData::from_bindings(bindings, database_bindings.as_ref()),
             image: image.clone(),
             nested: NestedData {
                 enabled: record.nested_containers,
@@ -130,6 +263,7 @@ impl UpData {
                 ministack_rds_public_endpoint: nested.ministack_rds_public_endpoint(),
             },
             warnings: record.warnings.clone(),
+            services,
         }
     }
 }
@@ -154,6 +288,23 @@ pub struct StatusData {
     pub uptime_seconds: Option<u64>,
     pub ports: Vec<PortData>,
     pub endpoint_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<DatabaseData>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DatabaseData {
+    pub engine: String,
+    pub engine_version: String,
+    pub instance_class: String,
+    pub allocated_storage: u16,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub status: String,
+    pub available: bool,
 }
 
 impl StatusData {
@@ -178,6 +329,19 @@ impl StatusData {
                 })
                 .collect(),
             endpoint_url: report.endpoint_url.clone(),
+            database: report.database.as_ref().map(|database| DatabaseData {
+                engine: database.engine.clone(),
+                engine_version: database.engine_version.clone(),
+                instance_class: database.instance_class.clone(),
+                allocated_storage: database.allocated_storage,
+                instance_identifier: database.instance_identifier.clone(),
+                host: database.host.clone(),
+                port: database.port,
+                database: database.database.clone(),
+                user: database.user.clone(),
+                status: database.status.clone(),
+                available: database.available,
+            }),
         }
     }
 }
@@ -190,6 +354,8 @@ pub struct DownData {
     pub sandbox_id: String,
     pub container_name: String,
     pub network_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rds_instance: Option<String>,
 }
 
 impl DownData {
@@ -207,6 +373,10 @@ impl DownData {
                 .network_name
                 .clone()
                 .unwrap_or_else(|| sandbox_network_name(&record.id)),
+            rds_instance: record
+                .database
+                .as_ref()
+                .map(|database| database.instance_identifier.clone()),
         }
     }
 }
@@ -217,6 +387,8 @@ pub struct PruneData {
     pub edition: String,
     pub removed_sandboxes: Vec<String>,
     pub removed_networks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_rds_instances: Vec<String>,
 }
 
 impl PruneData {
@@ -234,6 +406,7 @@ impl PruneData {
                 .iter()
                 .map(|network| network.as_str().to_string())
                 .collect(),
+            removed_rds_instances: report.removed_rds_instances.clone(),
         }
     }
 }
@@ -275,6 +448,21 @@ pub fn render_up_human(data: &UpData) -> String {
     for warning in &data.warnings {
         rendered.push_str(&format!("warning: {warning}\n"));
     }
+    if let Some(postgres) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.postgres.as_ref())
+    {
+        rendered.push_str(&format!(
+            "database: {} {} {}:{}/{} user {}\n",
+            postgres.engine,
+            postgres.instance_identifier,
+            postgres.host,
+            postgres.port,
+            postgres.database,
+            postgres.user
+        ));
+    }
     rendered
 }
 
@@ -283,7 +471,7 @@ pub fn render_status_json(data: &StatusData) -> String {
 }
 
 pub fn render_status_human(data: &StatusData) -> String {
-    format!(
+    let mut rendered = format!(
         "status: {}\nsandbox: {}\nhealth: {}\ncontainer: {} ({})\nuptime_seconds: {}\n",
         data.status,
         data.sandbox_id,
@@ -293,7 +481,20 @@ pub fn render_status_human(data: &StatusData) -> String {
         data.uptime_seconds
             .map(|seconds| seconds.to_string())
             .unwrap_or_else(|| "none".to_string())
-    )
+    );
+    if let Some(database) = &data.database {
+        rendered.push_str(&format!(
+            "database: {} {} {}:{}/{} user {} ({})\n",
+            database.engine,
+            database.instance_identifier,
+            database.host,
+            database.port,
+            database.database,
+            database.user,
+            database.status
+        ));
+    }
+    rendered
 }
 
 pub fn render_down_json(data: &DownData) -> String {
@@ -301,10 +502,14 @@ pub fn render_down_json(data: &DownData) -> String {
 }
 
 pub fn render_down_human(data: &DownData) -> String {
-    format!(
+    let mut rendered = format!(
         "status: {}\nsandbox: {}\ncontainer: {}\nnetwork: {}\n",
         data.status, data.sandbox_id, data.container_name, data.network_name
-    )
+    );
+    if let Some(rds_instance) = &data.rds_instance {
+        rendered.push_str(&format!("rds_instance: {rds_instance}\n"));
+    }
+    rendered
 }
 
 pub fn render_prune_json(data: &PruneData) -> String {
@@ -322,7 +527,14 @@ pub fn render_prune_human(data: &PruneData) -> String {
     } else {
         data.removed_networks.join(", ")
     };
-    format!("removed_sandboxes: {sandboxes}\nremoved_networks: {networks}\n")
+    let mut rendered = format!("removed_sandboxes: {sandboxes}\nremoved_networks: {networks}\n");
+    if !data.removed_rds_instances.is_empty() {
+        rendered.push_str(&format!(
+            "removed_rds_instances: {}\n",
+            data.removed_rds_instances.join(", ")
+        ));
+    }
+    rendered
 }
 
 pub fn render_init_json(outcome: &InitOutcome) -> String {

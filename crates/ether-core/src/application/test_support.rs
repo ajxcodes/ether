@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, LifecycleEvent,
-    LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport, RuntimeCapabilities,
-    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId, SandboxRecord,
-    MINISTACK_SOCKET_TARGET,
+    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ExecuteSqlRequest, ImageInfo,
+    LifecycleEvent, LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport,
+    RdsInstance, RdsProvisionRequest, RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount,
+    RuntimeStatus, SandboxId, SandboxRecord, MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -328,6 +328,13 @@ pub struct RecordingCloudProvisioner {
     ready_error: Option<String>,
     failing_bucket: Option<String>,
     failing_table: Option<String>,
+    rds_instance: Option<RdsInstance>,
+    rds_ready_error: Option<String>,
+    rds_ensure_error: Option<String>,
+    rds_delete_error: Option<String>,
+    rds_describe_result: Option<Option<RdsInstance>>,
+    rds_sql_error: Option<String>,
+    captured_rds_requests: Arc<Mutex<Vec<RdsProvisionRequest>>>,
 }
 
 impl RecordingCloudProvisioner {
@@ -338,6 +345,13 @@ impl RecordingCloudProvisioner {
             ready_error: None,
             failing_bucket: None,
             failing_table: None,
+            rds_instance: None,
+            rds_ready_error: None,
+            rds_ensure_error: None,
+            rds_delete_error: None,
+            rds_describe_result: None,
+            rds_sql_error: None,
+            captured_rds_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -359,6 +373,65 @@ impl RecordingCloudProvisioner {
     pub fn with_failing_table(mut self, table: impl Into<String>) -> Self {
         self.failing_table = Some(table.into());
         self
+    }
+
+    pub fn with_rds_instance(mut self, instance: RdsInstance) -> Self {
+        self.rds_instance = Some(instance);
+        self
+    }
+
+    pub fn with_rds_ready_error(mut self, error: impl Into<String>) -> Self {
+        self.rds_ready_error = Some(error.into());
+        self
+    }
+
+    pub fn with_rds_ensure_error(mut self, error: impl Into<String>) -> Self {
+        self.rds_ensure_error = Some(error.into());
+        self
+    }
+
+    pub fn with_rds_delete_error(mut self, error: impl Into<String>) -> Self {
+        self.rds_delete_error = Some(error.into());
+        self
+    }
+
+    pub fn with_rds_describe_result(mut self, result: Option<RdsInstance>) -> Self {
+        self.rds_describe_result = Some(result);
+        self
+    }
+
+    pub fn with_rds_sql_error(mut self, error: impl Into<String>) -> Self {
+        self.rds_sql_error = Some(error.into());
+        self
+    }
+
+    pub fn captured_rds_requests(&self) -> Vec<RdsProvisionRequest> {
+        self.captured_rds_requests
+            .lock()
+            .expect("captured rds requests mutex poisoned")
+            .clone()
+    }
+
+    fn rds_instance_for(&self, request: &RdsProvisionRequest) -> RdsInstance {
+        if let Some(instance) = &self.rds_instance {
+            return instance.clone();
+        }
+        RdsInstance {
+            instance_identifier: request.instance_identifier.clone(),
+            engine: request.engine,
+            engine_version: request.engine_version.clone(),
+            instance_class: request.instance_class.clone(),
+            allocated_storage: request.allocated_storage,
+            status: "available".to_string(),
+            endpoint_address: Some("rds-internal".to_string()),
+            endpoint_port: Some(request.database_port),
+            database: Some(request.database.clone()),
+            user: Some(request.user.clone()),
+            arn: Some(format!(
+                "arn:aws:rds:us-east-1:000000000000:db:{}",
+                request.instance_identifier
+            )),
+        }
     }
 }
 
@@ -396,6 +469,82 @@ impl CloudProvisioner for RecordingCloudProvisioner {
             return Err(EtherError::Runtime(format!(
                 "table seeding failed: {table}"
             )));
+        }
+        Ok(())
+    }
+
+    fn ensure_db_instance(
+        &self,
+        endpoint_url: &str,
+        request: &RdsProvisionRequest,
+    ) -> Result<RdsInstance, EtherError> {
+        let _ = endpoint_url;
+        self.calls.push(format!(
+            "cloud.ensure_db_instance:{}",
+            request.instance_identifier
+        ));
+        self.captured_rds_requests
+            .lock()
+            .expect("captured rds requests mutex poisoned")
+            .push(request.clone());
+        if let Some(error) = &self.rds_ensure_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.rds_instance_for(request))
+    }
+
+    fn wait_until_db_available(
+        &self,
+        endpoint_url: &str,
+        request: &RdsProvisionRequest,
+    ) -> Result<RdsInstance, EtherError> {
+        let _ = endpoint_url;
+        self.calls.push(format!(
+            "cloud.wait_until_db_available:{}",
+            request.instance_identifier
+        ));
+        if let Some(error) = &self.rds_ready_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.rds_instance_for(request))
+    }
+
+    fn describe_db_instance(
+        &self,
+        endpoint_url: &str,
+        identifier: &str,
+    ) -> Result<Option<RdsInstance>, EtherError> {
+        let _ = endpoint_url;
+        self.calls
+            .push(format!("cloud.describe_db_instance:{identifier}"));
+        if let Some(configured) = &self.rds_describe_result {
+            return Ok(configured.clone());
+        }
+        Ok(self.rds_instance.clone())
+    }
+
+    fn delete_db_instance(&self, endpoint_url: &str, identifier: &str) -> Result<bool, EtherError> {
+        let _ = endpoint_url;
+        self.calls
+            .push(format!("cloud.delete_db_instance:{identifier}"));
+        if let Some(error) = &self.rds_delete_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(true)
+    }
+
+    fn execute_db_sql(
+        &self,
+        endpoint_url: &str,
+        request: &ExecuteSqlRequest,
+    ) -> Result<(), EtherError> {
+        let _ = endpoint_url;
+        self.calls.push(format!(
+            "cloud.execute_db_sql:{}:{}",
+            request.instance_identifier, request.sql
+        ));
+        if let Some(error) = &self.rds_sql_error {
+            return Err(EtherError::Runtime(error.clone()));
         }
         Ok(())
     }

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ministack_endpoint_url, EtherError, SandboxId};
+use crate::domain::{ministack_endpoint_url, DatabaseEngine, EtherError, SandboxId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EtherCliResponse<T> {
@@ -146,6 +146,115 @@ impl SandboxEnvBindings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseEnvBindings {
+    pub database_url: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub engine: DatabaseEngine,
+    pub local_dummy_credentials: bool,
+}
+
+impl DatabaseEnvBindings {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: DatabaseEngine,
+        host: impl Into<String>,
+        port: u16,
+        database: impl Into<String>,
+        user: impl Into<String>,
+        password: impl Into<String>,
+        local_dummy_credentials: bool,
+    ) -> Result<Self, EtherError> {
+        let host = host.into().trim().to_string();
+        if host.is_empty() {
+            return Err(EtherError::InvalidManifest(
+                "database host must not be empty".to_string(),
+            ));
+        }
+        let database = database.into().trim().to_string();
+        if database.is_empty() {
+            return Err(EtherError::InvalidManifest(
+                "database name must not be empty".to_string(),
+            ));
+        }
+        let user = user.into().trim().to_string();
+        if user.is_empty() {
+            return Err(EtherError::InvalidManifest(
+                "database user must not be empty".to_string(),
+            ));
+        }
+        if port == 0 {
+            return Err(EtherError::InvalidManifest(
+                "database port must be in range 1..=65535 (got 0)".to_string(),
+            ));
+        }
+        let raw_password = password.into();
+        let password = if local_dummy_credentials {
+            raw_password
+        } else {
+            "<redacted>".to_string()
+        };
+        let database_url = format!(
+            "{}://{}:{}@{}:{}/{}",
+            engine.url_scheme(),
+            percent_encode(&user),
+            percent_encode(&password),
+            host,
+            port,
+            database
+        );
+        Ok(Self {
+            database_url,
+            host,
+            port,
+            user,
+            password,
+            database,
+            engine,
+            local_dummy_credentials,
+        })
+    }
+
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        if self.engine.is_postgres_family() {
+            vec![
+                ("DATABASE_URL", self.database_url.clone()),
+                ("PGHOST", self.host.clone()),
+                ("PGPORT", self.port.to_string()),
+                ("PGUSER", self.user.clone()),
+                ("PGPASSWORD", self.password.clone()),
+                ("PGDATABASE", self.database.clone()),
+            ]
+        } else {
+            vec![
+                ("DATABASE_URL", self.database_url.clone()),
+                ("MYSQL_HOST", self.host.clone()),
+                ("MYSQL_TCP_PORT", self.port.to_string()),
+                ("MYSQL_USER", self.user.clone()),
+                ("MYSQL_PASSWORD", self.password.clone()),
+                ("MYSQL_DATABASE", self.database.clone()),
+            ]
+        }
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        let byte = *byte;
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +332,110 @@ mod tests {
             EtherCliError::from_domain(&EtherError::SocketPermissionDenied("x".to_string())).code,
             "socket_permission_denied"
         );
+    }
+
+    #[test]
+    fn database_env_bindings_order_and_redaction() {
+        let postgres = DatabaseEnvBindings::new(
+            DatabaseEngine::Postgres,
+            "127.0.0.1",
+            15432,
+            "ether",
+            "ether",
+            "ether-local",
+            true,
+        )
+        .expect("postgres bindings");
+        let pairs = postgres.env_pairs();
+        assert_eq!(
+            pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![
+                "DATABASE_URL",
+                "PGHOST",
+                "PGPORT",
+                "PGUSER",
+                "PGPASSWORD",
+                "PGDATABASE"
+            ]
+        );
+        assert_eq!(
+            pairs[0].1,
+            "postgres://ether:ether-local@127.0.0.1:15432/ether"
+        );
+        assert_eq!(pairs[1].1, "127.0.0.1");
+        assert_eq!(pairs[2].1, "15432");
+        assert_eq!(pairs[3].1, "ether");
+        assert_eq!(pairs[4].1, "ether-local");
+        assert_eq!(pairs[5].1, "ether");
+
+        let mysql = DatabaseEnvBindings::new(
+            DatabaseEngine::Mysql,
+            "127.0.0.1",
+            15432,
+            "ether",
+            "ether",
+            "ether-local",
+            true,
+        )
+        .expect("mysql bindings");
+        let pairs = mysql.env_pairs();
+        assert_eq!(
+            pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![
+                "DATABASE_URL",
+                "MYSQL_HOST",
+                "MYSQL_TCP_PORT",
+                "MYSQL_USER",
+                "MYSQL_PASSWORD",
+                "MYSQL_DATABASE"
+            ]
+        );
+        assert_eq!(
+            pairs[0].1,
+            "mysql://ether:ether-local@127.0.0.1:15432/ether"
+        );
+
+        let redacted = DatabaseEnvBindings::new(
+            DatabaseEngine::Postgres,
+            "127.0.0.1",
+            15434,
+            "ether",
+            "ether",
+            "s3cr3t/pw",
+            false,
+        )
+        .expect("redacted bindings");
+        assert_eq!(redacted.password, "<redacted>");
+        let pairs = redacted.env_pairs();
+        assert_eq!(pairs[4].1, "<redacted>");
+        assert!(pairs[0].1.contains("%3Credacted%3E"), "{}", pairs[0].1);
+        for (_, value) in &pairs {
+            assert!(!value.contains("s3cr3t"), "{value}");
+        }
+        let mysql_redacted = DatabaseEnvBindings::new(
+            DatabaseEngine::Mysql,
+            "127.0.0.1",
+            15434,
+            "ether",
+            "ether",
+            "s3cr3t/pw",
+            false,
+        )
+        .expect("mysql redacted bindings");
+        let pairs = mysql_redacted.env_pairs();
+        assert_eq!(pairs[4].1, "<redacted>");
+        assert!(pairs[0].1.contains("%3Credacted%3E"), "{}", pairs[0].1);
+        assert!(!pairs[0].1.contains("s3cr3t"), "{}", pairs[0].1);
+
+        assert!(DatabaseEnvBindings::new(
+            DatabaseEngine::Postgres,
+            " ",
+            15432,
+            "ether",
+            "ether",
+            "ether-local",
+            true
+        )
+        .is_err());
     }
 }

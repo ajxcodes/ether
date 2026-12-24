@@ -7,9 +7,9 @@ use serde::Deserialize;
 use crate::domain::{
     CloudConfig, EtherError, EtherManifest, Manifest, MiniStackConfig, NestedContainerConfig,
     PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
-    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE,
-    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT,
-    DEFAULT_RDS_BASE_PORT, DEFAULT_STARTUP_TIMEOUT_MS,
+    DEFAULT_DATABASE_ENGINE, DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR,
+    DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES,
+    DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT, DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +135,22 @@ struct PostgresDto {
     database: Option<String>,
     #[serde(default)]
     user: Option<String>,
+    #[serde(default = "default_database_engine")]
+    engine: String,
+    #[serde(default)]
+    engine_version: Option<String>,
+    #[serde(default)]
+    instance_class: Option<String>,
+    #[serde(default)]
+    allocated_storage: Option<i64>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    instance_identifier: Option<String>,
+    #[serde(default)]
+    init_sql: Option<String>,
+    #[serde(default)]
+    extensions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +216,10 @@ fn default_lambda_executor() -> String {
     DEFAULT_LAMBDA_EXECUTOR.to_string()
 }
 
+fn default_database_engine() -> String {
+    DEFAULT_DATABASE_ENGINE.to_string()
+}
+
 impl EtherManifestDto {
     fn try_into_domain(self) -> Result<EtherManifest, EtherError> {
         let sandbox = SandboxConfig::new(
@@ -237,12 +257,20 @@ impl EtherManifestDto {
         let cloud = CloudConfig::new(ministack);
 
         let postgres = match self.services.postgres {
-            Some(dto) => Some(PostgresConfig::new(
+            Some(dto) => Some(PostgresConfig::from_parts(
                 dto.enabled,
                 dto.image,
                 dto.port,
                 dto.database,
                 dto.user,
+                dto.engine,
+                dto.engine_version,
+                dto.instance_class,
+                dto.allocated_storage,
+                dto.password,
+                dto.instance_identifier,
+                dto.init_sql,
+                dto.extensions,
             )?),
             None => None,
         };
@@ -529,5 +557,70 @@ mod tests {
         let error =
             FileManifestLoader::load_ether_manifest(&missing_path).expect_err("missing file");
         assert!(matches!(error, EtherError::ManifestRead(_)));
+    }
+
+    #[test]
+    fn loads_postgres_database_options_engines_and_rejects_invalid_values() {
+        let file = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.postgres]\nenabled = true\n\
+             engine = \"mysql\"\nengine_version = \"8.0\"\ninstance_class = \"db.t3.small\"\n\
+             allocated_storage = 40\ndatabase = \"app\"\nuser = \"appuser\"\npassword = \"secret\"\n\
+             instance_identifier = \"custom-db\"\ninit_sql = \"SELECT 1\"\nextensions = []\n",
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(file.path()).expect("valid");
+        let postgres = manifest.services().postgres().expect("postgres config");
+        assert!(postgres.enabled());
+        assert_eq!(postgres.engine().as_str(), "mysql");
+        assert_eq!(postgres.engine_version(), "8.0");
+        assert_eq!(postgres.instance_class(), "db.t3.small");
+        assert_eq!(postgres.allocated_storage(), 40);
+        assert_eq!(postgres.resolved_database(), "app");
+        assert_eq!(postgres.resolved_user(), "appuser");
+        assert_eq!(postgres.password(), Some("secret"));
+        assert_eq!(postgres.resolved_password(), "secret");
+        assert!(!postgres.local_dummy_credentials());
+        assert_eq!(postgres.instance_identifier(), Some("custom-db"));
+        assert_eq!(postgres.init_sql(), "SELECT 1");
+        assert!(postgres.extensions().is_empty());
+
+        let vector = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.postgres]\nenabled = true\nextensions = [\"vector\"]\n",
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(vector.path()).expect("vector");
+        let postgres = manifest.services().postgres().expect("postgres config");
+        assert_eq!(postgres.extensions(), &["vector".to_string()]);
+
+        let bad_storage = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.postgres]\nallocated_storage = 0\n",
+        );
+        let error = FileManifestLoader::load_ether_manifest(bad_storage.path())
+            .expect_err("invalid storage");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error
+            .to_string()
+            .contains("[services.postgres].allocated_storage"));
+
+        let bad_engine = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.postgres]\nengine = \"bogus\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(bad_engine.path()).expect_err("invalid engine");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error.to_string().contains("[services.postgres].engine"));
+        assert!(error.to_string().contains("bogus"));
+
+        let mysql_vector = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.postgres]\nengine = \"mysql\"\nextensions = [\"vector\"]\n",
+        );
+        let error = FileManifestLoader::load_ether_manifest(mysql_vector.path())
+            .expect_err("vector on mysql");
+        assert!(matches!(error, EtherError::InvalidManifest(_)));
+        assert!(error.to_string().contains("[services.postgres].extensions"));
+
+        let unknown =
+            write_manifest("[sandbox]\nname = \"demo\"\n\n[services.postgres]\nbogus = true\n");
+        let error =
+            FileManifestLoader::load_ether_manifest(unknown.path()).expect_err("unknown field");
+        assert!(matches!(error, EtherError::ManifestParse(_)));
     }
 }

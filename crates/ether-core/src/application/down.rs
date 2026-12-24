@@ -1,15 +1,17 @@
 use super::lifecycle;
 use crate::domain::{
-    ministack_container_name, sandbox_network_name, EtherError, LifecycleEventKind, SandboxId,
-    SandboxRecord, SandboxState,
+    ministack_container_name, ministack_endpoint_url, sandbox_network_name, EtherError,
+    LifecycleEventKind, SandboxId, SandboxRecord, SandboxState, MINISTACK_CONTAINER_PORT,
 };
-use crate::ports::{Clock, ContainerRuntime, EventSink, SandboxStateRepository};
+use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
 pub struct DownUseCase<'a> {
     runtime: Option<&'a dyn ContainerRuntime>,
     repository: &'a mut dyn SandboxStateRepository,
     events: &'a mut dyn EventSink,
     clock: &'a dyn Clock,
+    cloud: Option<&'a dyn CloudProvisioner>,
+    db_instance_identifier: Option<String>,
 }
 
 impl<'a> DownUseCase<'a> {
@@ -24,7 +26,19 @@ impl<'a> DownUseCase<'a> {
             repository,
             events,
             clock,
+            cloud: None,
+            db_instance_identifier: None,
         }
+    }
+
+    pub fn with_cloud(mut self, cloud: &'a dyn CloudProvisioner) -> Self {
+        self.cloud = Some(cloud);
+        self
+    }
+
+    pub fn with_db_instance(mut self, identifier: Option<String>) -> Self {
+        self.db_instance_identifier = identifier;
+        self
     }
 
     pub async fn execute(&mut self, id: &SandboxId) -> Result<SandboxRecord, EtherError> {
@@ -38,6 +52,50 @@ impl<'a> DownUseCase<'a> {
             .as_ref()
             .and_then(|record| record.network_name.clone())
             .unwrap_or_else(|| sandbox_network_name(id));
+        let endpoint = existing
+            .as_ref()
+            .and_then(|record| {
+                record
+                    .endpoint_url
+                    .clone()
+                    .or_else(|| record.port.map(ministack_endpoint_url))
+            })
+            .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+        let db_identifier = existing
+            .as_ref()
+            .and_then(|record| record.database.as_ref())
+            .map(|database| database.instance_identifier.clone())
+            .or_else(|| self.db_instance_identifier.clone());
+
+        if let (Some(cloud), Some(identifier)) = (self.cloud, db_identifier.as_deref()) {
+            if let Err(error) = cloud.delete_db_instance(&endpoint, identifier) {
+                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                return Err(error);
+            }
+            if let Some(runtime) = self.runtime {
+                let statuses = match runtime.list_containers().await {
+                    Ok(statuses) => statuses,
+                    Err(error) => {
+                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                        return Err(error);
+                    }
+                };
+                let mut nested_error: Option<EtherError> = None;
+                for status in statuses {
+                    if status.name.contains(identifier) {
+                        if let Err(error) = runtime.stop_and_remove_container(&status.name).await {
+                            if nested_error.is_none() {
+                                nested_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = nested_error {
+                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                    return Err(error);
+                }
+            }
+        }
 
         if let Some(runtime) = self.runtime {
             if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
@@ -54,6 +112,9 @@ impl<'a> DownUseCase<'a> {
         let mut record =
             existing.unwrap_or_else(|| SandboxRecord::new(id.clone(), SandboxState::Stopped));
         record.mark_stopped(now_secs);
+        if let Some(database) = record.database.as_mut() {
+            database.mark_deleted();
+        }
         if record.container_name.is_none() {
             record.container_name = Some(container_name);
         }
@@ -135,5 +196,159 @@ mod tests {
         let saved = repository.load(&id).expect("load").expect("record");
         assert_eq!(saved.state, SandboxState::Stopped);
         assert_eq!(saved.container_id, None);
+    }
+
+    use crate::application::test_support::RecordingCloudProvisioner;
+    use crate::domain::{ContainerStatus, DatabaseEngine, RdsInstanceRecord};
+
+    fn database_record(identifier: &str, status: &str) -> RdsInstanceRecord {
+        RdsInstanceRecord {
+            service: "postgres".to_string(),
+            engine: DatabaseEngine::Postgres,
+            engine_version: "16".to_string(),
+            instance_class: "db.t3.micro".to_string(),
+            allocated_storage: 20,
+            instance_identifier: identifier.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 15432,
+            database: "ether".to_string(),
+            user: "ether".to_string(),
+            status: status.to_string(),
+            nested_container_name: None,
+            extensions: Vec::new(),
+            init_sql_applied: false,
+        }
+    }
+
+    #[test]
+    fn down_deletes_rds_instance_and_marks_database_deleted() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_database(Some(database_record("ether-sbx-1-postgres", "available")));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let runtime =
+            RecordingRuntime::new(calls.clone()).with_list_containers(vec![ContainerStatus::new(
+                "nested-1",
+                "ether-rds-ether-sbx-1-postgres",
+                true,
+                "running",
+                None,
+            )]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let stopped = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(Some("ether-sbx-1-postgres".to_string()))
+                .execute(&id),
+        )
+        .expect("down succeeds");
+
+        assert_eq!(
+            calls.snapshot(),
+            vec![
+                "cloud.delete_db_instance:ether-sbx-1-postgres".to_string(),
+                "runtime.list_containers".to_string(),
+                "runtime.stop_and_remove_container:ether-rds-ether-sbx-1-postgres".to_string(),
+                "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string(),
+                "runtime.remove_network:ether-net-sbx-1".to_string(),
+                "repo.save".to_string(),
+                "events.emit:SANDBOX_STOPPED".to_string(),
+            ]
+        );
+        let saved_database = stopped.database.expect("database record");
+        assert_eq!(saved_database.status, "deleted");
+        let saved = repository.load(&id).expect("load").expect("record");
+        assert_eq!(saved.database.expect("database").status, "deleted");
+
+        let plain_calls = CallLog::new();
+        let plain_id = SandboxId::new("sbx-2").expect("id");
+        let mut plain_repository = RecordingRepository::new(plain_calls.clone());
+        let plain_runtime = RecordingRuntime::new(plain_calls.clone());
+        let plain_cloud = RecordingCloudProvisioner::new(plain_calls.clone());
+        let mut plain_events = RecordingEventSink::new(plain_calls.clone());
+        let plain = block_on(
+            DownUseCase::new(
+                Some(&plain_runtime),
+                &mut plain_repository,
+                &mut plain_events,
+                &clock,
+            )
+            .with_cloud(&plain_cloud)
+            .execute(&plain_id),
+        )
+        .expect("plain down succeeds");
+        assert_eq!(plain.state, SandboxState::Stopped);
+        assert_eq!(
+            plain_calls.snapshot(),
+            vec![
+                "runtime.stop_and_remove_container:ether-sandbox-sbx-2-ministack".to_string(),
+                "runtime.remove_network:ether-net-sbx-2".to_string(),
+                "repo.save".to_string(),
+                "events.emit:SANDBOX_STOPPED".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn down_emits_sandbox_error_when_rds_delete_fails() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let original = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_database(Some(database_record("ether-sbx-1-postgres", "available")));
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![original.clone()]);
+        let runtime = RecordingRuntime::new(calls.clone());
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_delete_error("rds delete failed");
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let result = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(Some("ether-sbx-1-postgres".to_string()))
+                .execute(&id),
+        );
+        assert!(result.is_err());
+
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        assert!(last
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !detail.is_empty()));
+        assert!(!recorded_events
+            .iter()
+            .any(|event| event.kind == LifecycleEventKind::SandboxStopped));
+        let recorded_calls = calls.snapshot();
+        assert!(
+            recorded_calls.contains(&"cloud.delete_db_instance:ether-sbx-1-postgres".to_string())
+        );
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.starts_with("runtime.remove_network")));
+        assert!(!recorded_calls.iter().any(|call| call == "repo.save"));
+        let persisted = repository.load(&id).expect("load").expect("record");
+        assert_eq!(persisted, original);
     }
 }

@@ -15,14 +15,24 @@ fi
 cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --workspace
 BIN="$REPO_ROOT/target/debug/ether"
 SANDBOX="$(mktemp -d)"
+PG_SANDBOX=""
+PGVECTOR_SANDBOX=""
 
 cleanup() {
   status=$?
   set +e
-  if [ -n "${SANDBOX:-}" ] && [ -d "$SANDBOX" ] && [ -x "$BIN" ]; then
-    (cd "$SANDBOX" && "$BIN" prune --all --json >/dev/null 2>&1)
-  fi
+  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX"; do
+    if [ -n "$sandbox_dir" ] && [ -d "$sandbox_dir" ] && [ -x "$BIN" ]; then
+      (cd "$sandbox_dir" && "$BIN" prune --all --json >/dev/null 2>&1)
+    fi
+  done
   rm -rf "$SANDBOX"
+  if [ -n "$PG_SANDBOX" ]; then
+    rm -rf "$PG_SANDBOX"
+  fi
+  if [ -n "$PGVECTOR_SANDBOX" ]; then
+    rm -rf "$PGVECTOR_SANDBOX"
+  fi
   if command -v docker >/dev/null 2>&1; then
     local container_names=""
     local network_names=""
@@ -30,6 +40,10 @@ cleanup() {
     network_names="$(docker network ls --format '{{.Name}}' 2>/dev/null || true)"
     if grep -q '^ether-sandbox-' <<<"$container_names"; then
       echo "orphaned ether-sandbox containers remain" >&2
+      status=1
+    fi
+    if grep -Eq 'ether-.*-postgres' <<<"$container_names"; then
+      echo "orphaned ether RDS containers remain" >&2
       status=1
     fi
     if grep -q '^ether-net-' <<<"$network_names"; then
@@ -287,5 +301,205 @@ import os
 
 assert not os.path.exists(checkpoint_path), checkpoint_path
 PY
+
+
+echo "==> postgres RDS provision, query, status, down, and prune"
+PG_SANDBOX="$(mktemp -d)"
+cd "$PG_SANDBOX"
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "default"
+startup_timeout_ms = 60000
+
+[cloud.ministack]
+port = 4566
+rds_base_port = 15532
+
+[services.postgres]
+enabled = true
+TOML
+run_capture pg-up up.json timeout 180 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+postgres = data["services"]["postgres"]
+assert postgres["engine"] == "postgres", postgres
+assert postgres["engine_version"] == "16", postgres
+assert postgres["instance_class"] == "db.t3.micro", postgres
+assert postgres["allocated_storage"] == 20, postgres
+assert postgres["instance_identifier"] == "ether-default-postgres", postgres
+assert postgres["host"] == "127.0.0.1", postgres
+assert postgres["port"] == 15532, postgres
+assert postgres["database"] == "ether", postgres
+assert postgres["user"] == "ether", postgres
+assert postgres["password"] == "ether-local", postgres
+assert postgres["local_dummy_credentials"] is True, postgres
+assert postgres["status"] == "available", postgres
+assert postgres["available"] is True, postgres
+assert postgres["extensions"] == [], postgres
+assert postgres["init_sql_applied"] is False, postgres
+env = data["env"]
+assert env["DATABASE_URL"] == "postgres://ether:ether-local@127.0.0.1:15532/ether", env
+for key, expected in [
+    ("PGHOST", "127.0.0.1"),
+    ("PGPORT", "15532"),
+    ("PGUSER", "ether"),
+    ("PGPASSWORD", "ether-local"),
+    ("PGDATABASE", "ether"),
+]:
+    assert env[key] == expected, env
+keys = list(env.keys())
+expected_tail = [
+    "DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+]
+assert keys[-len(expected_tail):] == expected_tail, keys
+PY
+python3 - "$PG_SANDBOX/.ether/sandboxes/default.json" <<'PY'
+import json, sys
+
+checkpoint = json.load(open(sys.argv[1], encoding="utf-8"))
+database = checkpoint["database"]
+assert database["instance_identifier"] == "ether-default-postgres", database
+assert database["port"] == 15532, database
+assert database["status"] == "available", database
+PY
+docker inspect ether-sandbox-default-ministack > inspect-pg.json
+python3 - inspect-pg.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+assert "RDS_BASE_PORT=15532" in env, sorted(env)
+assert "DOCKER_NETWORK=ether-net-default" in env, sorted(env)
+PY
+run_capture pg-query query.out python3 "$REPO_ROOT/scripts/pg-smoke.py" \
+  --host 127.0.0.1 --port 15532 --database ether --user ether \
+  --password ether-local --query "SELECT 1"
+grep -q '1' query.out
+run_capture pg-status status.json "$BIN" status --json
+python3 - status.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "status", resp
+database = resp["data"]["database"]
+assert database["engine"] == "postgres", database
+assert database["instance_identifier"] == "ether-default-postgres", database
+assert database["port"] == 15532, database
+assert database["status"] == "available", database
+assert database["available"] is True, database
+PY
+run_capture pg-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["status"] == "STOPPED", resp["data"]
+assert resp["data"]["rds_instance"] == "ether-default-postgres", resp["data"]
+PY
+run_capture pg-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "default" in resp["data"]["removed_sandboxes"], resp["data"]
+assert "ether-default-postgres" in resp["data"]["removed_rds_instances"], resp["data"]
+PY
+if docker ps -a --format '{{.Names}}' | grep -Eq 'ether-sandbox-default|ether-default-postgres'; then
+  echo "orphaned postgres smoke container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -Eq '^ether-net-default$'; then
+  echo "orphaned postgres smoke network remains" >&2
+  exit 1
+fi
+python3 - <<'PY'
+import socket
+import time
+
+last_error = None
+for _ in range(20):
+    sock = socket.socket()
+    sock.settimeout(1)
+    try:
+        sock.connect(("127.0.0.1", 15532))
+    except OSError as error:
+        last_error = error
+        break
+    finally:
+        sock.close()
+    time.sleep(0.5)
+else:
+    raise AssertionError("RDS host port 15532 is still accepting connections")
+assert last_error is not None
+PY
+
+if [ "${ETHER_SMOKE_FULL_IMAGE:-0}" = "1" ]; then
+  echo "==> full-image pgvector extension and init_sql seeding"
+  PGVECTOR_SANDBOX="$(mktemp -d)"
+  cd "$PGVECTOR_SANDBOX"
+  cat > .ether.toml <<'TOML'
+[sandbox]
+name = "defaultpg"
+startup_timeout_ms = 120000
+
+[cloud.ministack]
+port = 4566
+full_image = true
+rds_base_port = 15533
+
+[services.postgres]
+enabled = true
+extensions = ["vector"]
+init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_smoke VALUES (1);"
+TOML
+  run_capture pgvector-up up.json timeout 300 "$BIN" up --json
+  python3 - up.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "up", resp
+postgres = resp["data"]["services"]["postgres"]
+assert postgres["instance_identifier"] == "ether-defaultpg-postgres", postgres
+assert postgres["port"] == 15533, postgres
+assert postgres["extensions"] == ["vector"], postgres
+assert postgres["init_sql_applied"] is True, postgres
+PY
+  run_capture pgvector-ext vector.out python3 "$REPO_ROOT/scripts/pg-smoke.py" \
+    --host 127.0.0.1 --port 15533 --database ether --user ether \
+    --password ether-local --query "SELECT extversion FROM pg_extension WHERE extname='vector'"
+  test -s vector.out
+  run_capture pgvector-table table.out python3 "$REPO_ROOT/scripts/pg-smoke.py" \
+    --host 127.0.0.1 --port 15533 --database ether --user ether \
+    --password ether-local --query "SELECT count(*) FROM ether_smoke"
+  grep -q '1' table.out
+  run_capture pgvector-down down.json "$BIN" down --json
+  run_capture pgvector-prune prune.json "$BIN" prune --all --json
+  python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "ether-defaultpg-postgres" in resp["data"]["removed_rds_instances"], resp["data"]
+PY
+  if docker ps -a --format '{{.Names}}' | grep -Eq 'ether-sandbox-defaultpg|ether-defaultpg-postgres'; then
+    echo "orphaned pgvector smoke container remains" >&2
+    exit 1
+  fi
+  if docker network ls --format '{{.Name}}' | grep -Eq '^ether-net-defaultpg$'; then
+    echo "orphaned pgvector smoke network remains" >&2
+    exit 1
+  fi
+fi
 
 echo "Container smoke passed"

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{EtherError, PortBinding};
+use super::{EtherError, PortBinding, RdsInstanceRecord};
 
 macro_rules! define_managed_label {
     ($key:literal, $value:literal) => {
@@ -144,6 +144,7 @@ pub struct SandboxRecord {
     pub warnings: Vec<String>,
     pub nested_containers: bool,
     pub runtime_socket: Option<String>,
+    pub database: Option<RdsInstanceRecord>,
 }
 
 impl SandboxRecord {
@@ -165,6 +166,7 @@ impl SandboxRecord {
             warnings: Vec::new(),
             nested_containers: false,
             runtime_socket: None,
+            database: None,
         }
     }
 
@@ -220,6 +222,11 @@ impl SandboxRecord {
         self
     }
 
+    pub fn with_database(mut self, database: Option<RdsInstanceRecord>) -> Self {
+        self.database = database;
+        self
+    }
+
     pub fn with_timestamps(
         mut self,
         started_at_unix_secs: Option<u64>,
@@ -250,6 +257,22 @@ pub struct SandboxStatusReport {
     pub uptime_seconds: Option<u64>,
     pub ports: Vec<PortBinding>,
     pub endpoint_url: Option<String>,
+    pub database: Option<DatabaseStatusReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseStatusReport {
+    pub engine: String,
+    pub engine_version: String,
+    pub instance_class: String,
+    pub allocated_storage: u16,
+    pub instance_identifier: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub status: String,
+    pub available: bool,
 }
 
 #[cfg(test)]
