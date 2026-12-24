@@ -1,0 +1,87 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve repository root")
+}
+
+fn read_repo_file(path: &str) -> String {
+    fs::read_to_string(repo_root().join(path))
+        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
+}
+
+#[test]
+fn repository_ci_and_codeloop_config_enforce_quality_gates() {
+    let config = read_repo_file(".codeloop/config.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&config).expect("valid .codeloop/config.json");
+    let gates = parsed["verification"]["gates"]
+        .as_array()
+        .expect("verification gates array");
+    let commands: Vec<&str> = gates
+        .iter()
+        .map(|gate| gate["command"].as_str().expect("gate command"))
+        .collect();
+    for required in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test --workspace",
+        "bash scripts/smoke-cli.sh oss",
+        "bash scripts/smoke-cli.sh pro",
+    ] {
+        assert!(
+            commands.contains(&required),
+            "missing required quality gate: {required}"
+        );
+    }
+
+    let legacy_path = repo_root().join(".agyloop.json");
+    let metadata = fs::symlink_metadata(&legacy_path).expect("legacy config exists");
+    assert!(
+        metadata.file_type().is_symlink(),
+        ".agyloop.json must be a symlink"
+    );
+    let legacy = read_repo_file(".agyloop.json");
+    assert_eq!(
+        legacy, config,
+        ".agyloop.json must match .codeloop/config.json"
+    );
+
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for token in [
+        "rhysd/actionlint@v1.7.12",
+        "ajxcodes/auto-tag",
+        "package-json: 'false'",
+        "create-release: 'true'",
+        "$MAJOR_TAG",
+        "${MAJOR_TAG}.x",
+        "latest",
+        "'phase/**'",
+        "'feature/**'",
+        "scripts/smoke-cli.sh",
+        "CLI Smoke",
+    ] {
+        assert!(ci.contains(token), "ci.yml must contain {token:?}");
+    }
+
+    let critique = read_repo_file(".github/workflows/critique.yml");
+    for token in [
+        "ajxcodes/critique",
+        "standards_path: '.github/critique.md'",
+        "update_pr_description",
+        "post_inline_comments",
+        "post_summary_comment",
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+    ] {
+        assert!(
+            critique.contains(token),
+            "critique.yml must contain {token:?}"
+        );
+    }
+}
