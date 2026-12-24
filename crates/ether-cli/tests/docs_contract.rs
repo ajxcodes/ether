@@ -375,3 +375,59 @@ fn readme_documents_elasticache_redis_valkey_memcached_and_redaction() {
         assert!(readme.contains(token), "README.md must contain {token:?}");
     }
 }
+
+#[test]
+fn readme_documents_messaging_resources_and_redaction() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "[[secrets]]",
+        "[[queues]]",
+        "[[topics]]",
+        "[[subscriptions]]",
+        "[[event_buses]]",
+        "[[event_rules]]",
+        "[[event_targets]]",
+        "value_env",
+        "dead_letter_queue",
+        "max_receive_count",
+        "content_based_deduplication",
+        "visibility_timeout_seconds",
+        "event_pattern",
+        "raw_message_delivery",
+        "CreateSecret",
+        "PutSecretValue",
+        "DescribeSecret",
+        "DeleteSecret",
+        "CreateQueue",
+        "GetQueueUrl",
+        "GetQueueAttributes",
+        "DeleteQueue",
+        "CreateTopic",
+        "Subscribe",
+        "Unsubscribe",
+        "DeleteTopic",
+        "CreateEventBus",
+        "PutRule",
+        "PutTargets",
+        "RemoveTargets",
+        "DeleteRule",
+        "DeleteEventBus",
+        "ETHER_SECRET_",
+        "ETHER_QUEUE_",
+        "ETHER_TOPIC_",
+        "ETHER_EVENT_BUS_",
+        "<redacted>",
+        "RESOURCES_PROVISIONED",
+        "RESOURCES_CLEANED",
+        "removed_secrets",
+        "removed_queues",
+        "removed_topics",
+        "removed_subscriptions",
+        "removed_event_buses",
+        "removed_event_rules",
+        "removed_event_targets",
+        "secretsmanager",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+}

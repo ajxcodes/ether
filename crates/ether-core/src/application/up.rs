@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 
 use super::lifecycle;
+use super::resources::{cleanup_resources, provision_resources};
 use crate::domain::{
     managed_labels, memcached_instance_identifier, ministack_container_name,
     ministack_endpoint_url, rds_instance_identifier, redis_instance_identifier,
     sandbox_network_name, CacheEndpoint, CacheEngine, CacheInstanceRecord, CacheProvisionRequest,
-    ContainerSpec, EtherError, EtherManifest, ExecuteSqlRequest, LifecycleEventKind,
-    NestedContainerSupport, PortBinding, RdsInstance, RdsInstanceRecord, RdsProvisionRequest,
-    SandboxId, SandboxRecord, SandboxState, VolumeMount, MINISTACK_CONTAINER_PORT, ROLE_MINISTACK,
-    ROLE_NETWORK,
+    ContainerSpec, EtherError, EtherManifest, EventTargetSource, ExecuteSqlRequest,
+    LifecycleEventKind, NestedContainerSupport, PortBinding, RdsInstance, RdsInstanceRecord,
+    RdsProvisionRequest, SandboxId, SandboxRecord, SandboxState, VolumeMount,
+    MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -188,6 +189,34 @@ impl<'a> UpUseCase<'a> {
         {
             enabled_services.push("elasticache".to_string());
         }
+        let resources = manifest.resources();
+        let mut require_service = |required: &str| {
+            if !enabled_services.iter().any(|service| service == required) {
+                enabled_services.push(required.to_string());
+            }
+        };
+        if !resources.secrets().is_empty() {
+            require_service("secretsmanager");
+        }
+        if !resources.queues().is_empty()
+            || !resources.subscriptions().is_empty()
+            || resources
+                .event_targets()
+                .iter()
+                .any(|target| matches!(target.source(), EventTargetSource::Queue(_)))
+        {
+            require_service("sqs");
+        }
+        if !resources.topics().is_empty() || !resources.subscriptions().is_empty() {
+            require_service("sns");
+        }
+        if !resources.event_buses().is_empty()
+            || !resources.event_rules().is_empty()
+            || !resources.event_targets().is_empty()
+        {
+            require_service("eventbridge");
+        }
+        drop(require_service);
         let mut env = BTreeMap::new();
         if !enabled_services.is_empty() {
             env.insert("SERVICES".to_string(), enabled_services.join(","));
@@ -487,6 +516,29 @@ impl<'a> UpUseCase<'a> {
                 }
             }
         }
+        if phase_error.is_none() && !manifest.resources().is_empty() {
+            if let Err(error) = provision_resources(
+                self.cloud,
+                &endpoint,
+                manifest.resources(),
+                &mut record.resources,
+            ) {
+                phase_error = Some(error);
+            } else if let Err(error) = self.repository.save(&record) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() && !manifest.resources().is_empty() {
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::ResourcesProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                Some(record.resources.event_detail_json()),
+            ) {
+                phase_error = Some(error);
+            }
+        }
         if phase_error.is_none() {
             if let Err(error) = self.emit_event(
                 &id,
@@ -500,6 +552,12 @@ impl<'a> UpUseCase<'a> {
         }
 
         if let Some(error) = phase_error {
+            let resource_secrets: Vec<&str> = manifest
+                .resources()
+                .secrets()
+                .iter()
+                .map(|secret| secret.value())
+                .collect();
             return Err(self
                 .fail_and_cleanup(
                     &id,
@@ -512,6 +570,7 @@ impl<'a> UpUseCase<'a> {
                     redis_request.as_ref(),
                     memcached_request.as_ref(),
                     &endpoint,
+                    &resource_secrets,
                 )
                 .await);
         }
@@ -608,6 +667,7 @@ impl<'a> UpUseCase<'a> {
         redis_request: Option<&CacheProvisionRequest>,
         memcached_request: Option<&CacheProvisionRequest>,
         endpoint: &str,
+        resource_secrets: &[&str],
     ) -> EtherError {
         let mut secrets: Vec<&str> = Vec::new();
         if let Some(request) = database_request {
@@ -618,6 +678,7 @@ impl<'a> UpUseCase<'a> {
                 secrets.push(token);
             }
         }
+        secrets.extend_from_slice(resource_secrets);
         let failure = self.fail_event_redacted(id, start_ms, error, &secrets);
         if let Some(request) = database_request {
             let _ = self
@@ -655,6 +716,10 @@ impl<'a> UpUseCase<'a> {
                     memcached.mark_failed();
                 }
             }
+        }
+        if !record.resources.is_empty() {
+            let _ = cleanup_resources(self.cloud, endpoint, &mut record.resources, true);
+            record.resources.mark_failed();
         }
         let _ = self.runtime.stop_and_remove_container(container_name).await;
         let _ = self.runtime.remove_network(network_name).await;
@@ -716,12 +781,34 @@ fn redact_text(text: &str, secrets: &[&str]) -> String {
             continue;
         }
         redacted = redacted.replace(secret, "<redacted>");
+        let json_escaped = json_escape_component(secret);
+        if json_escaped != *secret {
+            redacted = redacted.replace(&json_escaped, "<redacted>");
+        }
         let encoded = form_encode_component(secret);
         if encoded != *secret {
             redacted = redacted.replace(&encoded, "<redacted>");
         }
     }
     redacted
+}
+
+fn json_escape_component(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn form_encode_component(value: &str) -> String {
@@ -2048,5 +2135,322 @@ mod tests {
             saved.memcached.expect("failed memcached record").status,
             "failed"
         );
+    }
+
+    use crate::domain::ResourcesConfig;
+
+    fn resources_config() -> ResourcesConfig {
+        use crate::domain::{
+            EventBusConfig, EventRuleConfig, EventRuleState, EventTargetConfig, EventTargetSource,
+            QueueConfig, SecretConfig, SubscriptionConfig, TopicConfig,
+        };
+        let z_dlq =
+            QueueConfig::from_parts("z-dlq", false, false, None, None, None, None, None, None)
+                .expect("dlq");
+        let a_queue = QueueConfig::from_parts(
+            "a-queue",
+            false,
+            false,
+            Some(45),
+            None,
+            None,
+            None,
+            Some("z-dlq".to_string()),
+            None,
+        )
+        .expect("queue");
+        ResourcesConfig::new(
+            vec![
+                SecretConfig::new("app/custom", None, "super-secret-custom").expect("secret"),
+                SecretConfig::new("app/env", None, "env-secret-value").expect("secret"),
+            ],
+            vec![a_queue, z_dlq],
+            vec![TopicConfig::new("smoke-topic").expect("topic")],
+            vec![SubscriptionConfig::new("smoke-topic", "a-queue", true).expect("subscription")],
+            vec![EventBusConfig::new("smoke-bus").expect("bus")],
+            vec![EventRuleConfig::new(
+                "smoke-bus",
+                "smoke-rule",
+                "{\"source\":[\"test\"]}",
+                EventRuleState::Enabled,
+                None,
+            )
+            .expect("rule")],
+            vec![EventTargetConfig::new(
+                "smoke-bus",
+                "smoke-rule",
+                "smoke-target",
+                EventTargetSource::Queue("a-queue".to_string()),
+                Some("{\"constant\":true}".to_string()),
+            )
+            .expect("target")],
+        )
+        .expect("resources config")
+    }
+
+    fn manifest_with_resources() -> EtherManifest {
+        manifest_with_ministack(ministack_config(
+            false,
+            &["s3", "dynamodb"],
+            NestedContainerConfig::default(),
+        ))
+        .with_resources(resources_config())
+    }
+
+    #[test]
+    fn up_provisions_messaging_resources_in_dependency_order_and_emits_resource_event() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = manifest_with_resources();
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+        let recorded_calls = calls.snapshot();
+        let cache_position = recorded_calls
+            .iter()
+            .position(|call| call.starts_with("cloud.wait_until_ready"))
+            .expect("wait ready");
+        let provision_position = recorded_calls
+            .iter()
+            .position(|call| call == "cloud.ensure_secret:app/custom")
+            .expect("first secret");
+        let provisioned_event_position = recorded_calls
+            .iter()
+            .position(|call| call == "events.emit:RESOURCES_PROVISIONED")
+            .expect("resources event");
+        let seed_position = recorded_calls
+            .iter()
+            .position(|call| call == "events.emit:SEED_COMPLETED")
+            .expect("seed event");
+        assert!(cache_position < provision_position, "{recorded_calls:?}");
+        assert!(
+            provision_position < provisioned_event_position,
+            "{recorded_calls:?}"
+        );
+        assert!(
+            provisioned_event_position < seed_position,
+            "{recorded_calls:?}"
+        );
+
+        let resource_calls: Vec<&str> = recorded_calls
+            .iter()
+            .map(String::as_str)
+            .filter(|call| {
+                call.starts_with("cloud.ensure_secret")
+                    || call.starts_with("cloud.ensure_queue")
+                    || call.starts_with("cloud.ensure_topic")
+                    || call.starts_with("cloud.ensure_subscription")
+                    || call.starts_with("cloud.ensure_event_bus")
+                    || call.starts_with("cloud.ensure_event_rule")
+                    || call.starts_with("cloud.ensure_event_target")
+            })
+            .collect();
+        assert_eq!(
+            resource_calls,
+            vec![
+                "cloud.ensure_secret:app/custom",
+                "cloud.ensure_secret:app/env",
+                "cloud.ensure_queue:z-dlq",
+                "cloud.ensure_queue:a-queue",
+                "cloud.ensure_topic:smoke-topic",
+                "cloud.ensure_subscription:smoke-topic->a-queue",
+                "cloud.ensure_event_bus:smoke-bus",
+                "cloud.ensure_event_rule:smoke-bus/smoke-rule",
+                "cloud.ensure_event_target:smoke-bus/smoke-rule/smoke-target",
+            ]
+        );
+        let queue_requests = cloud.captured_queue_requests();
+        assert_eq!(queue_requests[0].name, "z-dlq");
+        assert_eq!(queue_requests[1].name, "a-queue");
+        assert_eq!(
+            queue_requests[1].dead_letter_queue_arn.as_deref(),
+            Some("arn:aws:sqs:us-east-1:000000000000:z-dlq")
+        );
+        assert_eq!(queue_requests[1].max_receive_count, Some(5));
+        assert_eq!(queue_requests[1].visibility_timeout_seconds, 45);
+        let subscription_requests = cloud.captured_subscription_requests();
+        assert_eq!(
+            subscription_requests[0].topic_arn,
+            "arn:aws:sns:us-east-1:000000000000:smoke-topic"
+        );
+        assert_eq!(
+            subscription_requests[0].queue_arn,
+            "arn:aws:sqs:us-east-1:000000000000:a-queue"
+        );
+        let target_requests = cloud.captured_event_target_requests();
+        assert_eq!(
+            target_requests[0].target_arn,
+            "arn:aws:sqs:us-east-1:000000000000:a-queue"
+        );
+        assert_eq!(
+            target_requests[0].input.as_deref(),
+            Some("{\"constant\":true}")
+        );
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert_eq!(
+            spec.env.get("SERVICES").map(String::as_str),
+            Some("s3,dynamodb,secretsmanager,sqs,sns,eventbridge")
+        );
+        let recorded_events = events.events();
+        let provisioned = recorded_events
+            .iter()
+            .find(|event| event.kind == LifecycleEventKind::ResourcesProvisioned)
+            .expect("resources provisioned event");
+        assert_eq!(
+            provisioned.detail.as_deref(),
+            Some(record.resources.event_detail_json().as_str())
+        );
+        assert!(
+            recorded_events
+                .iter()
+                .position(|event| event.kind == LifecycleEventKind::ResourcesProvisioned)
+                < recorded_events
+                    .iter()
+                    .position(|event| event.kind == LifecycleEventKind::SeedCompleted)
+        );
+        assert_eq!(record.resources.secrets.len(), 2);
+        assert!(record
+            .resources
+            .secrets
+            .iter()
+            .all(|secret| secret.status == "available"));
+        assert!(record
+            .resources
+            .queues
+            .iter()
+            .all(|queue| queue.status == "available"));
+        for event in &recorded_events {
+            if let Some(detail) = &event.detail {
+                assert!(!detail.contains("super-secret-custom"), "{detail}");
+                assert!(!detail.contains("env-secret-value"), "{detail}");
+            }
+        }
+        let serialized = format!("{:?}", record.resources);
+        assert!(!serialized.contains("super-secret-custom"));
+        assert!(!serialized.contains("env-secret-value"));
+    }
+
+    #[test]
+    fn up_cleans_up_partial_messaging_resources_in_reverse_order_and_redacts_secret_on_failure() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone()).with_resource_ensure_error(
+            "event_target:smoke-bus/smoke-rule/smoke-target",
+            "target failed echoing super-secret-custom and env-secret-value",
+        );
+        let manifest = manifest_with_resources();
+
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        let error = result.expect_err("up fails");
+        let message = error.to_string();
+        assert!(message.contains("<redacted>"), "{message}");
+        assert!(!message.contains("super-secret-custom"), "{message}");
+        assert!(!message.contains("env-secret-value"), "{message}");
+        let recorded_events = events.events();
+        assert!(!recorded_events
+            .iter()
+            .any(|event| event.kind == LifecycleEventKind::ResourcesProvisioned));
+        assert!(!recorded_events
+            .iter()
+            .any(|event| event.kind == LifecycleEventKind::SeedCompleted));
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("error detail");
+        assert!(detail.contains("<redacted>"), "{detail}");
+        assert!(!detail.contains("super-secret-custom"), "{detail}");
+        assert!(!detail.contains("env-secret-value"), "{detail}");
+
+        let recorded_calls = calls.snapshot();
+        let delete_calls: Vec<&str> = recorded_calls
+            .iter()
+            .map(String::as_str)
+            .filter(|call| {
+                call.starts_with("cloud.delete_event_target")
+                    || call.starts_with("cloud.delete_event_rule")
+                    || call.starts_with("cloud.delete_event_bus")
+                    || call.starts_with("cloud.delete_subscription")
+                    || call.starts_with("cloud.delete_topic")
+                    || call.starts_with("cloud.delete_queue")
+                    || call.starts_with("cloud.delete_secret")
+            })
+            .collect();
+        assert_eq!(
+            delete_calls,
+            vec![
+                "cloud.delete_event_rule:smoke-bus/smoke-rule",
+                "cloud.delete_event_bus:smoke-bus",
+                "cloud.delete_subscription:arn:aws:sns:us-east-1:000000000000:smoke-topic:a-queue",
+                "cloud.delete_topic:arn:aws:sns:us-east-1:000000000000:smoke-topic",
+                "cloud.delete_queue:http://localhost:4566/000000000000/a-queue",
+                "cloud.delete_queue:http://localhost:4566/000000000000/z-dlq",
+                "cloud.delete_secret:app/env",
+                "cloud.delete_secret:app/custom",
+            ]
+        );
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
+        let id = SandboxId::new("sbx-1").expect("id");
+        let saved = repository.load(&id).expect("load").expect("failed record");
+        assert_eq!(saved.state, SandboxState::Failed);
+        assert!(saved
+            .resources
+            .secrets
+            .iter()
+            .all(|secret| secret.status == "deleted"));
+        assert!(saved
+            .resources
+            .queues
+            .iter()
+            .all(|queue| queue.status == "deleted"));
+
+        let secret_calls = CallLog::new();
+        let secret_runtime = RecordingRuntime::new(secret_calls.clone());
+        let mut secret_repository = RecordingRepository::new(secret_calls.clone());
+        let mut secret_events = RecordingEventSink::new(secret_calls.clone());
+        let secret_cloud = RecordingCloudProvisioner::new(secret_calls.clone())
+            .with_resource_ensure_error("secret:app/custom", "leak super-secret-custom");
+        let result = block_on(
+            UpUseCase::new(
+                &secret_runtime,
+                &mut secret_repository,
+                &mut secret_events,
+                &clock,
+                &secret_cloud,
+            )
+            .execute(&manifest),
+        );
+        let error = result.expect_err("secret failure");
+        assert!(error.to_string().contains("<redacted>"), "{error}");
+        assert!(
+            !error.to_string().contains("super-secret-custom"),
+            "{error}"
+        );
+        let recorded_events = secret_events.events();
+        let last = recorded_events.last().expect("error event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(detail.contains("<redacted>"), "{detail}");
+        assert!(!detail.contains("super-secret-custom"), "{detail}");
+        assert!(!recorded_events.iter().any(|event| event.kind
+            == LifecycleEventKind::ResourcesProvisioned
+            || event.kind == LifecycleEventKind::SeedCompleted));
     }
 }

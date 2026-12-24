@@ -3,7 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ministack_endpoint_url, CacheEndpoint, CacheEngine, DatabaseEngine, EtherError, SandboxId,
+    ministack_endpoint_url, normalize_env_key, CacheEndpoint, CacheEngine, DatabaseEngine,
+    EtherError, ResourcesRecord, SandboxId, LOCAL_DUMMY_SECRET_VALUE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,6 +390,36 @@ impl MemcachedEnvBindings {
     }
 }
 
+pub fn resource_environment_pairs(record: &ResourcesRecord) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for secret in &record.secrets {
+        let key = normalize_env_key(&secret.name);
+        pairs.push((format!("ETHER_SECRET_{key}_ARN"), secret.arn.clone()));
+        pairs.push((
+            format!("ETHER_SECRET_{key}"),
+            if secret.local_dummy_credentials {
+                LOCAL_DUMMY_SECRET_VALUE.to_string()
+            } else {
+                "<redacted>".to_string()
+            },
+        ));
+    }
+    for queue in &record.queues {
+        let key = normalize_env_key(&queue.name);
+        pairs.push((format!("ETHER_QUEUE_{key}_URL"), queue.queue_url.clone()));
+        pairs.push((format!("ETHER_QUEUE_{key}_ARN"), queue.queue_arn.clone()));
+    }
+    for topic in &record.topics {
+        let key = normalize_env_key(&topic.name);
+        pairs.push((format!("ETHER_TOPIC_{key}_ARN"), topic.topic_arn.clone()));
+    }
+    for bus in &record.event_buses {
+        let key = normalize_env_key(&bus.name);
+        pairs.push((format!("ETHER_EVENT_BUS_{key}"), bus.name.clone()));
+    }
+    pairs
+}
+
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.as_bytes() {
@@ -700,5 +731,93 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn resource_env_bindings_order_local_dummy_and_redaction() {
+        use crate::domain::{
+            EventBusRecord, QueueRecord, ResourcesRecord, SecretRecord, TopicRecord,
+        };
+        let record = ResourcesRecord {
+            secrets: vec![
+                SecretRecord {
+                    name: "ether/smoke/dummy".to_string(),
+                    arn: "arn:aws:secretsmanager:us-east-1:0:secret:dummy".to_string(),
+                    description: None,
+                    local_dummy_credentials: true,
+                    status: "available".to_string(),
+                },
+                SecretRecord {
+                    name: "ether/smoke/custom".to_string(),
+                    arn: "arn:aws:secretsmanager:us-east-1:0:secret:custom".to_string(),
+                    description: None,
+                    local_dummy_credentials: false,
+                    status: "available".to_string(),
+                },
+            ],
+            queues: vec![QueueRecord {
+                name: "ether-smoke-queue".to_string(),
+                queue_url: "http://localhost:4566/000000000000/ether-smoke-queue".to_string(),
+                queue_arn: "arn:aws:sqs:us-east-1:0:ether-smoke-queue".to_string(),
+                fifo: false,
+                status: "available".to_string(),
+            }],
+            topics: vec![TopicRecord {
+                name: "ether-smoke-topic".to_string(),
+                topic_arn: "arn:aws:sns:us-east-1:0:ether-smoke-topic".to_string(),
+                status: "available".to_string(),
+            }],
+            subscriptions: Vec::new(),
+            event_buses: vec![EventBusRecord {
+                name: "ether-smoke-bus".to_string(),
+                status: "available".to_string(),
+            }],
+            event_rules: Vec::new(),
+            event_targets: Vec::new(),
+        };
+        let pairs = resource_environment_pairs(&record);
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "ETHER_SECRET_ETHER_SMOKE_DUMMY_ARN".to_string(),
+                    "arn:aws:secretsmanager:us-east-1:0:secret:dummy".to_string()
+                ),
+                (
+                    "ETHER_SECRET_ETHER_SMOKE_DUMMY".to_string(),
+                    "ether-local".to_string()
+                ),
+                (
+                    "ETHER_SECRET_ETHER_SMOKE_CUSTOM_ARN".to_string(),
+                    "arn:aws:secretsmanager:us-east-1:0:secret:custom".to_string()
+                ),
+                (
+                    "ETHER_SECRET_ETHER_SMOKE_CUSTOM".to_string(),
+                    "<redacted>".to_string()
+                ),
+                (
+                    "ETHER_QUEUE_ETHER_SMOKE_QUEUE_URL".to_string(),
+                    "http://localhost:4566/000000000000/ether-smoke-queue".to_string()
+                ),
+                (
+                    "ETHER_QUEUE_ETHER_SMOKE_QUEUE_ARN".to_string(),
+                    "arn:aws:sqs:us-east-1:0:ether-smoke-queue".to_string()
+                ),
+                (
+                    "ETHER_TOPIC_ETHER_SMOKE_TOPIC_ARN".to_string(),
+                    "arn:aws:sns:us-east-1:0:ether-smoke-topic".to_string()
+                ),
+                (
+                    "ETHER_EVENT_BUS_ETHER_SMOKE_BUS".to_string(),
+                    "ether-smoke-bus".to_string()
+                ),
+            ]
+        );
+        for (key, value) in &pairs {
+            if key == "ETHER_SECRET_ETHER_SMOKE_CUSTOM" {
+                assert_eq!(value, "<redacted>");
+            }
+            assert!(!value.contains("super-secret"));
+        }
     }
 }

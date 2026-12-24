@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{CacheInstanceRecord, CacheStatusReport, EtherError, PortBinding, RdsInstanceRecord};
+use super::{
+    CacheInstanceRecord, CacheStatusReport, EtherError, PortBinding, RdsInstanceRecord,
+    ResourcesRecord,
+};
 
 macro_rules! define_managed_label {
     ($key:literal, $value:literal) => {
@@ -147,6 +150,7 @@ pub struct SandboxRecord {
     pub database: Option<RdsInstanceRecord>,
     pub redis: Option<CacheInstanceRecord>,
     pub memcached: Option<CacheInstanceRecord>,
+    pub resources: ResourcesRecord,
 }
 
 impl SandboxRecord {
@@ -171,6 +175,7 @@ impl SandboxRecord {
             database: None,
             redis: None,
             memcached: None,
+            resources: ResourcesRecord::default(),
         }
     }
 
@@ -241,6 +246,11 @@ impl SandboxRecord {
         self
     }
 
+    pub fn with_resources(mut self, resources: ResourcesRecord) -> Self {
+        self.resources = resources;
+        self
+    }
+
     pub fn with_timestamps(
         mut self,
         started_at_unix_secs: Option<u64>,
@@ -274,6 +284,7 @@ pub struct SandboxStatusReport {
     pub database: Option<DatabaseStatusReport>,
     pub redis: Option<CacheStatusReport>,
     pub memcached: Option<CacheStatusReport>,
+    pub resources: ResourcesRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

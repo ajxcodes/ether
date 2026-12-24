@@ -345,3 +345,58 @@ fn container_smoke_covers_elasticache_redis_valkey_memcached_and_orphan_cleanup(
         );
     }
 }
+
+#[test]
+fn container_smoke_covers_messaging_resources_and_orphan_cleanup() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "[[secrets]]",
+        "[[queues]]",
+        "[[topics]]",
+        "[[subscriptions]]",
+        "[[event_buses]]",
+        "[[event_rules]]",
+        "[[event_targets]]",
+        "messaging-smoke.py",
+        "ETHER_SECRET_",
+        "ETHER_QUEUE_",
+        "ETHER_TOPIC_",
+        "ETHER_EVENT_BUS_",
+        "RESOURCES_PROVISIONED",
+        "RESOURCES_CLEANED",
+        "removed_secrets",
+        "removed_queues",
+        "removed_topics",
+        "removed_event_buses",
+        "orphaned messaging smoke container remains",
+        "orphaned messaging smoke network remains",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/messaging-smoke.py").is_file(),
+        "scripts/messaging-smoke.py must exist"
+    );
+    let messaging_smoke = read_repo_file("scripts/messaging-smoke.py");
+    for token in [
+        "AWS4-HMAC-SHA256",
+        "HMAC",
+        "SHA-256",
+        "GetSecretValue",
+        "SendMessage",
+        "ReceiveMessage",
+        "Publish",
+        "PutEvents",
+        "SQS",
+        "SNS",
+        "EventBridge",
+    ] {
+        assert!(
+            messaging_smoke.contains(token),
+            "scripts/messaging-smoke.py must contain {token:?}"
+        );
+    }
+}

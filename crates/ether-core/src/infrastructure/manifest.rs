@@ -5,12 +5,13 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::domain::{
-    CloudConfig, EtherError, EtherManifest, Manifest, MemcachedConfig, MiniStackConfig,
-    NestedContainerConfig, PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
-    DEFAULT_DATABASE_ENGINE, DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR,
-    DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES,
-    DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT, DEFAULT_REDIS_ENGINE,
-    DEFAULT_STARTUP_TIMEOUT_MS,
+    CloudConfig, EtherError, EtherManifest, EventBusConfig, EventRuleConfig, EventRuleState,
+    EventTargetConfig, Manifest, MemcachedConfig, MiniStackConfig, NestedContainerConfig,
+    PostgresConfig, QueueConfig, RedisConfig, ResourcesConfig, SandboxConfig, SecretConfig,
+    ServicesConfig, SinkConfig, SubscriptionConfig, TopicConfig, DEFAULT_DATABASE_ENGINE,
+    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE,
+    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT,
+    DEFAULT_RDS_BASE_PORT, DEFAULT_REDIS_ENGINE, DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +33,103 @@ struct EtherManifestDto {
     services: ServicesDto,
     #[serde(default)]
     sink: Option<SinkDto>,
+    #[serde(default)]
+    secrets: Vec<SecretDto>,
+    #[serde(default)]
+    queues: Vec<QueueDto>,
+    #[serde(default)]
+    topics: Vec<TopicDto>,
+    #[serde(default)]
+    subscriptions: Vec<SubscriptionDto>,
+    #[serde(default)]
+    event_buses: Vec<EventBusDto>,
+    #[serde(default)]
+    event_rules: Vec<EventRuleDto>,
+    #[serde(default)]
+    event_targets: Vec<EventTargetDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretDto {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    value_env: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueDto {
+    name: String,
+    #[serde(default)]
+    fifo: bool,
+    #[serde(default)]
+    content_based_deduplication: bool,
+    #[serde(default)]
+    visibility_timeout_seconds: Option<i64>,
+    #[serde(default)]
+    message_retention_seconds: Option<i64>,
+    #[serde(default)]
+    delay_seconds: Option<i64>,
+    #[serde(default)]
+    receive_wait_time_seconds: Option<i64>,
+    #[serde(default)]
+    dead_letter_queue: Option<String>,
+    #[serde(default)]
+    max_receive_count: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicDto {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionDto {
+    topic: String,
+    queue: String,
+    #[serde(default)]
+    raw_message_delivery: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventBusDto {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventRuleDto {
+    bus: String,
+    name: String,
+    event_pattern: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventTargetDto {
+    bus: String,
+    rule: String,
+    id: String,
+    #[serde(default)]
+    queue: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    arn: Option<String>,
+    #[serde(default)]
+    input: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,7 +456,114 @@ impl EtherManifestDto {
             None => None,
         };
 
-        Ok(EtherManifest::new(sandbox, cloud, services, sink))
+        let mut secrets = Vec::with_capacity(self.secrets.len());
+        for dto in self.secrets {
+            secrets.push(secret_config_from_dto(dto)?);
+        }
+        let mut queues = Vec::with_capacity(self.queues.len());
+        for dto in self.queues {
+            queues.push(QueueConfig::from_parts(
+                dto.name,
+                dto.fifo,
+                dto.content_based_deduplication,
+                dto.visibility_timeout_seconds,
+                dto.message_retention_seconds,
+                dto.delay_seconds,
+                dto.receive_wait_time_seconds,
+                dto.dead_letter_queue,
+                dto.max_receive_count,
+            )?);
+        }
+        let mut topics = Vec::with_capacity(self.topics.len());
+        for dto in self.topics {
+            topics.push(TopicConfig::new(dto.name)?);
+        }
+        let mut subscriptions = Vec::with_capacity(self.subscriptions.len());
+        for dto in self.subscriptions {
+            subscriptions.push(SubscriptionConfig::new(
+                dto.topic,
+                dto.queue,
+                dto.raw_message_delivery,
+            )?);
+        }
+        let mut event_buses = Vec::with_capacity(self.event_buses.len());
+        for dto in self.event_buses {
+            event_buses.push(EventBusConfig::new(dto.name)?);
+        }
+        let mut event_rules = Vec::with_capacity(self.event_rules.len());
+        for dto in self.event_rules {
+            let state = match dto.state {
+                Some(raw) => EventRuleState::parse(&raw)?,
+                None => EventRuleState::default(),
+            };
+            event_rules.push(EventRuleConfig::new(
+                dto.bus,
+                dto.name,
+                dto.event_pattern,
+                state,
+                dto.description,
+            )?);
+        }
+        let mut event_targets = Vec::with_capacity(self.event_targets.len());
+        for dto in self.event_targets {
+            event_targets.push(EventTargetConfig::from_parts(
+                dto.bus, dto.rule, dto.id, dto.queue, dto.topic, dto.arn, dto.input,
+            )?);
+        }
+        let resources = ResourcesConfig::new(
+            secrets,
+            queues,
+            topics,
+            subscriptions,
+            event_buses,
+            event_rules,
+            event_targets,
+        )?;
+
+        Ok(EtherManifest::new(sandbox, cloud, services, sink).with_resources(resources))
+    }
+}
+
+fn valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn secret_config_from_dto(dto: SecretDto) -> Result<SecretConfig, EtherError> {
+    let name = dto.name.trim().to_string();
+    match (dto.value, dto.value_env) {
+        (Some(_), Some(_)) => Err(EtherError::InvalidManifest(format!(
+            "[secrets] {name:?} must set exactly one of [secrets].value or [secrets].value_env"
+        ))),
+        (None, None) => Err(EtherError::InvalidManifest(format!(
+            "[secrets] {name:?} must set exactly one of [secrets].value or [secrets].value_env"
+        ))),
+        (Some(value), None) => SecretConfig::new(name, dto.description, value),
+        (None, Some(variable)) => {
+            let variable = variable.trim().to_string();
+            if !valid_env_var_name(&variable) {
+                return Err(EtherError::InvalidManifest(format!(
+                    "[secrets].value_env for secret {name:?} must be a valid environment variable name (got {variable:?})"
+                )));
+            }
+            match std::env::var(&variable) {
+                Ok(value) if !value.is_empty() => {
+                    SecretConfig::new(name, dto.description, value)
+                }
+                Ok(_) => Err(EtherError::InvalidManifest(format!(
+                    "[secrets].value_env for secret {name:?} resolved environment variable {variable} to an empty value"
+                ))),
+                Err(_) => Err(EtherError::InvalidManifest(format!(
+                    "[secrets].value_env for secret {name:?} references missing environment variable {variable}"
+                ))),
+            }
+        }
     }
 }
 
@@ -767,5 +972,188 @@ mod tests {
                 FileManifestLoader::load_ether_manifest(file.path()).expect_err("unknown key");
             assert!(matches!(error, EtherError::ManifestParse(_)), "{error}");
         }
+    }
+
+    #[test]
+    fn loads_messaging_resource_sections_and_resolves_value_env() {
+        let env_name = "ETHER_TEST_MANIFEST_SECRET_19";
+        std::env::set_var(env_name, "env-secret-value");
+        let manifest_text = r#"
+[sandbox]
+name = "demo"
+
+[[secrets]]
+name = "app/from-env"
+value_env = "ETHER_TEST_MANIFEST_SECRET_19"
+
+[[secrets]]
+name = "app/dummy"
+description = "local dummy"
+value = "ether-local"
+
+[[secrets]]
+name = "app/custom"
+value = "literal-secret-value"
+
+[[queues]]
+name = "b-queue"
+dead_letter_queue = "z-dlq"
+max_receive_count = 3
+
+[[queues]]
+name = "z-dlq"
+
+[[queues]]
+name = "fifo.fifo"
+fifo = true
+content_based_deduplication = true
+
+[[topics]]
+name = "smoke-topic"
+
+[[subscriptions]]
+topic = "smoke-topic"
+queue = "b-queue"
+raw_message_delivery = true
+
+[[event_buses]]
+name = "smoke-bus"
+
+[[event_rules]]
+bus = "smoke-bus"
+name = "smoke-rule"
+event_pattern = '{"source":["test"]}'
+description = "rule description"
+
+[[event_targets]]
+bus = "smoke-bus"
+rule = "smoke-rule"
+id = "smoke-target"
+queue = "b-queue"
+input = '{"constant":true}'
+"#;
+        let file = write_manifest(manifest_text);
+        let manifest = FileManifestLoader::load_ether_manifest(file.path()).expect("valid");
+        let resources = manifest.resources();
+        assert_eq!(
+            resources
+                .secrets()
+                .iter()
+                .map(|secret| secret.name())
+                .collect::<Vec<_>>(),
+            vec!["app/custom", "app/dummy", "app/from-env"]
+        );
+        assert_eq!(resources.secrets()[0].value(), "literal-secret-value");
+        assert!(!resources.secrets()[0].local_dummy_credentials());
+        assert!(resources.secrets()[1].local_dummy_credentials());
+        assert_eq!(resources.secrets()[1].description(), Some("local dummy"));
+        assert_eq!(resources.secrets()[2].value(), "env-secret-value");
+        assert!(!resources.secrets()[2].local_dummy_credentials());
+        assert_eq!(
+            resources
+                .queues()
+                .iter()
+                .map(|queue| queue.name())
+                .collect::<Vec<_>>(),
+            vec!["fifo.fifo", "z-dlq", "b-queue"]
+        );
+        let b_queue = &resources.queues()[2];
+        assert_eq!(b_queue.dead_letter_queue(), Some("z-dlq"));
+        assert_eq!(b_queue.max_receive_count(), Some(3));
+        assert_eq!(b_queue.visibility_timeout_seconds(), 30);
+        assert!(resources.queues()[0].fifo());
+        assert!(resources.queues()[0].content_based_deduplication());
+        assert_eq!(resources.topics()[0].name(), "smoke-topic");
+        assert_eq!(resources.subscriptions()[0].topic(), "smoke-topic");
+        assert_eq!(resources.subscriptions()[0].queue(), "b-queue");
+        assert!(resources.subscriptions()[0].raw_message_delivery());
+        assert_eq!(resources.event_buses()[0].name(), "smoke-bus");
+        assert_eq!(resources.event_rules()[0].state(), EventRuleState::Enabled);
+        assert_eq!(
+            resources.event_rules()[0].description(),
+            Some("rule description")
+        );
+        assert_eq!(resources.event_targets()[0].id(), "smoke-target");
+        assert_eq!(
+            resources.event_targets()[0].input(),
+            Some("{\"constant\":true}")
+        );
+
+        std::env::remove_var(env_name);
+        let missing = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/missing\"\nvalue_env = \"ETHER_TEST_MANIFEST_SECRET_19\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(missing.path()).expect_err("missing env var");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("value_env"), "{message}");
+        assert!(message.contains(env_name), "{message}");
+        assert!(message.contains("app/missing"), "{message}");
+
+        std::env::set_var(env_name, "");
+        let empty = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/empty\"\nvalue_env = \"ETHER_TEST_MANIFEST_SECRET_19\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(empty.path()).expect_err("empty env var");
+        assert!(error.to_string().contains("value_env"), "{error}");
+        std::env::remove_var(env_name);
+
+        let both = "[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/both\"\nvalue = \"sentinel-secret-value\"\nvalue_env = \"PATH\"\n";
+        let file = write_manifest(both);
+        let error = FileManifestLoader::load_ether_manifest(file.path()).expect_err("both values");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("value"), "{message}");
+        assert!(message.contains("value_env"), "{message}");
+        assert!(!message.contains("sentinel-secret-value"), "{message}");
+
+        let neither =
+            write_manifest("[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/neither\"\n");
+        let error =
+            FileManifestLoader::load_ether_manifest(neither.path()).expect_err("neither value");
+        assert!(error.to_string().contains("value"), "{error}");
+        assert!(error.to_string().contains("value_env"), "{error}");
+
+        let invalid_var = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/bad\"\nvalue_env = \"9BAD-NAME\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(invalid_var.path()).expect_err("bad env var");
+        assert!(error.to_string().contains("value_env"), "{error}");
+
+        let duplicate = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[secrets]]\nname = \"app/dup\"\nvalue = \"a\"\n\n[[secrets]]\nname = \"app/dup\"\nvalue = \"b\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(duplicate.path()).expect_err("duplicate");
+        assert!(error.to_string().contains("secrets"), "{error}");
+        assert!(!error.to_string().contains("\"a\""), "{error}");
+
+        let unknown = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[queues]]\nname = \"q\"\nbogus = true\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(unknown.path()).expect_err("unknown key");
+        assert!(matches!(error, EtherError::ManifestParse(_)), "{error}");
+
+        let bad_ref = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[[queues]]\nname = \"q\"\ndead_letter_queue = \"missing-dlq\"\n",
+        );
+        let error =
+            FileManifestLoader::load_ether_manifest(bad_ref.path()).expect_err("bad reference");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error}");
+        assert!(error.to_string().contains("dead_letter_queue"), "{error}");
+
+        let no_resources = write_manifest("[sandbox]\nname = \"demo\"\n");
+        let manifest =
+            FileManifestLoader::load_ether_manifest(no_resources.path()).expect("default");
+        assert!(manifest.resources().is_empty());
+
+        let template = write_manifest(crate::application::ETHER_MANIFEST_TEMPLATE);
+        let manifest = FileManifestLoader::load_ether_manifest(template.path()).expect("template");
+        assert_eq!(manifest, EtherManifest::zero_file_default());
+        assert!(manifest.resources().is_empty());
     }
 }

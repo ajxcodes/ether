@@ -18,11 +18,12 @@ SANDBOX="$(mktemp -d)"
 PG_SANDBOX=""
 PGVECTOR_SANDBOX=""
 CACHE_SANDBOX=""
+MESSAGING_SANDBOX=""
 
 cleanup() {
   status=$?
   set +e
-  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX"; do
+  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX" "$MESSAGING_SANDBOX"; do
     if [ -n "$sandbox_dir" ] && [ -d "$sandbox_dir" ] && [ -x "$BIN" ]; then
       (cd "$sandbox_dir" && "$BIN" down --json >/dev/null 2>&1)
       (cd "$sandbox_dir" && "$BIN" prune --all --json >/dev/null 2>&1)
@@ -37,6 +38,9 @@ cleanup() {
   fi
   if [ -n "$CACHE_SANDBOX" ]; then
     rm -rf "$CACHE_SANDBOX"
+  fi
+  if [ -n "$MESSAGING_SANDBOX" ]; then
+    rm -rf "$MESSAGING_SANDBOX"
   fi
   if command -v docker >/dev/null 2>&1; then
     local container_names=""
@@ -645,5 +649,215 @@ for port in (16539, 16540):
     else:
         raise AssertionError(f"cache host port {port} is still accepting connections")
 PY
+
+echo "==> messaging secrets, SQS, SNS fanout, EventBridge provision and cleanup"
+MESSAGING_SANDBOX="$(mktemp -d)"
+cd "$MESSAGING_SANDBOX"
+export ETHER_SMOKE_MESSAGING_ENV_SECRET="env-messaging-smoke-secret"
+export ETHER_SMOKE_MESSAGING_CUSTOM_SECRET="custom-messaging-smoke-secret"
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "defaultmsg"
+startup_timeout_ms = 120000
+
+[cloud.ministack]
+port = 4566
+services = ["s3", "dynamodb"]
+
+[[secrets]]
+name = "ether/smoke/dummy"
+description = "local dummy secret"
+value = "ether-local"
+
+[[secrets]]
+name = "ether/smoke/custom"
+description = "custom redacted secret"
+value = "custom-messaging-smoke-secret"
+
+[[secrets]]
+name = "ether/smoke/from-env"
+value_env = "ETHER_SMOKE_MESSAGING_ENV_SECRET"
+
+[[queues]]
+name = "ether-smoke-dlq"
+
+[[queues]]
+name = "ether-smoke-queue"
+visibility_timeout_seconds = 45
+dead_letter_queue = "ether-smoke-dlq"
+max_receive_count = 3
+
+[[queues]]
+name = "ether-smoke-fifo.fifo"
+fifo = true
+content_based_deduplication = true
+
+[[queues]]
+name = "ether-smoke-fanout"
+
+[[queues]]
+name = "ether-smoke-events"
+
+[[topics]]
+name = "ether-smoke-topic"
+
+[[subscriptions]]
+topic = "ether-smoke-topic"
+queue = "ether-smoke-queue"
+raw_message_delivery = true
+
+[[subscriptions]]
+topic = "ether-smoke-topic"
+queue = "ether-smoke-fanout"
+raw_message_delivery = true
+
+[[event_buses]]
+name = "ether-smoke-bus"
+
+[[event_rules]]
+bus = "ether-smoke-bus"
+name = "ether-smoke-rule"
+event_pattern = '{"source":["ether.smoke"]}'
+
+[[event_targets]]
+bus = "ether-smoke-bus"
+rule = "ether-smoke-rule"
+id = "ether-smoke-target"
+queue = "ether-smoke-events"
+TOML
+run_capture messaging-up up.json timeout 180 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "custom-messaging-smoke-secret" not in raw, raw
+assert "env-messaging-smoke-secret" not in raw, raw
+resp = json.loads(raw)
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+assert "ether-local" in raw, data
+resources = data["resources"]
+assert list(resources.keys()) == [
+    "secrets", "queues", "topics", "subscriptions",
+    "event_buses", "event_rules", "event_targets",
+], list(resources.keys())
+assert [entry["name"] for entry in resources["secrets"]] == [
+    "ether/smoke/custom", "ether/smoke/dummy", "ether/smoke/from-env"
+], resources["secrets"]
+assert [entry["name"] for entry in resources["queues"]][0] == "ether-smoke-dlq", resources["queues"]
+for key in ("secrets", "queues", "topics", "subscriptions", "event_buses", "event_rules", "event_targets"):
+    assert all(entry["status"] == "available" for entry in resources[key]), (key, resources[key])
+env = data["env"]
+assert env["ETHER_SECRET_ETHER_SMOKE_DUMMY"] == "ether-local", env
+assert env["ETHER_SECRET_ETHER_SMOKE_CUSTOM"] == "<redacted>", env
+assert env["ETHER_SECRET_ETHER_SMOKE_FROM_ENV"] == "<redacted>", env
+assert env["ETHER_SECRET_ETHER_SMOKE_DUMMY_ARN"].startswith("arn:aws:secretsmanager:"), env
+assert env["ETHER_QUEUE_ETHER_SMOKE_QUEUE_URL"].startswith("http://"), env
+assert env["ETHER_QUEUE_ETHER_SMOKE_QUEUE_ARN"].startswith("arn:aws:sqs:"), env
+assert env["ETHER_TOPIC_ETHER_SMOKE_TOPIC_ARN"].startswith("arn:aws:sns:"), env
+assert env["ETHER_EVENT_BUS_ETHER_SMOKE_BUS"] == "ether-smoke-bus", env
+PY
+if grep -q "custom-messaging-smoke-secret\|env-messaging-smoke-secret" \
+  .ether/sandboxes/defaultmsg.json .ether/sandboxes/defaultmsg.events.jsonl up.json; then
+  echo "custom messaging secret leaked into checkpoint, events, or up JSON" >&2
+  exit 1
+fi
+docker inspect ether-sandbox-defaultmsg-ministack > inspect-msg.json
+python3 - inspect-msg.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+services = [item for item in env if item.startswith("SERVICES=")]
+assert services, sorted(env)
+names = services[0].split("=", 1)[1].split(",")
+for required in ("sqs", "sns", "secretsmanager", "eventbridge"):
+    assert required in names, names
+PY
+run_capture messaging-scripts messaging.out python3 "$REPO_ROOT/scripts/messaging-smoke.py" \
+  --up up.json \
+  --expect-secret ether/smoke/dummy=ether-local \
+  --expect-secret ether/smoke/custom=custom-messaging-smoke-secret \
+  --expect-secret ether/smoke/from-env=env-messaging-smoke-secret \
+  --sqs-queue ether-smoke-queue \
+  --sqs-queue ether-smoke-dlq \
+  --sqs-queue ether-smoke-fanout \
+  --sqs-queue ether-smoke-events \
+  --fifo-queue ether-smoke-fifo.fifo \
+  --fanout-topic ether-smoke-topic \
+  --event-bus ether-smoke-bus \
+  --event-rule ether-smoke-rule \
+  --event-queue ether-smoke-events \
+  --event-source ether.smoke \
+  --event-detail-type EtherSmoke \
+  --event-detail '{"ping":1}'
+run_capture messaging-status status.json "$BIN" status --json
+python3 - status.json <<'PY'
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "custom-messaging-smoke-secret" not in raw, raw
+assert "env-messaging-smoke-secret" not in raw, raw
+resp = json.loads(raw)
+assert resp["ok"] is True and resp["command"] == "status", resp
+resources = resp["data"]["resources"]
+assert len(resources["secrets"]) == 3, resources["secrets"]
+assert all(item["status"] == "available" for item in resources["queues"]), resources["queues"]
+PY
+run_capture messaging-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "custom-messaging-smoke-secret" not in raw, raw
+assert "env-messaging-smoke-secret" not in raw, raw
+resp = json.loads(raw)
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["status"] == "STOPPED", resp["data"]
+resources = resp["data"]["resources"]
+for key in ("secrets", "queues", "topics", "subscriptions", "event_buses", "event_rules", "event_targets"):
+    assert all(item["status"] == "deleted" for item in resources[key]), (key, resources[key])
+PY
+python3 - .ether/sandboxes/defaultmsg.events.jsonl <<'PY'
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "custom-messaging-smoke-secret" not in raw, raw
+assert "env-messaging-smoke-secret" not in raw, raw
+events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+kinds = [event["kind"] for event in events]
+assert "RESOURCES_PROVISIONED" in kinds, kinds
+assert "RESOURCES_CLEANED" in kinds, kinds
+assert kinds.index("RESOURCES_PROVISIONED") < kinds.index("SEED_COMPLETED"), kinds
+assert kinds.index("RESOURCES_CLEANED") < kinds.index("SANDBOX_STOPPED"), kinds
+PY
+run_capture messaging-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "custom-messaging-smoke-secret" not in raw, raw
+assert "env-messaging-smoke-secret" not in raw, raw
+resp = json.loads(raw)
+assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "defaultmsg" in resp["data"]["removed_sandboxes"], resp["data"]
+assert set(resp["data"]["removed_secrets"]) == {
+    "ether/smoke/custom", "ether/smoke/dummy", "ether/smoke/from-env"
+}, resp["data"]
+assert "ether-smoke-queue" in resp["data"]["removed_queues"], resp["data"]
+assert "ether-smoke-topic" in resp["data"]["removed_topics"], resp["data"]
+assert "ether-smoke-topic->ether-smoke-queue" in resp["data"]["removed_subscriptions"], resp["data"]
+assert "ether-smoke-bus" in resp["data"]["removed_event_buses"], resp["data"]
+assert "ether-smoke-bus/ether-smoke-rule" in resp["data"]["removed_event_rules"], resp["data"]
+assert "ether-smoke-bus/ether-smoke-rule/ether-smoke-target" in resp["data"]["removed_event_targets"], resp["data"]
+PY
+if docker ps -a --format '{{.Names}}' | grep -q 'ether-sandbox-defaultmsg-ministack'; then
+  echo "orphaned messaging smoke container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -q '^ether-net-defaultmsg$'; then
+  echo "orphaned messaging smoke network remains" >&2
+  exit 1
+fi
 
 echo "Container smoke passed"

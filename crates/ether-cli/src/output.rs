@@ -1,62 +1,109 @@
 use ether_core::{
-    ministack_container_name, sandbox_network_name, DatabaseEnvBindings, EtherCliError,
-    EtherCliResponse, EtherManifest, InitOutcome, MemcachedEnvBindings, PruneReport,
-    RedisEnvBindings, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+    ministack_container_name, resource_environment_pairs, sandbox_network_name,
+    DatabaseEnvBindings, EtherCliError, EtherCliResponse, EtherManifest, InitOutcome,
+    MemcachedEnvBindings, PruneReport, RedisEnvBindings, ResourcesRecord, RuntimeHealthReport,
+    SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
 };
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct EnvData {
-    #[serde(rename = "AWS_ENDPOINT_URL")]
     pub aws_endpoint_url: String,
-    #[serde(rename = "AWS_DEFAULT_REGION")]
     pub aws_default_region: String,
-    #[serde(rename = "AWS_REGION")]
     pub aws_region: String,
-    #[serde(rename = "AWS_ACCESS_KEY_ID")]
     pub aws_access_key_id: String,
-    #[serde(rename = "AWS_SECRET_ACCESS_KEY")]
     pub aws_secret_access_key: String,
-    #[serde(rename = "ETHER_SANDBOX_ID")]
     pub ether_sandbox_id: String,
-    #[serde(rename = "DATABASE_URL", skip_serializing_if = "Option::is_none")]
     pub database_url: Option<String>,
-    #[serde(rename = "PGHOST", skip_serializing_if = "Option::is_none")]
     pub pg_host: Option<String>,
-    #[serde(rename = "PGPORT", skip_serializing_if = "Option::is_none")]
     pub pg_port: Option<String>,
-    #[serde(rename = "PGUSER", skip_serializing_if = "Option::is_none")]
     pub pg_user: Option<String>,
-    #[serde(rename = "PGPASSWORD", skip_serializing_if = "Option::is_none")]
     pub pg_password: Option<String>,
-    #[serde(rename = "PGDATABASE", skip_serializing_if = "Option::is_none")]
     pub pg_database: Option<String>,
-    #[serde(rename = "MYSQL_HOST", skip_serializing_if = "Option::is_none")]
     pub mysql_host: Option<String>,
-    #[serde(rename = "MYSQL_TCP_PORT", skip_serializing_if = "Option::is_none")]
     pub mysql_tcp_port: Option<String>,
-    #[serde(rename = "MYSQL_USER", skip_serializing_if = "Option::is_none")]
     pub mysql_user: Option<String>,
-    #[serde(rename = "MYSQL_PASSWORD", skip_serializing_if = "Option::is_none")]
     pub mysql_password: Option<String>,
-    #[serde(rename = "MYSQL_DATABASE", skip_serializing_if = "Option::is_none")]
     pub mysql_database: Option<String>,
-    #[serde(rename = "REDIS_URL", skip_serializing_if = "Option::is_none")]
     pub redis_url: Option<String>,
-    #[serde(rename = "REDIS_HOST", skip_serializing_if = "Option::is_none")]
     pub redis_host: Option<String>,
-    #[serde(rename = "REDIS_PORT", skip_serializing_if = "Option::is_none")]
     pub redis_port: Option<String>,
-    #[serde(rename = "REDIS_PASSWORD", skip_serializing_if = "Option::is_none")]
     pub redis_password: Option<String>,
-    #[serde(rename = "REDIS_TLS", skip_serializing_if = "Option::is_none")]
     pub redis_tls: Option<String>,
-    #[serde(rename = "MEMCACHED_SERVERS", skip_serializing_if = "Option::is_none")]
     pub memcached_servers: Option<String>,
-    #[serde(rename = "MEMCACHED_HOST", skip_serializing_if = "Option::is_none")]
     pub memcached_host: Option<String>,
-    #[serde(rename = "MEMCACHED_PORT", skip_serializing_if = "Option::is_none")]
     pub memcached_port: Option<String>,
+    pub resource_pairs: Vec<(String, String)>,
+}
+
+impl Serialize for EnvData {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let optional_count = [
+            self.database_url.is_some(),
+            self.pg_host.is_some(),
+            self.pg_port.is_some(),
+            self.pg_user.is_some(),
+            self.pg_password.is_some(),
+            self.pg_database.is_some(),
+            self.mysql_host.is_some(),
+            self.mysql_tcp_port.is_some(),
+            self.mysql_user.is_some(),
+            self.mysql_password.is_some(),
+            self.mysql_database.is_some(),
+            self.redis_url.is_some(),
+            self.redis_host.is_some(),
+            self.redis_port.is_some(),
+            self.redis_password.is_some(),
+            self.redis_tls.is_some(),
+            self.memcached_servers.is_some(),
+            self.memcached_host.is_some(),
+            self.memcached_port.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        let mut map =
+            serializer.serialize_map(Some(6 + optional_count + self.resource_pairs.len()))?;
+        map.serialize_entry("AWS_ENDPOINT_URL", &self.aws_endpoint_url)?;
+        map.serialize_entry("AWS_DEFAULT_REGION", &self.aws_default_region)?;
+        map.serialize_entry("AWS_REGION", &self.aws_region)?;
+        map.serialize_entry("AWS_ACCESS_KEY_ID", &self.aws_access_key_id)?;
+        map.serialize_entry("AWS_SECRET_ACCESS_KEY", &self.aws_secret_access_key)?;
+        map.serialize_entry("ETHER_SANDBOX_ID", &self.ether_sandbox_id)?;
+        let mut push_optional = |key: &str, value: &Option<String>| -> Result<(), S::Error> {
+            if let Some(value) = value {
+                map.serialize_entry(key, value)?;
+            }
+            Ok(())
+        };
+        push_optional("DATABASE_URL", &self.database_url)?;
+        push_optional("PGHOST", &self.pg_host)?;
+        push_optional("PGPORT", &self.pg_port)?;
+        push_optional("PGUSER", &self.pg_user)?;
+        push_optional("PGPASSWORD", &self.pg_password)?;
+        push_optional("PGDATABASE", &self.pg_database)?;
+        push_optional("MYSQL_HOST", &self.mysql_host)?;
+        push_optional("MYSQL_TCP_PORT", &self.mysql_tcp_port)?;
+        push_optional("MYSQL_USER", &self.mysql_user)?;
+        push_optional("MYSQL_PASSWORD", &self.mysql_password)?;
+        push_optional("MYSQL_DATABASE", &self.mysql_database)?;
+        push_optional("REDIS_URL", &self.redis_url)?;
+        push_optional("REDIS_HOST", &self.redis_host)?;
+        push_optional("REDIS_PORT", &self.redis_port)?;
+        push_optional("REDIS_PASSWORD", &self.redis_password)?;
+        push_optional("REDIS_TLS", &self.redis_tls)?;
+        push_optional("MEMCACHED_SERVERS", &self.memcached_servers)?;
+        push_optional("MEMCACHED_HOST", &self.memcached_host)?;
+        push_optional("MEMCACHED_PORT", &self.memcached_port)?;
+        for (key, value) in &self.resource_pairs {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 impl EnvData {
@@ -65,6 +112,7 @@ impl EnvData {
         database: Option<&DatabaseEnvBindings>,
         redis: Option<&RedisEnvBindings>,
         memcached: Option<&MemcachedEnvBindings>,
+        resources: &ResourcesRecord,
     ) -> Self {
         let mut data = Self {
             aws_endpoint_url: bindings.aws_endpoint_url.clone(),
@@ -92,6 +140,7 @@ impl EnvData {
             memcached_servers: None,
             memcached_host: None,
             memcached_port: None,
+            resource_pairs: resource_environment_pairs(resources),
         };
         if let Some(database) = database {
             for (key, value) in database.env_pairs() {
@@ -222,6 +271,156 @@ pub struct NestedData {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SecretData {
+    pub name: String,
+    pub arn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub local_dummy_credentials: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueueData {
+    pub name: String,
+    pub queue_url: String,
+    pub queue_arn: String,
+    pub fifo: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TopicData {
+    pub name: String,
+    pub topic_arn: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SubscriptionData {
+    pub topic: String,
+    pub queue: String,
+    pub subscription_arn: String,
+    pub raw_message_delivery: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventBusData {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventRuleData {
+    pub bus: String,
+    pub name: String,
+    pub state: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventTargetData {
+    pub bus: String,
+    pub rule: String,
+    pub id: String,
+    pub target_arn: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResourcesData {
+    pub secrets: Vec<SecretData>,
+    pub queues: Vec<QueueData>,
+    pub topics: Vec<TopicData>,
+    pub subscriptions: Vec<SubscriptionData>,
+    pub event_buses: Vec<EventBusData>,
+    pub event_rules: Vec<EventRuleData>,
+    pub event_targets: Vec<EventTargetData>,
+}
+
+impl ResourcesData {
+    pub fn from_record(record: &ResourcesRecord) -> Option<Self> {
+        if record.is_empty() {
+            return None;
+        }
+        Some(Self {
+            secrets: record
+                .secrets
+                .iter()
+                .map(|secret| SecretData {
+                    name: secret.name.clone(),
+                    arn: secret.arn.clone(),
+                    description: secret.description.clone(),
+                    local_dummy_credentials: secret.local_dummy_credentials,
+                    status: secret.status.clone(),
+                })
+                .collect(),
+            queues: record
+                .queues
+                .iter()
+                .map(|queue| QueueData {
+                    name: queue.name.clone(),
+                    queue_url: queue.queue_url.clone(),
+                    queue_arn: queue.queue_arn.clone(),
+                    fifo: queue.fifo,
+                    status: queue.status.clone(),
+                })
+                .collect(),
+            topics: record
+                .topics
+                .iter()
+                .map(|topic| TopicData {
+                    name: topic.name.clone(),
+                    topic_arn: topic.topic_arn.clone(),
+                    status: topic.status.clone(),
+                })
+                .collect(),
+            subscriptions: record
+                .subscriptions
+                .iter()
+                .map(|subscription| SubscriptionData {
+                    topic: subscription.topic.clone(),
+                    queue: subscription.queue.clone(),
+                    subscription_arn: subscription.subscription_arn.clone(),
+                    raw_message_delivery: subscription.raw_message_delivery,
+                    status: subscription.status.clone(),
+                })
+                .collect(),
+            event_buses: record
+                .event_buses
+                .iter()
+                .map(|bus| EventBusData {
+                    name: bus.name.clone(),
+                    status: bus.status.clone(),
+                })
+                .collect(),
+            event_rules: record
+                .event_rules
+                .iter()
+                .map(|rule| EventRuleData {
+                    bus: rule.bus.clone(),
+                    name: rule.name.clone(),
+                    state: rule.state.clone(),
+                    status: rule.status.clone(),
+                })
+                .collect(),
+            event_targets: record
+                .event_targets
+                .iter()
+                .map(|target| EventTargetData {
+                    bus: target.bus.clone(),
+                    rule: target.rule.clone(),
+                    id: target.id.clone(),
+                    target_arn: target.target_arn.clone(),
+                    status: target.status.clone(),
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct UpData {
     pub status: String,
     pub worktree: Option<String>,
@@ -240,6 +439,8 @@ pub struct UpData {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<ServicesData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourcesData>,
 }
 
 impl UpData {
@@ -441,6 +642,7 @@ impl UpData {
                 database_bindings.as_ref(),
                 redis_bindings.as_ref(),
                 memcached_bindings.as_ref(),
+                &record.resources,
             ),
             image: image.clone(),
             nested: NestedData {
@@ -463,6 +665,7 @@ impl UpData {
             },
             warnings: record.warnings.clone(),
             services,
+            resources: ResourcesData::from_record(&record.resources),
         }
     }
 }
@@ -493,6 +696,8 @@ pub struct StatusData {
     pub redis: Option<RedisStatusData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memcached: Option<MemcachedStatusData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourcesData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -608,6 +813,7 @@ impl StatusData {
                     status: memcached.status.clone(),
                     available: memcached.available,
                 }),
+            resources: ResourcesData::from_record(&report.resources),
         }
     }
 }
@@ -626,6 +832,8 @@ pub struct DownData {
     pub redis_instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memcached_instance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourcesData>,
 }
 
 impl DownData {
@@ -655,6 +863,7 @@ impl DownData {
                 .memcached
                 .as_ref()
                 .map(|memcached| memcached.instance_identifier.clone()),
+            resources: ResourcesData::from_record(&record.resources),
         }
     }
 }
@@ -669,6 +878,20 @@ pub struct PruneData {
     pub removed_rds_instances: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_cache_instances: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_secrets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_queues: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_topics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_subscriptions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_event_buses: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_event_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_event_targets: Vec<String>,
 }
 
 impl PruneData {
@@ -688,6 +911,13 @@ impl PruneData {
                 .collect(),
             removed_rds_instances: report.removed_rds_instances.clone(),
             removed_cache_instances: report.removed_cache_instances.clone(),
+            removed_secrets: report.removed_secrets.clone(),
+            removed_queues: report.removed_queues.clone(),
+            removed_topics: report.removed_topics.clone(),
+            removed_subscriptions: report.removed_subscriptions.clone(),
+            removed_event_buses: report.removed_event_buses.clone(),
+            removed_event_rules: report.removed_event_rules.clone(),
+            removed_event_targets: report.removed_event_targets.clone(),
         }
     }
 }

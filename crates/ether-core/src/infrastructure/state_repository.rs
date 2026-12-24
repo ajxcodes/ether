@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EtherError, RdsInstanceRecord,
-    SandboxId, SandboxRecord, SandboxState,
+    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EtherError, EventBusRecord,
+    EventRuleRecord, EventTargetRecord, QueueRecord, RdsInstanceRecord, ResourcesRecord, SandboxId,
+    SandboxRecord, SandboxState, SecretRecord, SubscriptionRecord, TopicRecord,
 };
 use crate::infrastructure::state_paths::sandbox_state_path;
 use crate::ports::SandboxStateRepository;
@@ -39,6 +40,318 @@ struct SandboxRecordDto {
     redis: Option<CacheInstanceRecordDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memcached: Option<CacheInstanceRecordDto>,
+    #[serde(default, skip_serializing_if = "ResourcesRecordDto::is_empty")]
+    resources: ResourcesRecordDto,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ResourcesRecordDto {
+    #[serde(default)]
+    secrets: Vec<SecretRecordDto>,
+    #[serde(default)]
+    queues: Vec<QueueRecordDto>,
+    #[serde(default)]
+    topics: Vec<TopicRecordDto>,
+    #[serde(default)]
+    subscriptions: Vec<SubscriptionRecordDto>,
+    #[serde(default)]
+    event_buses: Vec<EventBusRecordDto>,
+    #[serde(default)]
+    event_rules: Vec<EventRuleRecordDto>,
+    #[serde(default)]
+    event_targets: Vec<EventTargetRecordDto>,
+}
+
+impl ResourcesRecordDto {
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+            && self.queues.is_empty()
+            && self.topics.is_empty()
+            && self.subscriptions.is_empty()
+            && self.event_buses.is_empty()
+            && self.event_rules.is_empty()
+            && self.event_targets.is_empty()
+    }
+
+    fn from_record(record: &ResourcesRecord) -> Self {
+        Self {
+            secrets: record
+                .secrets
+                .iter()
+                .map(SecretRecordDto::from_record)
+                .collect(),
+            queues: record
+                .queues
+                .iter()
+                .map(QueueRecordDto::from_record)
+                .collect(),
+            topics: record
+                .topics
+                .iter()
+                .map(TopicRecordDto::from_record)
+                .collect(),
+            subscriptions: record
+                .subscriptions
+                .iter()
+                .map(SubscriptionRecordDto::from_record)
+                .collect(),
+            event_buses: record
+                .event_buses
+                .iter()
+                .map(EventBusRecordDto::from_record)
+                .collect(),
+            event_rules: record
+                .event_rules
+                .iter()
+                .map(EventRuleRecordDto::from_record)
+                .collect(),
+            event_targets: record
+                .event_targets
+                .iter()
+                .map(EventTargetRecordDto::from_record)
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> ResourcesRecord {
+        ResourcesRecord {
+            secrets: self
+                .secrets
+                .into_iter()
+                .map(SecretRecordDto::into_record)
+                .collect(),
+            queues: self
+                .queues
+                .into_iter()
+                .map(QueueRecordDto::into_record)
+                .collect(),
+            topics: self
+                .topics
+                .into_iter()
+                .map(TopicRecordDto::into_record)
+                .collect(),
+            subscriptions: self
+                .subscriptions
+                .into_iter()
+                .map(SubscriptionRecordDto::into_record)
+                .collect(),
+            event_buses: self
+                .event_buses
+                .into_iter()
+                .map(EventBusRecordDto::into_record)
+                .collect(),
+            event_rules: self
+                .event_rules
+                .into_iter()
+                .map(EventRuleRecordDto::into_record)
+                .collect(),
+            event_targets: self
+                .event_targets
+                .into_iter()
+                .map(EventTargetRecordDto::into_record)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SecretRecordDto {
+    name: String,
+    arn: String,
+    #[serde(default)]
+    description: Option<String>,
+    local_dummy_credentials: bool,
+    status: String,
+}
+
+impl SecretRecordDto {
+    fn from_record(record: &SecretRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            arn: record.arn.clone(),
+            description: record.description.clone(),
+            local_dummy_credentials: record.local_dummy_credentials,
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> SecretRecord {
+        SecretRecord {
+            name: self.name,
+            arn: self.arn,
+            description: self.description,
+            local_dummy_credentials: self.local_dummy_credentials,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QueueRecordDto {
+    name: String,
+    queue_url: String,
+    queue_arn: String,
+    fifo: bool,
+    status: String,
+}
+
+impl QueueRecordDto {
+    fn from_record(record: &QueueRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            queue_url: record.queue_url.clone(),
+            queue_arn: record.queue_arn.clone(),
+            fifo: record.fifo,
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> QueueRecord {
+        QueueRecord {
+            name: self.name,
+            queue_url: self.queue_url,
+            queue_arn: self.queue_arn,
+            fifo: self.fifo,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TopicRecordDto {
+    name: String,
+    topic_arn: String,
+    status: String,
+}
+
+impl TopicRecordDto {
+    fn from_record(record: &TopicRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            topic_arn: record.topic_arn.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> TopicRecord {
+        TopicRecord {
+            name: self.name,
+            topic_arn: self.topic_arn,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SubscriptionRecordDto {
+    topic: String,
+    queue: String,
+    subscription_arn: String,
+    raw_message_delivery: bool,
+    status: String,
+}
+
+impl SubscriptionRecordDto {
+    fn from_record(record: &SubscriptionRecord) -> Self {
+        Self {
+            topic: record.topic.clone(),
+            queue: record.queue.clone(),
+            subscription_arn: record.subscription_arn.clone(),
+            raw_message_delivery: record.raw_message_delivery,
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> SubscriptionRecord {
+        SubscriptionRecord {
+            topic: self.topic,
+            queue: self.queue,
+            subscription_arn: self.subscription_arn,
+            raw_message_delivery: self.raw_message_delivery,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EventBusRecordDto {
+    name: String,
+    status: String,
+}
+
+impl EventBusRecordDto {
+    fn from_record(record: &EventBusRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EventBusRecord {
+        EventBusRecord {
+            name: self.name,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EventRuleRecordDto {
+    bus: String,
+    name: String,
+    state: String,
+    status: String,
+}
+
+impl EventRuleRecordDto {
+    fn from_record(record: &EventRuleRecord) -> Self {
+        Self {
+            bus: record.bus.clone(),
+            name: record.name.clone(),
+            state: record.state.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EventRuleRecord {
+        EventRuleRecord {
+            bus: self.bus,
+            name: self.name,
+            state: self.state,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EventTargetRecordDto {
+    bus: String,
+    rule: String,
+    id: String,
+    target_arn: String,
+    status: String,
+}
+
+impl EventTargetRecordDto {
+    fn from_record(record: &EventTargetRecord) -> Self {
+        Self {
+            bus: record.bus.clone(),
+            rule: record.rule.clone(),
+            id: record.id.clone(),
+            target_arn: record.target_arn.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EventTargetRecord {
+        EventTargetRecord {
+            bus: self.bus,
+            rule: self.rule,
+            id: self.id,
+            target_arn: self.target_arn,
+            status: self.status,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -239,6 +552,7 @@ impl SandboxRecordDto {
                 .memcached
                 .as_ref()
                 .map(CacheInstanceRecordDto::from_record),
+            resources: ResourcesRecordDto::from_record(&record.resources),
         }
     }
 
@@ -272,6 +586,7 @@ impl SandboxRecordDto {
             Some(memcached) => Some(memcached.into_record()?),
             None => None,
         };
+        record.resources = self.resources.into_record();
         Ok(record)
     }
 }
@@ -634,5 +949,135 @@ mod tests {
             .expect("legacy record");
         assert_eq!(loaded.redis, None);
         assert_eq!(loaded.memcached, None);
+    }
+
+    #[test]
+    fn file_repository_round_trips_resource_records_without_secret_values() {
+        use crate::domain::{
+            EventBusRecord, EventRuleRecord, EventTargetRecord, QueueRecord, ResourcesRecord,
+            SecretRecord, SubscriptionRecord, TopicRecord,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let id = SandboxId::new("sbx-1").expect("id");
+        let resources = ResourcesRecord {
+            secrets: vec![SecretRecord {
+                name: "app/secret".to_string(),
+                arn: "arn:aws:secretsmanager:us-east-1:0:secret:app/secret".to_string(),
+                description: Some("desc".to_string()),
+                local_dummy_credentials: false,
+                status: "available".to_string(),
+            }],
+            queues: vec![QueueRecord {
+                name: "q".to_string(),
+                queue_url: "http://localhost:4566/0/q".to_string(),
+                queue_arn: "arn:aws:sqs:us-east-1:0:q".to_string(),
+                fifo: false,
+                status: "available".to_string(),
+            }],
+            topics: vec![TopicRecord {
+                name: "t".to_string(),
+                topic_arn: "arn:aws:sns:us-east-1:0:t".to_string(),
+                status: "available".to_string(),
+            }],
+            subscriptions: vec![SubscriptionRecord {
+                topic: "t".to_string(),
+                queue: "q".to_string(),
+                subscription_arn: "arn:aws:sns:us-east-1:0:t:1".to_string(),
+                raw_message_delivery: true,
+                status: "available".to_string(),
+            }],
+            event_buses: vec![EventBusRecord {
+                name: "b".to_string(),
+                status: "available".to_string(),
+            }],
+            event_rules: vec![EventRuleRecord {
+                bus: "b".to_string(),
+                name: "r".to_string(),
+                state: "ENABLED".to_string(),
+                status: "available".to_string(),
+            }],
+            event_targets: vec![EventTargetRecord {
+                bus: "b".to_string(),
+                rule: "r".to_string(),
+                id: "id".to_string(),
+                target_arn: "arn:aws:sqs:us-east-1:0:q".to_string(),
+                status: "available".to_string(),
+            }],
+        };
+        let record =
+            SandboxRecord::new(id.clone(), SandboxState::Running).with_resources(resources.clone());
+        repository.save(&record).expect("save record");
+        let path = dir.path().join(".ether/sandboxes/sbx-1.json");
+        let raw = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(raw.contains("\"resources\":{"), "{raw}");
+        let resources_start = raw.find("\"resources\":").expect("resources key");
+        let slice = &raw[resources_start..];
+        let mut cursor = 0usize;
+        for key in [
+            "\"secrets\":",
+            "\"queues\":",
+            "\"topics\":",
+            "\"subscriptions\":",
+            "\"event_buses\":",
+            "\"event_rules\":",
+            "\"event_targets\":",
+        ] {
+            let position = slice[cursor..]
+                .find(key)
+                .unwrap_or_else(|| panic!("missing resources key {key} in {slice}"));
+            cursor += position + key.len();
+        }
+        for key in [
+            "\"name\":",
+            "\"arn\":",
+            "\"description\":",
+            "\"local_dummy_credentials\":",
+            "\"status\":",
+            "\"queue_url\":",
+            "\"queue_arn\":",
+            "\"fifo\":",
+            "\"topic_arn\":",
+            "\"raw_message_delivery\":",
+            "\"bus\":",
+            "\"state\":",
+            "\"rule\":",
+            "\"id\":",
+            "\"target_arn\":",
+        ] {
+            assert!(slice.contains(key), "missing resource key {key} in {slice}");
+        }
+        assert_eq!(repository.load(&id).expect("load"), Some(record));
+
+        let mut deleted = resources.clone();
+        deleted.mark_deleted();
+        let deleted_record =
+            SandboxRecord::new(id.clone(), SandboxState::Running).with_resources(deleted);
+        repository.save(&deleted_record).expect("save deleted");
+        let loaded = repository.load(&id).expect("load").expect("record");
+        assert!(loaded.resources.secrets[0].status == "deleted");
+        assert!(loaded.resources.event_targets[0].status == "deleted");
+
+        let empty = SandboxRecord::new(SandboxId::new("sbx-2").expect("id"), SandboxState::Stopped);
+        repository.save(&empty).expect("save empty");
+        let raw = fs::read_to_string(dir.path().join(".ether/sandboxes/sbx-2.json"))
+            .expect("read empty checkpoint");
+        assert!(!raw.contains("\"resources\""), "{raw}");
+
+        let legacy_dir = tempfile::tempdir().expect("legacy dir");
+        let legacy_path = legacy_dir.path().join(".ether/sandboxes/sbx-1.json");
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("create dir");
+        fs::write(
+            &legacy_path,
+            "{\"schema_version\":1,\"id\":\"sbx-1\",\"state\":\"RUNNING\",\"container_id\":null,\"container_name\":null,\"network_id\":null,\"network_name\":null,\"endpoint_url\":null,\"port\":null,\"image\":null,\"started_at_unix_secs\":null,\"updated_at_unix_secs\":null,\"seeded_buckets\":[],\"seeded_tables\":[]}",
+        )
+        .expect("write legacy");
+        let legacy_repository = FileSandboxStateRepository::new(legacy_dir.path());
+        let loaded = legacy_repository
+            .load(&id)
+            .expect("load legacy")
+            .expect("legacy record");
+        assert!(loaded.resources.is_empty());
     }
 }

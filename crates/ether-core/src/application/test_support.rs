@@ -4,10 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::domain::{
     CacheEndpoint, CacheInstance, CacheProvisionRequest, ContainerInstance, ContainerSpec,
-    ContainerStatus, EtherError, ExecuteSqlRequest, ImageInfo, LifecycleEvent, LifecycleEventKind,
-    NestedContainerSupport, NetworkId, PruneReport, RdsInstance, RdsProvisionRequest,
-    RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId,
-    SandboxRecord, MINISTACK_SOCKET_TARGET,
+    ContainerStatus, EtherError, EventBusInstance, EventBusRequest, EventRuleInstance,
+    EventRuleRequest, EventTargetInstance, EventTargetRequest, ExecuteSqlRequest, ImageInfo,
+    LifecycleEvent, LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport,
+    QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest, RuntimeCapabilities,
+    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId, SandboxRecord,
+    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
+    TopicRequest, MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -342,6 +345,16 @@ pub struct RecordingCloudProvisioner {
     cache_delete_error: Option<String>,
     cache_describe_result: Option<Option<CacheInstance>>,
     captured_cache_requests: Arc<Mutex<Vec<CacheProvisionRequest>>>,
+    resource_ensure_error: Option<(String, String)>,
+    resource_delete_error: Option<(String, String)>,
+    resource_delete_not_found: bool,
+    captured_secret_requests: Arc<Mutex<Vec<SecretRequest>>>,
+    captured_queue_requests: Arc<Mutex<Vec<QueueRequest>>>,
+    captured_topic_requests: Arc<Mutex<Vec<TopicRequest>>>,
+    captured_subscription_requests: Arc<Mutex<Vec<SubscriptionRequest>>>,
+    captured_event_bus_requests: Arc<Mutex<Vec<EventBusRequest>>>,
+    captured_event_rule_requests: Arc<Mutex<Vec<EventRuleRequest>>>,
+    captured_event_target_requests: Arc<Mutex<Vec<EventTargetRequest>>>,
 }
 
 impl RecordingCloudProvisioner {
@@ -365,6 +378,16 @@ impl RecordingCloudProvisioner {
             cache_delete_error: None,
             cache_describe_result: None,
             captured_cache_requests: Arc::new(Mutex::new(Vec::new())),
+            resource_ensure_error: None,
+            resource_delete_error: None,
+            resource_delete_not_found: false,
+            captured_secret_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_queue_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_topic_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_subscription_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_event_bus_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_event_rule_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_event_target_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -455,6 +478,96 @@ impl RecordingCloudProvisioner {
             .lock()
             .expect("captured cache requests mutex poisoned")
             .clone()
+    }
+
+    pub fn with_resource_ensure_error(
+        mut self,
+        key: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.resource_ensure_error = Some((key.into(), error.into()));
+        self
+    }
+
+    pub fn with_resource_delete_error(
+        mut self,
+        key: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.resource_delete_error = Some((key.into(), error.into()));
+        self
+    }
+
+    pub fn with_resource_delete_not_found(mut self) -> Self {
+        self.resource_delete_not_found = true;
+        self
+    }
+
+    pub fn captured_secret_requests(&self) -> Vec<SecretRequest> {
+        self.captured_secret_requests
+            .lock()
+            .expect("captured secret requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_queue_requests(&self) -> Vec<QueueRequest> {
+        self.captured_queue_requests
+            .lock()
+            .expect("captured queue requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_topic_requests(&self) -> Vec<TopicRequest> {
+        self.captured_topic_requests
+            .lock()
+            .expect("captured topic requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_subscription_requests(&self) -> Vec<SubscriptionRequest> {
+        self.captured_subscription_requests
+            .lock()
+            .expect("captured subscription requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_event_bus_requests(&self) -> Vec<EventBusRequest> {
+        self.captured_event_bus_requests
+            .lock()
+            .expect("captured event bus requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_event_rule_requests(&self) -> Vec<EventRuleRequest> {
+        self.captured_event_rule_requests
+            .lock()
+            .expect("captured event rule requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_event_target_requests(&self) -> Vec<EventTargetRequest> {
+        self.captured_event_target_requests
+            .lock()
+            .expect("captured event target requests mutex poisoned")
+            .clone()
+    }
+
+    fn check_resource_ensure(&self, key: &str) -> Result<(), EtherError> {
+        if let Some((expected, error)) = &self.resource_ensure_error {
+            if expected == key {
+                return Err(EtherError::Runtime(error.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_resource_delete(&self, key: &str) -> Result<bool, EtherError> {
+        if let Some((expected, error)) = &self.resource_delete_error {
+            if expected == key {
+                return Err(EtherError::Runtime(error.clone()));
+            }
+        }
+        Ok(!self.resource_delete_not_found)
     }
 
     fn cache_instance_for(&self, request: &CacheProvisionRequest) -> CacheInstance {
@@ -705,6 +818,218 @@ impl CloudProvisioner for RecordingCloudProvisioner {
             return Err(EtherError::Runtime(error.clone()));
         }
         Ok(true)
+    }
+
+    fn ensure_secret(
+        &self,
+        _endpoint_url: &str,
+        request: &SecretRequest,
+    ) -> Result<SecretInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_secret:{}", request.name));
+        self.captured_secret_requests
+            .lock()
+            .expect("captured secret requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!("secret:{}", request.name))?;
+        Ok(SecretInstance {
+            name: request.name.clone(),
+            arn: format!(
+                "arn:aws:secretsmanager:us-east-1:000000000000:secret:{}",
+                request.name
+            ),
+            description: request.description.clone(),
+            local_dummy_credentials: request.local_dummy_credentials,
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_secret(&self, _endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        self.calls.push(format!("cloud.delete_secret:{name}"));
+        self.check_resource_delete(&format!("secret:{name}"))
+    }
+
+    fn ensure_queue(
+        &self,
+        _endpoint_url: &str,
+        request: &QueueRequest,
+    ) -> Result<QueueInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_queue:{}", request.name));
+        self.captured_queue_requests
+            .lock()
+            .expect("captured queue requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!("queue:{}", request.name))?;
+        Ok(QueueInstance {
+            name: request.name.clone(),
+            queue_url: format!("http://localhost:4566/000000000000/{}", request.name),
+            queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{}", request.name),
+            fifo: request.fifo,
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_queue(&self, _endpoint_url: &str, queue_url: &str) -> Result<bool, EtherError> {
+        self.calls.push(format!("cloud.delete_queue:{queue_url}"));
+        self.check_resource_delete(&format!("queue:{queue_url}"))
+    }
+
+    fn ensure_topic(
+        &self,
+        _endpoint_url: &str,
+        request: &TopicRequest,
+    ) -> Result<TopicInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_topic:{}", request.name));
+        self.captured_topic_requests
+            .lock()
+            .expect("captured topic requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!("topic:{}", request.name))?;
+        Ok(TopicInstance {
+            name: request.name.clone(),
+            topic_arn: format!("arn:aws:sns:us-east-1:000000000000:{}", request.name),
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_topic(&self, _endpoint_url: &str, topic_arn: &str) -> Result<bool, EtherError> {
+        self.calls.push(format!("cloud.delete_topic:{topic_arn}"));
+        self.check_resource_delete(&format!("topic:{topic_arn}"))
+    }
+
+    fn ensure_subscription(
+        &self,
+        _endpoint_url: &str,
+        request: &SubscriptionRequest,
+    ) -> Result<SubscriptionInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_subscription:{}->{}",
+            request.topic, request.queue
+        ));
+        self.captured_subscription_requests
+            .lock()
+            .expect("captured subscription requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!(
+            "subscription:{}->{}",
+            request.topic, request.queue
+        ))?;
+        Ok(SubscriptionInstance {
+            topic: request.topic.clone(),
+            queue: request.queue.clone(),
+            subscription_arn: format!(
+                "arn:aws:sns:us-east-1:000000000000:{}:{}",
+                request.topic, request.queue
+            ),
+            raw_message_delivery: request.raw_message_delivery,
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_subscription(
+        &self,
+        _endpoint_url: &str,
+        subscription_arn: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_subscription:{subscription_arn}"));
+        self.check_resource_delete(&format!("subscription:{subscription_arn}"))
+    }
+
+    fn ensure_event_bus(
+        &self,
+        _endpoint_url: &str,
+        request: &EventBusRequest,
+    ) -> Result<EventBusInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_event_bus:{}", request.name));
+        self.captured_event_bus_requests
+            .lock()
+            .expect("captured event bus requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!("event_bus:{}", request.name))?;
+        Ok(EventBusInstance {
+            name: request.name.clone(),
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_event_bus(&self, _endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        self.calls.push(format!("cloud.delete_event_bus:{name}"));
+        self.check_resource_delete(&format!("event_bus:{name}"))
+    }
+
+    fn ensure_event_rule(
+        &self,
+        _endpoint_url: &str,
+        request: &EventRuleRequest,
+    ) -> Result<EventRuleInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_event_rule:{}/{}",
+            request.bus, request.name
+        ));
+        self.captured_event_rule_requests
+            .lock()
+            .expect("captured event rule requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!("event_rule:{}/{}", request.bus, request.name))?;
+        Ok(EventRuleInstance {
+            bus: request.bus.clone(),
+            name: request.name.clone(),
+            state: request.state.as_str().to_string(),
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_event_rule(
+        &self,
+        _endpoint_url: &str,
+        bus: &str,
+        name: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_event_rule:{bus}/{name}"));
+        self.check_resource_delete(&format!("event_rule:{bus}/{name}"))
+    }
+
+    fn ensure_event_target(
+        &self,
+        _endpoint_url: &str,
+        request: &EventTargetRequest,
+    ) -> Result<EventTargetInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_event_target:{}/{}/{}",
+            request.bus, request.rule, request.id
+        ));
+        self.captured_event_target_requests
+            .lock()
+            .expect("captured event target requests mutex poisoned")
+            .push(request.clone());
+        self.check_resource_ensure(&format!(
+            "event_target:{}/{}/{}",
+            request.bus, request.rule, request.id
+        ))?;
+        Ok(EventTargetInstance {
+            bus: request.bus.clone(),
+            rule: request.rule.clone(),
+            id: request.id.clone(),
+            target_arn: request.target_arn.clone(),
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_event_target(
+        &self,
+        _endpoint_url: &str,
+        bus: &str,
+        rule: &str,
+        id: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_event_target:{bus}/{rule}/{id}"));
+        self.check_resource_delete(&format!("event_target:{bus}/{rule}/{id}"))
     }
 }
 
