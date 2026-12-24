@@ -2,6 +2,7 @@ use super::cache::CacheEngine;
 use super::database::{
     validate_instance_identifier, validate_instance_identifier_for, DatabaseEngine,
 };
+use super::ResourcesConfig;
 use super::{EtherError, SandboxId};
 
 pub const DEFAULT_SANDBOX_NAME: &str = "ether";
@@ -100,6 +101,7 @@ pub struct EtherManifest {
     cloud: CloudConfig,
     services: ServicesConfig,
     sink: Option<SinkConfig>,
+    resources: ResourcesConfig,
 }
 
 impl EtherManifest {
@@ -114,7 +116,17 @@ impl EtherManifest {
             cloud,
             services,
             sink,
+            resources: ResourcesConfig::default(),
         }
+    }
+
+    pub fn with_resources(mut self, resources: ResourcesConfig) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    pub fn resources(&self) -> &ResourcesConfig {
+        &self.resources
     }
 
     pub fn zero_file_default() -> Self {
@@ -145,6 +157,7 @@ impl EtherManifest {
                 memcached: None,
             },
             sink: None,
+            resources: ResourcesConfig::default(),
         }
     }
 

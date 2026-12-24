@@ -708,6 +708,43 @@ impl ContainerRuntime for SocketContainerRuntime {
             if port_conflict_response(create_response.body()) {
                 return Err(port_conflict_error(port));
             }
+            let body_text = String::from_utf8_lossy(create_response.body()).to_lowercase();
+            let container_exists = create_response.status().as_u16() == 409
+                || body_text.contains("already exists")
+                || body_text.contains("already in use")
+                || body_text.contains("conflict");
+            if container_exists {
+                if let Some(existing) = self.inspect_container(&spec.name).await? {
+                    if !existing.running {
+                        let start_uri = format!(
+                            "http://localhost/containers/{}/start",
+                            percent_encode(&existing.id)
+                        );
+                        let start_response = self
+                            .transport
+                            .exchange(http_request("POST", &start_uri, Vec::new()))
+                            .map_err(|error| {
+                                transport_error("container start request failed", error)
+                            })?;
+                        if !start_response.status().is_success() {
+                            if let Some(error) =
+                                socket_mount_permission_error(spec, start_response.body())
+                            {
+                                return Err(error);
+                            }
+                            if port_conflict_response(start_response.body()) {
+                                return Err(port_conflict_error(port));
+                            }
+                            return Err(EtherError::Runtime("container start failed".to_string()));
+                        }
+                    }
+                    return Ok(ContainerInstance::new(
+                        existing.id,
+                        spec.name.clone(),
+                        spec.image.clone(),
+                    ));
+                }
+            }
             return Err(EtherError::Runtime("container create failed".to_string()));
         }
         let create_value: Value = serde_json::from_slice(create_response.body())
@@ -2066,5 +2103,73 @@ mod tests {
             "{error:?}"
         );
         assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn start_container_reuses_existing_running_or_stopped_container_by_name() {
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("spec")
+        .with_port_binding(PortBinding::new(4566, 4566));
+        let conflict = || {
+            Ok(json_response(
+                409,
+                serde_json::json!({
+                    "message": "Conflict. The container name \"/ether-sandbox-sbx-1-ministack\" is already in use by container \"ctr-existing\"."
+                }),
+            ))
+        };
+        let existing_status = |running: bool| {
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Id": "ctr-existing",
+                    "Name": "/ether-sandbox-sbx-1-ministack",
+                    "State": {"Running": running, "Status": "running", "ExitCode": 0},
+                }),
+            ))
+        };
+
+        let transport = MockTransport::new(vec![conflict(), existing_status(true)]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let instance = block_on(runtime.start_container(&spec)).expect("reuse running");
+        assert_eq!(instance.id, "ctr-existing");
+        assert_eq!(instance.name, "ether-sandbox-sbx-1-ministack");
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0]
+            .path
+            .starts_with("/containers/create?name=ether-sandbox-sbx-1-ministack"));
+        assert_eq!(
+            recorded[1].path,
+            "/containers/ether-sandbox-sbx-1-ministack/json"
+        );
+
+        let transport = MockTransport::new(vec![
+            conflict(),
+            existing_status(false),
+            Ok(response(204, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let instance = block_on(runtime.start_container(&spec)).expect("start stopped");
+        assert_eq!(instance.id, "ctr-existing");
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded[2].path, "/containers/ctr-existing/start");
     }
 }

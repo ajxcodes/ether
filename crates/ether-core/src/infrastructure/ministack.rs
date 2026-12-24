@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use crate::domain::{
     CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest, DatabaseEngine, EtherError,
-    ExecuteSqlRequest, RdsInstance, RdsProvisionRequest,
+    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
+    EventTargetRequest, ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance,
+    RdsProvisionRequest, SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest,
+    TopicInstance, TopicRequest, DEFAULT_QUEUE_MAX_RECEIVE_COUNT,
 };
 use crate::infrastructure::socket::decode_response;
 use crate::ports::CloudProvisioner;
@@ -126,6 +129,8 @@ fn exchange_with_timeout(
 
 const RDS_API_VERSION: &str = "2014-10-31";
 const ELASTICACHE_API_VERSION: &str = "2015-02-02";
+const SQS_API_VERSION: &str = "2012-11-05";
+const SNS_API_VERSION: &str = "2010-03-31";
 
 fn form_encode_component(value: &str) -> String {
     let mut encoded = String::new();
@@ -657,8 +662,309 @@ fn redact_many(text: &str, secrets: &[&str]) -> String {
         if encoded != *secret {
             redacted = redacted.replace(&encoded, "<redacted>");
         }
+        let json_escaped = json_escape_content(secret);
+        if json_escaped != *secret {
+            redacted = redacted.replace(&json_escaped, "<redacted>");
+        }
     }
     redacted
+}
+
+fn json_escape_content(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    out.push_str(&json_escape_content(value));
+    out.push('"');
+    out
+}
+
+fn json_object(fields: &[(&str, String)]) -> String {
+    let mut out = String::from("{");
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(key));
+        out.push(':');
+        out.push_str(value);
+    }
+    out.push('}');
+    out
+}
+
+fn json_call(
+    endpoint_url: &str,
+    service: &str,
+    action: &str,
+    body: &str,
+    secrets: &[&str],
+) -> Result<HttpResponse, EtherError> {
+    let target = format!("{service}.{action}");
+    exchange_with_timeout(
+        endpoint_url,
+        "POST",
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.1"),
+            ("X-Amz-Target", target.as_str()),
+        ],
+        body.as_bytes(),
+        RDS_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| {
+        EtherError::Runtime(redact_many(
+            &format!("ministack {service} {action} request failed: {error}"),
+            secrets,
+        ))
+    })
+}
+
+fn query_call(
+    endpoint_url: &str,
+    service: &str,
+    version: &str,
+    action: &str,
+    params: &[(&str, &str)],
+    secrets: &[&str],
+) -> Result<HttpResponse, EtherError> {
+    let mut all_params: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 2);
+    all_params.push(("Action", action));
+    all_params.push(("Version", version));
+    all_params.extend_from_slice(params);
+    let body = form_encode_pairs(&all_params);
+    exchange_with_timeout(
+        endpoint_url,
+        "POST",
+        "/",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        body.as_bytes(),
+        RDS_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| {
+        EtherError::Runtime(redact_many(
+            &format!("ministack {service} {action} request failed: {error}"),
+            secrets,
+        ))
+    })
+}
+
+fn json_error_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let raw = value
+        .get("__type")
+        .and_then(|value| value.as_str())
+        .or_else(|| value.get("code").and_then(|value| value.as_str()))
+        .or_else(|| value.get("error").and_then(|value| value.as_str()))?;
+    let trimmed = raw.split('#').next_back().unwrap_or(raw);
+    let trimmed = trimmed.split(':').next_back().unwrap_or(trimmed);
+    Some(trimmed.to_string())
+}
+
+fn json_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("message")
+        .and_then(|value| value.as_str())
+        .or_else(|| value.get("Message").and_then(|value| value.as_str()))
+        .map(str::to_string)
+}
+
+fn json_failure(
+    service: &str,
+    action: &str,
+    status: u16,
+    body: &str,
+    secrets: &[&str],
+) -> EtherError {
+    let code = json_error_code(body).unwrap_or_default();
+    let message = json_error_message(body).unwrap_or_default();
+    let detail = match (code.is_empty(), message.is_empty()) {
+        (true, true) => format!("HTTP {status}"),
+        (false, true) => format!("HTTP {status} ({code})"),
+        (true, false) => format!("HTTP {status}: {message}"),
+        (false, false) => format!("HTTP {status} ({code}): {message}"),
+    };
+    EtherError::Runtime(redact_many(
+        &format!("ministack {service} {action} failed: {detail}"),
+        secrets,
+    ))
+}
+
+fn query_error_details(body: &str) -> Option<(String, String)> {
+    if let Some(details) = parse_rds_error(body) {
+        return Some(details);
+    }
+    if let Some(code) = json_error_code(body) {
+        return Some((code, json_error_message(body).unwrap_or_default()));
+    }
+    None
+}
+
+fn query_failure(
+    service: &str,
+    action: &str,
+    status: u16,
+    body: &str,
+    secrets: &[&str],
+) -> EtherError {
+    let (code, message) = query_error_details(body).unwrap_or_default();
+    let detail = match (code.is_empty(), message.is_empty()) {
+        (true, true) => format!("HTTP {status}"),
+        (false, true) => format!("HTTP {status} ({code})"),
+        (true, false) => format!("HTTP {status}: {message}"),
+        (false, false) => format!("HTTP {status} ({code}): {message}"),
+    };
+    EtherError::Runtime(redact_many(
+        &format!("ministack {service} {action} failed: {detail}"),
+        secrets,
+    ))
+}
+
+fn is_not_found_code(code: Option<&str>, candidates: &[&str]) -> bool {
+    code.is_some_and(|code| candidates.contains(&code))
+}
+
+fn is_sqs_queue_not_found(body: &str) -> bool {
+    let code = query_error_details(body).map(|(code, _)| code);
+    is_not_found_code(
+        code.as_deref(),
+        &[
+            "AWS.SimpleQueueService.NonExistentQueue",
+            "QueueDoesNotExist",
+            "NonExistentQueue",
+        ],
+    )
+}
+
+fn is_sqs_queue_already_exists(body: &str) -> bool {
+    let code = query_error_details(body).map(|(code, _)| code);
+    is_not_found_code(
+        code.as_deref(),
+        &[
+            "QueueAlreadyExists",
+            "AWS.SimpleQueueService.QueueNameExists",
+            "QueueNameExists",
+        ],
+    )
+}
+
+fn parse_sqs_queue_arn(body: &str) -> Option<String> {
+    if let Some(arn) = extract_tag(body, "QueueArn").filter(|value| !value.trim().is_empty()) {
+        return Some(arn);
+    }
+    for block in extract_tag_blocks(body, "Attribute") {
+        let name = extract_tag(&block, "Name").unwrap_or_default();
+        if name.trim() == "QueueArn" {
+            if let Some(value) = extract_tag(&block, "Value") {
+                let trimmed = value.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_sns_subscription_arn(body: &str, queue_arn: &str) -> Option<String> {
+    for tag in ["Subscription", "member"] {
+        for block in extract_tag_blocks(body, tag) {
+            let protocol = extract_tag(&block, "Protocol").unwrap_or_default();
+            let endpoint = extract_tag(&block, "Endpoint").unwrap_or_default();
+            if protocol.trim() == "sqs" && endpoint.trim() == queue_arn {
+                if let Some(arn) = extract_tag(&block, "SubscriptionArn") {
+                    let trimmed = arn.trim().to_string();
+                    if !trimmed.is_empty() && trimmed != "PendingConfirmation" {
+                        return Some(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_sns_subscription_arn_from_subscribe(body: &str) -> Option<String> {
+    extract_tag(body, "SubscriptionArn").and_then(|arn| {
+        let trimmed = arn.trim().to_string();
+        if trimmed.is_empty() || trimmed == "PendingConfirmation" {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+fn parse_non_negative_i64(value: &serde_json::Value, key: &str) -> i64 {
+    value
+        .get(key)
+        .and_then(|value| {
+            value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn eventbridge_failure_entries(service_action: &str, body: &str) -> Result<(), EtherError> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        EtherError::Runtime(format!(
+            "ministack EventBridge {service_action} response was not valid JSON"
+        ))
+    })?;
+    let failed_count = parse_non_negative_i64(&value, "FailedEntryCount");
+    let failed_entries = value
+        .get("FailedEntries")
+        .and_then(|entries| entries.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if failed_count <= 0 && failed_entries.is_empty() {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    for entry in failed_entries {
+        let target = entry
+            .get("TargetId")
+            .and_then(|value| value.as_str())
+            .unwrap_or("<unknown>");
+        let code = entry
+            .get("ErrorCode")
+            .and_then(|value| value.as_str())
+            .unwrap_or("UnknownError");
+        let message = entry
+            .get("ErrorMessage")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        parts.push(format!("target {target}: {code}: {message}"));
+    }
+    let detail = if parts.is_empty() {
+        format!("{failed_count} failed entries")
+    } else {
+        parts.join("; ")
+    };
+    Err(EtherError::Runtime(format!(
+        "ministack EventBridge {service_action} failed: {detail}"
+    )))
 }
 
 fn json_rds_failure(action: &str, status: u16, body: &str, secrets: &[&str]) -> EtherError {
@@ -1439,6 +1745,745 @@ impl CloudProvisioner for HttpMinistackClient {
             None,
         ))
     }
+
+    fn ensure_secret(
+        &self,
+        endpoint_url: &str,
+        request: &SecretRequest,
+    ) -> Result<SecretInstance, EtherError> {
+        let secrets = [request.value.as_str()];
+        if let Some((arn, described_description)) =
+            describe_secret(endpoint_url, &request.name, &secrets)?
+        {
+            put_secret_value(endpoint_url, &request.name, &request.value, &secrets)?;
+            return Ok(SecretInstance {
+                name: request.name.clone(),
+                arn,
+                description: described_description.or_else(|| request.description.clone()),
+                local_dummy_credentials: request.local_dummy_credentials,
+                status: "available".to_string(),
+            });
+        }
+        let mut fields = vec![
+            ("Name", json_string(&request.name)),
+            ("SecretString", json_string(&request.value)),
+        ];
+        if let Some(description) = &request.description {
+            fields.insert(1, ("Description", json_string(description)));
+        }
+        let body = json_object(&fields);
+        let response = json_call(
+            endpoint_url,
+            "secretsmanager",
+            "CreateSecret",
+            &body,
+            &secrets,
+        )?;
+        if (200..300).contains(&response.status) {
+            let arn = parse_secret_arn(&response.body, &request.name)?;
+            return Ok(SecretInstance {
+                name: request.name.clone(),
+                arn,
+                description: request.description.clone(),
+                local_dummy_credentials: request.local_dummy_credentials,
+                status: "available".to_string(),
+            });
+        }
+        let code = json_error_code(&response.body);
+        if code.as_deref() == Some("ResourceExistsException") {
+            let (arn, described_description) =
+                describe_secret(endpoint_url, &request.name, &secrets)?.ok_or_else(|| {
+                    EtherError::Runtime(format!(
+                        "ministack SecretsManager CreateSecret reported existing secret {} but DescribeSecret did not find it",
+                        request.name
+                    ))
+                })?;
+            put_secret_value(endpoint_url, &request.name, &request.value, &secrets)?;
+            return Ok(SecretInstance {
+                name: request.name.clone(),
+                arn,
+                description: described_description.or_else(|| request.description.clone()),
+                local_dummy_credentials: request.local_dummy_credentials,
+                status: "available".to_string(),
+            });
+        }
+        Err(json_failure(
+            "secretsmanager",
+            "CreateSecret",
+            response.status,
+            &response.body,
+            &secrets,
+        ))
+    }
+
+    fn delete_secret(&self, endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        let body = json_object(&[
+            ("SecretId", json_string(name)),
+            ("ForceDeleteWithoutRecovery", "true".to_string()),
+        ]);
+        let response = json_call(endpoint_url, "secretsmanager", "DeleteSecret", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if json_error_code(&response.body).as_deref() == Some("ResourceNotFoundException") {
+            return Ok(false);
+        }
+        Err(json_failure(
+            "secretsmanager",
+            "DeleteSecret",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_queue(
+        &self,
+        endpoint_url: &str,
+        request: &QueueRequest,
+    ) -> Result<QueueInstance, EtherError> {
+        let queue_url = match sqs_lookup_queue_url(endpoint_url, &request.name)? {
+            Some(url) => url,
+            None => {
+                let mut attributes: Vec<(String, String)> = vec![
+                    (
+                        "VisibilityTimeout".to_string(),
+                        request.visibility_timeout_seconds.to_string(),
+                    ),
+                    (
+                        "MessageRetentionPeriod".to_string(),
+                        request.message_retention_seconds.to_string(),
+                    ),
+                    (
+                        "DelaySeconds".to_string(),
+                        request.delay_seconds.to_string(),
+                    ),
+                    (
+                        "ReceiveMessageWaitTimeSeconds".to_string(),
+                        request.receive_wait_time_seconds.to_string(),
+                    ),
+                ];
+                if request.fifo {
+                    attributes.push(("FifoQueue".to_string(), "true".to_string()));
+                }
+                if request.content_based_deduplication {
+                    attributes.push(("ContentBasedDeduplication".to_string(), "true".to_string()));
+                }
+                if let Some(dead_letter_queue_arn) = &request.dead_letter_queue_arn {
+                    let max_receive_count = request
+                        .max_receive_count
+                        .unwrap_or(DEFAULT_QUEUE_MAX_RECEIVE_COUNT);
+                    let policy = format!(
+                        "{{\"deadLetterTargetArn\":{},\"maxReceiveCount\":{}}}",
+                        json_string(dead_letter_queue_arn),
+                        json_string(&max_receive_count.to_string())
+                    );
+                    attributes.push(("RedrivePolicy".to_string(), policy));
+                }
+                let mut owned_params: Vec<(String, String)> =
+                    vec![("QueueName".to_string(), request.name.clone())];
+                for (index, (name, value)) in attributes.iter().enumerate() {
+                    let position = index + 1;
+                    owned_params.push((format!("Attribute.{position}.Name"), name.clone()));
+                    owned_params.push((format!("Attribute.{position}.Value"), value.clone()));
+                }
+                let params: Vec<(&str, &str)> = owned_params
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                let response = query_call(
+                    endpoint_url,
+                    "SQS",
+                    SQS_API_VERSION,
+                    "CreateQueue",
+                    &params,
+                    &[],
+                )?;
+                if (200..300).contains(&response.status)
+                    && parse_rds_error(&response.body).is_none()
+                {
+                    match extract_tag(&response.body, "QueueUrl")
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        Some(url) => url.trim().to_string(),
+                        None => sqs_lookup_queue_url(endpoint_url, &request.name)?.ok_or_else(
+                            || {
+                                EtherError::Runtime(format!(
+                                    "ministack SQS CreateQueue response for {} did not include QueueUrl",
+                                    request.name
+                                ))
+                            },
+                        )?,
+                    }
+                } else if is_sqs_queue_already_exists(&response.body) {
+                    sqs_lookup_queue_url(endpoint_url, &request.name)?.ok_or_else(|| {
+                        EtherError::Runtime(format!(
+                            "ministack SQS queue {} already exists but GetQueueUrl did not find it",
+                            request.name
+                        ))
+                    })?
+                } else {
+                    return Err(query_failure(
+                        "SQS",
+                        "CreateQueue",
+                        response.status,
+                        &response.body,
+                        &[],
+                    ));
+                }
+            }
+        };
+        let queue_arn = sqs_get_queue_arn(endpoint_url, &queue_url)?;
+        Ok(QueueInstance {
+            name: request.name.clone(),
+            queue_url,
+            queue_arn,
+            fifo: request.fifo,
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_queue(&self, endpoint_url: &str, queue_url: &str) -> Result<bool, EtherError> {
+        let response = query_call(
+            endpoint_url,
+            "SQS",
+            SQS_API_VERSION,
+            "DeleteQueue",
+            &[("QueueUrl", queue_url)],
+            &[],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            return Ok(true);
+        }
+        if is_sqs_queue_not_found(&response.body) {
+            return Ok(false);
+        }
+        Err(query_failure(
+            "SQS",
+            "DeleteQueue",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_topic(
+        &self,
+        endpoint_url: &str,
+        request: &TopicRequest,
+    ) -> Result<TopicInstance, EtherError> {
+        let response = query_call(
+            endpoint_url,
+            "SNS",
+            SNS_API_VERSION,
+            "CreateTopic",
+            &[("Name", request.name.as_str())],
+            &[],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            let topic_arn = extract_tag(&response.body, "TopicArn")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    EtherError::Runtime(format!(
+                        "ministack SNS CreateTopic response for {} did not include TopicArn",
+                        request.name
+                    ))
+                })?;
+            return Ok(TopicInstance {
+                name: request.name.clone(),
+                topic_arn,
+                status: "available".to_string(),
+            });
+        }
+        Err(query_failure(
+            "SNS",
+            "CreateTopic",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn delete_topic(&self, endpoint_url: &str, topic_arn: &str) -> Result<bool, EtherError> {
+        let response = query_call(
+            endpoint_url,
+            "SNS",
+            SNS_API_VERSION,
+            "DeleteTopic",
+            &[("TopicArn", topic_arn)],
+            &[],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            return Ok(true);
+        }
+        let code = query_error_details(&response.body).map(|(code, _)| code);
+        if is_not_found_code(
+            code.as_deref(),
+            &[
+                "NotFound",
+                "ResourceNotFoundException",
+                "InvalidParameterValue",
+            ],
+        ) {
+            return Ok(false);
+        }
+        Err(query_failure(
+            "SNS",
+            "DeleteTopic",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_subscription(
+        &self,
+        endpoint_url: &str,
+        request: &SubscriptionRequest,
+    ) -> Result<SubscriptionInstance, EtherError> {
+        let listed =
+            sns_list_topic_subscription(endpoint_url, &request.topic_arn, &request.queue_arn)?;
+        if let Some(subscription_arn) = listed {
+            return Ok(SubscriptionInstance {
+                topic: request.topic.clone(),
+                queue: request.queue.clone(),
+                subscription_arn,
+                raw_message_delivery: request.raw_message_delivery,
+                status: "available".to_string(),
+            });
+        }
+        let mut params: Vec<(&str, &str)> = vec![
+            ("TopicArn", request.topic_arn.as_str()),
+            ("Protocol", "sqs"),
+            ("Endpoint", request.queue_arn.as_str()),
+        ];
+        if request.raw_message_delivery {
+            params.push(("Attributes.entry.1.key", "RawMessageDelivery"));
+            params.push(("Attributes.entry.1.value", "true"));
+        }
+        let response = query_call(
+            endpoint_url,
+            "SNS",
+            SNS_API_VERSION,
+            "Subscribe",
+            &params,
+            &[],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            if let Some(subscription_arn) =
+                parse_sns_subscription_arn_from_subscribe(&response.body)
+            {
+                return Ok(SubscriptionInstance {
+                    topic: request.topic.clone(),
+                    queue: request.queue.clone(),
+                    subscription_arn,
+                    raw_message_delivery: request.raw_message_delivery,
+                    status: "available".to_string(),
+                });
+            }
+            if let Some(subscription_arn) =
+                sns_list_topic_subscription(endpoint_url, &request.topic_arn, &request.queue_arn)?
+            {
+                return Ok(SubscriptionInstance {
+                    topic: request.topic.clone(),
+                    queue: request.queue.clone(),
+                    subscription_arn,
+                    raw_message_delivery: request.raw_message_delivery,
+                    status: "available".to_string(),
+                });
+            }
+            return Err(EtherError::Runtime(format!(
+                "ministack SNS Subscribe for topic {} and queue {} did not return a confirmed SubscriptionArn",
+                request.topic, request.queue
+            )));
+        }
+        Err(query_failure(
+            "SNS",
+            "Subscribe",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn delete_subscription(
+        &self,
+        endpoint_url: &str,
+        subscription_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let response = query_call(
+            endpoint_url,
+            "SNS",
+            SNS_API_VERSION,
+            "Unsubscribe",
+            &[("SubscriptionArn", subscription_arn)],
+            &[],
+        )?;
+        if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+            return Ok(true);
+        }
+        let code = query_error_details(&response.body).map(|(code, _)| code);
+        if is_not_found_code(
+            code.as_deref(),
+            &[
+                "NotFound",
+                "InvalidParameterValue",
+                "SubscriptionNotFound",
+                "ResourceNotFoundException",
+            ],
+        ) {
+            return Ok(false);
+        }
+        Err(query_failure(
+            "SNS",
+            "Unsubscribe",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_event_bus(
+        &self,
+        endpoint_url: &str,
+        request: &EventBusRequest,
+    ) -> Result<EventBusInstance, EtherError> {
+        let body = json_object(&[("Name", json_string(&request.name))]);
+        let response = json_call(endpoint_url, "AWSEvents", "CreateEventBus", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(EventBusInstance {
+                name: request.name.clone(),
+                status: "available".to_string(),
+            });
+        }
+        if json_error_code(&response.body).as_deref() == Some("ResourceAlreadyExistsException") {
+            return Ok(EventBusInstance {
+                name: request.name.clone(),
+                status: "available".to_string(),
+            });
+        }
+        Err(json_failure(
+            "EventBridge",
+            "CreateEventBus",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn delete_event_bus(&self, endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        let body = json_object(&[("Name", json_string(name))]);
+        let response = json_call(endpoint_url, "AWSEvents", "DeleteEventBus", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if json_error_code(&response.body).as_deref() == Some("ResourceNotFoundException") {
+            return Ok(false);
+        }
+        Err(json_failure(
+            "EventBridge",
+            "DeleteEventBus",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_event_rule(
+        &self,
+        endpoint_url: &str,
+        request: &EventRuleRequest,
+    ) -> Result<EventRuleInstance, EtherError> {
+        let mut fields = vec![
+            ("Name", json_string(&request.name)),
+            ("EventBusName", json_string(&request.bus)),
+            ("EventPattern", json_string(&request.event_pattern)),
+            ("State", json_string(request.state.as_str())),
+        ];
+        if let Some(description) = &request.description {
+            fields.push(("Description", json_string(description)));
+        }
+        let body = json_object(&fields);
+        let response = json_call(endpoint_url, "AWSEvents", "PutRule", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(EventRuleInstance {
+                bus: request.bus.clone(),
+                name: request.name.clone(),
+                state: request.state.as_str().to_string(),
+                status: "available".to_string(),
+            });
+        }
+        Err(json_failure(
+            "EventBridge",
+            "PutRule",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn delete_event_rule(
+        &self,
+        endpoint_url: &str,
+        bus: &str,
+        name: &str,
+    ) -> Result<bool, EtherError> {
+        let body = json_object(&[
+            ("Name", json_string(name)),
+            ("EventBusName", json_string(bus)),
+        ]);
+        let response = json_call(endpoint_url, "AWSEvents", "DeleteRule", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if json_error_code(&response.body).as_deref() == Some("ResourceNotFoundException") {
+            return Ok(false);
+        }
+        Err(json_failure(
+            "EventBridge",
+            "DeleteRule",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn ensure_event_target(
+        &self,
+        endpoint_url: &str,
+        request: &EventTargetRequest,
+    ) -> Result<EventTargetInstance, EtherError> {
+        let mut target_fields = vec![
+            ("Id", json_string(&request.id)),
+            ("Arn", json_string(&request.target_arn)),
+        ];
+        if let Some(input) = &request.input {
+            target_fields.push(("Input", json_string(input)));
+        }
+        let targets = format!("[{}]", json_object(&target_fields));
+        let body = json_object(&[
+            ("Rule", json_string(&request.rule)),
+            ("EventBusName", json_string(&request.bus)),
+            ("Targets", targets),
+        ]);
+        let response = json_call(endpoint_url, "AWSEvents", "PutTargets", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            eventbridge_failure_entries("PutTargets", &response.body)?;
+            return Ok(EventTargetInstance {
+                bus: request.bus.clone(),
+                rule: request.rule.clone(),
+                id: request.id.clone(),
+                target_arn: request.target_arn.clone(),
+                status: "available".to_string(),
+            });
+        }
+        Err(json_failure(
+            "EventBridge",
+            "PutTargets",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+
+    fn delete_event_target(
+        &self,
+        endpoint_url: &str,
+        bus: &str,
+        rule: &str,
+        id: &str,
+    ) -> Result<bool, EtherError> {
+        let body = json_object(&[
+            ("Rule", json_string(rule)),
+            ("EventBusName", json_string(bus)),
+            ("Ids", format!("[{}]", json_string(id))),
+        ]);
+        let response = json_call(endpoint_url, "AWSEvents", "RemoveTargets", &body, &[])?;
+        if (200..300).contains(&response.status) {
+            eventbridge_failure_entries("RemoveTargets", &response.body)?;
+            return Ok(true);
+        }
+        if json_error_code(&response.body).as_deref() == Some("ResourceNotFoundException") {
+            return Ok(false);
+        }
+        Err(json_failure(
+            "EventBridge",
+            "RemoveTargets",
+            response.status,
+            &response.body,
+            &[],
+        ))
+    }
+}
+
+fn parse_secret_arn(body: &str, name: &str) -> Result<String, EtherError> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        EtherError::Runtime(format!(
+            "ministack SecretsManager response for secret {name} was not valid JSON"
+        ))
+    })?;
+    let arn = value
+        .get("ARN")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if arn.is_empty() {
+        return Err(EtherError::Runtime(format!(
+            "ministack SecretsManager response for secret {name} missing ARN"
+        )));
+    }
+    Ok(arn.to_string())
+}
+
+fn describe_secret(
+    endpoint_url: &str,
+    name: &str,
+    secrets: &[&str],
+) -> Result<Option<(String, Option<String>)>, EtherError> {
+    let body = json_object(&[("SecretId", json_string(name))]);
+    let response = json_call(
+        endpoint_url,
+        "secretsmanager",
+        "DescribeSecret",
+        &body,
+        secrets,
+    )?;
+    if (200..300).contains(&response.status) {
+        let arn = parse_secret_arn(&response.body, name)?;
+        let description = serde_json::from_str::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("Description")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
+        return Ok(Some((arn, description)));
+    }
+    if json_error_code(&response.body).as_deref() == Some("ResourceNotFoundException") {
+        return Ok(None);
+    }
+    Err(json_failure(
+        "secretsmanager",
+        "DescribeSecret",
+        response.status,
+        &response.body,
+        secrets,
+    ))
+}
+
+fn put_secret_value(
+    endpoint_url: &str,
+    name: &str,
+    value: &str,
+    secrets: &[&str],
+) -> Result<(), EtherError> {
+    let body = json_object(&[
+        ("SecretId", json_string(name)),
+        ("SecretString", json_string(value)),
+    ]);
+    let response = json_call(
+        endpoint_url,
+        "secretsmanager",
+        "PutSecretValue",
+        &body,
+        secrets,
+    )?;
+    if (200..300).contains(&response.status) {
+        return Ok(());
+    }
+    Err(json_failure(
+        "secretsmanager",
+        "PutSecretValue",
+        response.status,
+        &response.body,
+        secrets,
+    ))
+}
+
+fn sqs_lookup_queue_url(endpoint_url: &str, name: &str) -> Result<Option<String>, EtherError> {
+    let response = query_call(
+        endpoint_url,
+        "SQS",
+        SQS_API_VERSION,
+        "GetQueueUrl",
+        &[("QueueName", name)],
+        &[],
+    )?;
+    if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+        let url = extract_tag(&response.body, "QueueUrl")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                EtherError::Runtime(format!(
+                    "ministack SQS GetQueueUrl response for {name} did not include QueueUrl"
+                ))
+            })?;
+        return Ok(Some(url));
+    }
+    if is_sqs_queue_not_found(&response.body) {
+        return Ok(None);
+    }
+    Err(query_failure(
+        "SQS",
+        "GetQueueUrl",
+        response.status,
+        &response.body,
+        &[],
+    ))
+}
+
+fn sqs_get_queue_arn(endpoint_url: &str, queue_url: &str) -> Result<String, EtherError> {
+    let response = query_call(
+        endpoint_url,
+        "SQS",
+        SQS_API_VERSION,
+        "GetQueueAttributes",
+        &[("QueueUrl", queue_url), ("AttributeName.1", "QueueArn")],
+        &[],
+    )?;
+    if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+        return parse_sqs_queue_arn(&response.body).ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "ministack SQS GetQueueAttributes response for {queue_url} did not include QueueArn"
+            ))
+        });
+    }
+    Err(query_failure(
+        "SQS",
+        "GetQueueAttributes",
+        response.status,
+        &response.body,
+        &[],
+    ))
+}
+
+fn sns_list_topic_subscription(
+    endpoint_url: &str,
+    topic_arn: &str,
+    queue_arn: &str,
+) -> Result<Option<String>, EtherError> {
+    let response = query_call(
+        endpoint_url,
+        "SNS",
+        SNS_API_VERSION,
+        "ListSubscriptionsByTopic",
+        &[("TopicArn", topic_arn)],
+        &[],
+    )?;
+    if (200..300).contains(&response.status) && parse_rds_error(&response.body).is_none() {
+        return Ok(parse_sns_subscription_arn(&response.body, queue_arn));
+    }
+    Err(query_failure(
+        "SNS",
+        "ListSubscriptionsByTopic",
+        response.status,
+        &response.body,
+        &[],
+    ))
 }
 
 #[cfg(test)]
@@ -1449,6 +2494,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::domain::EventRuleState;
 
     #[derive(Debug, Clone)]
     struct RecordedHttpRequest {
@@ -2569,5 +3615,784 @@ mod tests {
         assert!(message.contains("DeleteCacheCluster"), "{message}");
         assert!(message.contains("500"), "{message}");
         assert!(message.contains("InternalFailure"), "{message}");
+    }
+
+    fn secret_request(name: &str, value: &str) -> SecretRequest {
+        SecretRequest {
+            name: name.to_string(),
+            description: Some("secret description".to_string()),
+            value: value.to_string(),
+            local_dummy_credentials: value == "ether-local",
+        }
+    }
+
+    #[test]
+    fn ministack_secrets_manager_creates_updates_and_redacts_secret_errors() {
+        let secrets = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let server_secrets = secrets.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let body: serde_json::Value =
+                serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+            let name = body
+                .get("SecretId")
+                .or_else(|| body.get("Name"))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            match target {
+                "secretsmanager.DescribeSecret" => {
+                    let guard = server_secrets.lock().expect("secrets mutex");
+                    if let Some(value) = guard.get(name) {
+                        (
+                            200,
+                            serde_json::json!({
+                                "ARN": format!("arn:aws:secretsmanager:us-east-1:0:secret:{name}"),
+                                "Name": name,
+                                "Description": "stored description",
+                                "SecretString": value,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            400,
+                            "{\"__type\":\"com.amazonaws.secretsmanager#ResourceNotFoundException\",\"message\":\"not found\"}".to_string(),
+                        )
+                    }
+                }
+                "secretsmanager.CreateSecret" => {
+                    let value = body
+                        .get("SecretString")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut guard = server_secrets.lock().expect("secrets mutex");
+                    if guard.contains_key(name) {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceExistsException\",\"message\":\"exists\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        guard.insert(name.to_string(), value);
+                        (
+                            200,
+                            serde_json::json!({
+                                "ARN": format!("arn:aws:secretsmanager:us-east-1:0:secret:{name}"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                "secretsmanager.PutSecretValue" => {
+                    let value = body
+                        .get("SecretString")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut guard = server_secrets.lock().expect("secrets mutex");
+                    if guard.contains_key(name) {
+                        guard.insert(name.to_string(), value);
+                        (200, "{\"VersionId\":\"v2\"}".to_string())
+                    } else {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceNotFoundException\",\"message\":\"missing\"}"
+                                .to_string(),
+                        )
+                    }
+                }
+                "secretsmanager.DeleteSecret" => {
+                    let mut guard = server_secrets.lock().expect("secrets mutex");
+                    if guard.remove(name).is_some() {
+                        (200, "{}".to_string())
+                    } else {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceNotFoundException\",\"message\":\"missing\"}"
+                                .to_string(),
+                        )
+                    }
+                }
+                _ => (404, "{}".to_string()),
+            }
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+
+        let first = client
+            .ensure_secret(&endpoint, &secret_request("app/secret", "first-value"))
+            .expect("create secret");
+        assert_eq!(
+            first.arn,
+            "arn:aws:secretsmanager:us-east-1:0:secret:app/secret"
+        );
+        assert_eq!(first.description.as_deref(), Some("secret description"));
+        assert_eq!(first.status, "available");
+        assert!(!first.local_dummy_credentials);
+
+        let second = client
+            .ensure_secret(&endpoint, &secret_request("app/secret", "second-value"))
+            .expect("update secret");
+        assert_eq!(second.description.as_deref(), Some("stored description"));
+
+        let recorded = requests.lock().expect("requests").clone();
+        let targets: Vec<&str> = recorded
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get("x-amz-target")
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "secretsmanager.DescribeSecret",
+                "secretsmanager.CreateSecret",
+                "secretsmanager.DescribeSecret",
+                "secretsmanager.PutSecretValue",
+            ]
+        );
+        let create = &recorded[1];
+        assert_eq!(
+            create.headers.get("content-type").map(String::as_str),
+            Some("application/x-amz-json-1.1")
+        );
+        for token in [
+            "\"Name\":\"app/secret\"",
+            "\"Description\":\"secret description\"",
+            "\"SecretString\":\"first-value\"",
+        ] {
+            assert!(
+                create.body.contains(token),
+                "missing {token}: {}",
+                create.body
+            );
+        }
+        assert!(recorded[3]
+            .body
+            .contains("\"SecretString\":\"second-value\""));
+        assert_eq!(
+            secrets
+                .lock()
+                .expect("secrets mutex")
+                .get("app/secret")
+                .map(String::as_str),
+            Some("second-value")
+        );
+        assert!(client
+            .delete_secret(&endpoint, "app/secret")
+            .expect("delete secret"));
+        assert!(!client
+            .delete_secret(&endpoint, "app/secret")
+            .expect("already deleted"));
+        let delete = requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("secretsmanager.DeleteSecret")
+            })
+            .cloned()
+            .expect("delete request");
+        assert!(delete.body.contains("\"ForceDeleteWithoutRecovery\":true"));
+
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let describe_counter = describe_calls.clone();
+        let (fallback_port, fallback_requests) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            match target {
+                "secretsmanager.DescribeSecret" => {
+                    let count = describe_counter.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceNotFoundException\",\"message\":\"missing\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "{\"ARN\":\"arn:aws:secretsmanager:us-east-1:0:secret:existing\"}"
+                                .to_string(),
+                        )
+                    }
+                }
+                "secretsmanager.CreateSecret" => (
+                    400,
+                    "{\"__type\":\"ResourceExistsException\",\"message\":\"exists\"}".to_string(),
+                ),
+                "secretsmanager.PutSecretValue" => (200, "{}".to_string()),
+                _ => (404, "{}".to_string()),
+            }
+        });
+        let fallback = client
+            .ensure_secret(
+                &format!("http://localhost:{fallback_port}"),
+                &secret_request("existing", "value"),
+            )
+            .expect("resource exists fallback");
+        assert_eq!(
+            fallback.arn,
+            "arn:aws:secretsmanager:us-east-1:0:secret:existing"
+        );
+        let recorded = fallback_requests.lock().expect("requests").clone();
+        let actions: Vec<&str> = recorded
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get("x-amz-target")
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                "secretsmanager.DescribeSecret",
+                "secretsmanager.CreateSecret",
+                "secretsmanager.DescribeSecret",
+                "secretsmanager.PutSecretValue",
+            ]
+        );
+
+        let leaked = "super-secret\nvalue";
+        let (error_port, _) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if target == "secretsmanager.DescribeSecret" {
+                return (
+                    400,
+                    "{\"__type\":\"ResourceNotFoundException\",\"message\":\"missing\"}"
+                        .to_string(),
+                );
+            }
+            let message = format!(
+                "echo {leaked} and {} and {}",
+                leaked.replace('\n', "\\n"),
+                form_encode_component(leaked)
+            );
+            (
+                400,
+                serde_json::json!({"__type": "InternalFailure", "message": message}).to_string(),
+            )
+        });
+        let error = client
+            .ensure_secret(
+                &format!("http://localhost:{error_port}"),
+                &secret_request("bad", leaked),
+            )
+            .expect_err("secret create fails");
+        let message = error.to_string();
+        assert!(matches!(error, EtherError::Runtime(_)));
+        assert!(message.contains("CreateSecret"), "{message}");
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("InternalFailure"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+        assert!(!message.contains("super-secret"), "{message}");
+        assert!(!message.contains("super-secret%0Avalue"), "{message}");
+    }
+
+    fn queue_request() -> QueueRequest {
+        QueueRequest {
+            name: "orders.fifo".to_string(),
+            fifo: true,
+            content_based_deduplication: true,
+            visibility_timeout_seconds: 45,
+            message_retention_seconds: 600,
+            delay_seconds: 5,
+            receive_wait_time_seconds: 10,
+            dead_letter_queue_arn: Some("arn:aws:sqs:us-east-1:0:orders-dlq".to_string()),
+            max_receive_count: Some(3),
+        }
+    }
+
+    #[test]
+    fn ministack_sqs_queue_ensure_is_idempotent_and_parses_attributes() {
+        let exists = Arc::new(Mutex::new(false));
+        let server_exists = exists.clone();
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let create_counter = create_calls.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=GetQueueUrl") {
+                let guard = server_exists.lock().expect("exists mutex");
+                if *guard {
+                    return (
+                        200,
+                        "<GetQueueUrlResponse><GetQueueUrlResult><QueueUrl>http://localhost:4566/000000000000/orders.fifo</QueueUrl></GetQueueUrlResult></GetQueueUrlResponse>".to_string(),
+                    );
+                }
+                return (
+                    400,
+                    cache_error_xml("AWS.SimpleQueueService.NonExistentQueue", "missing"),
+                );
+            }
+            if request.body.contains("Action=CreateQueue") {
+                create_counter.fetch_add(1, Ordering::SeqCst);
+                *server_exists.lock().expect("exists mutex") = true;
+                return (
+                    200,
+                    "<CreateQueueResponse><CreateQueueResult><QueueUrl>http://localhost:4566/000000000000/orders.fifo</QueueUrl></CreateQueueResult></CreateQueueResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=GetQueueAttributes") {
+                return (
+                    200,
+                    "<GetQueueAttributesResponse><GetQueueAttributesResult><Attributes><Attribute><Name>QueueArn</Name><Value>arn:aws:sqs:us-east-1:0:orders.fifo</Value></Attribute></Attributes></GetQueueAttributesResult></GetQueueAttributesResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=DeleteQueue") {
+                if request.body.contains("QueueUrl=missing") {
+                    return (
+                        400,
+                        cache_error_xml("AWS.SimpleQueueService.NonExistentQueue", "missing"),
+                    );
+                }
+                return (200, "<DeleteQueueResponse/>".to_string());
+            }
+            (404, "unhandled".to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let request = queue_request();
+
+        let created = client
+            .ensure_queue(&endpoint, &request)
+            .expect("create queue");
+        assert_eq!(created.name, "orders.fifo");
+        assert_eq!(
+            created.queue_url,
+            "http://localhost:4566/000000000000/orders.fifo"
+        );
+        assert_eq!(created.queue_arn, "arn:aws:sqs:us-east-1:0:orders.fifo");
+        assert!(created.fifo);
+        assert_eq!(
+            client
+                .ensure_queue(&endpoint, &request)
+                .expect("existing queue")
+                .queue_arn,
+            "arn:aws:sqs:us-east-1:0:orders.fifo"
+        );
+        assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+
+        let recorded = requests.lock().expect("requests").clone();
+        let create = recorded
+            .iter()
+            .find(|request| request.body.contains("Action=CreateQueue"))
+            .expect("create queue request");
+        assert_eq!(
+            create.headers.get("content-type").map(String::as_str),
+            Some("application/x-www-form-urlencoded")
+        );
+        for token in [
+            "Action=CreateQueue",
+            "Version=2012-11-05",
+            "QueueName=orders.fifo",
+            "Attribute.1.Name=VisibilityTimeout",
+            "Attribute.1.Value=45",
+            "Attribute.2.Name=MessageRetentionPeriod",
+            "Attribute.2.Value=600",
+            "Attribute.3.Name=DelaySeconds",
+            "Attribute.3.Value=5",
+            "Attribute.4.Name=ReceiveMessageWaitTimeSeconds",
+            "Attribute.4.Value=10",
+            "Attribute.5.Name=FifoQueue",
+            "Attribute.5.Value=true",
+            "Attribute.6.Name=ContentBasedDeduplication",
+            "Attribute.6.Value=true",
+            "Attribute.7.Name=RedrivePolicy",
+        ] {
+            assert!(
+                create.body.contains(token),
+                "missing {token}: {}",
+                create.body
+            );
+        }
+        let redrive_marker = "Attribute.7.Value=";
+        let redrive = &create.body
+            [create.body.find(redrive_marker).expect("redrive") + redrive_marker.len()..];
+        let decoded_redrive = redrive
+            .split('&')
+            .next()
+            .unwrap_or_default()
+            .replace("%7B", "{")
+            .replace("%7D", "}")
+            .replace("%22", "\"")
+            .replace("%3A", ":")
+            .replace("%2C", ",");
+        assert!(
+            decoded_redrive
+                .contains("\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:0:orders-dlq\""),
+            "{decoded_redrive}"
+        );
+        assert!(
+            decoded_redrive.contains("\"maxReceiveCount\":\"3\""),
+            "{decoded_redrive}"
+        );
+
+        assert!(client
+            .delete_queue(&endpoint, "http://localhost:4566/000000000000/orders.fifo")
+            .expect("delete queue"));
+        assert!(!client
+            .delete_queue(&endpoint, "missing")
+            .expect("missing delete"));
+        assert!(requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .any(|request| request
+                .body
+                .contains("QueueUrl=http%3A%2F%2Flocalhost%3A4566%2F000000000000%2Forders.fifo")));
+
+        let get_url_calls = Arc::new(AtomicUsize::new(0));
+        let get_counter = get_url_calls.clone();
+        let (fallback_port, fallback_requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=GetQueueUrl") {
+                let count = get_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    return (
+                        400,
+                        cache_error_xml("AWS.SimpleQueueService.NonExistentQueue", "missing"),
+                    );
+                }
+                return (
+                    200,
+                    "<GetQueueUrlResponse><GetQueueUrlResult><QueueUrl>http://localhost:4566/q</QueueUrl></GetQueueUrlResult></GetQueueUrlResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=CreateQueue") {
+                return (400, cache_error_xml("QueueAlreadyExists", "exists"));
+            }
+            if request.body.contains("Action=GetQueueAttributes") {
+                return (
+                    200,
+                    "<GetQueueAttributesResponse><GetQueueAttributesResult><QueueArn>arn:aws:sqs:us-east-1:0:fallback</QueueArn></GetQueueAttributesResult></GetQueueAttributesResponse>".to_string(),
+                );
+            }
+            (404, "unhandled".to_string())
+        });
+        let mut fallback_request = queue_request();
+        fallback_request.name = "fallback".to_string();
+        fallback_request.fifo = false;
+        fallback_request.content_based_deduplication = false;
+        fallback_request.dead_letter_queue_arn = None;
+        fallback_request.max_receive_count = None;
+        let fallback = client
+            .ensure_queue(
+                &format!("http://localhost:{fallback_port}"),
+                &fallback_request,
+            )
+            .expect("already exists fallback");
+        assert_eq!(fallback.queue_arn, "arn:aws:sqs:us-east-1:0:fallback");
+        let recorded = fallback_requests.lock().expect("requests").clone();
+        assert!(recorded
+            .iter()
+            .any(|request| request.body.contains("Action=CreateQueue")));
+        assert!(
+            recorded
+                .iter()
+                .filter(|request| request.body.contains("Action=GetQueueUrl"))
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn ministack_sns_topic_subscription_and_eventbridge_rule_target_idempotency() {
+        let subscribe_calls = Arc::new(AtomicUsize::new(0));
+        let subscribe_counter = subscribe_calls.clone();
+        let (sns_port, sns_requests) = spawn_server(move |request, _| {
+            if request.body.contains("Action=CreateTopic") {
+                return (
+                    200,
+                    "<CreateTopicResponse><CreateTopicResult><TopicArn>arn:aws:sns:us-east-1:0:smoke</TopicArn></CreateTopicResult></CreateTopicResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=ListSubscriptionsByTopic") {
+                if request
+                    .body
+                    .contains("TopicArn=arn%3Aaws%3Asns%3Aus-east-1%3A0%3Aexisting")
+                {
+                    return (
+                        200,
+                        "<ListSubscriptionsByTopicResponse><ListSubscriptionsByTopicResult><Subscriptions><Subscription><SubscriptionArn>arn:existing</SubscriptionArn><Protocol>sqs</Protocol><Endpoint>arn:aws:sqs:us-east-1:0:q</Endpoint></Subscription></Subscriptions></ListSubscriptionsByTopicResult></ListSubscriptionsByTopicResponse>".to_string(),
+                    );
+                }
+                return (
+                    200,
+                    "<ListSubscriptionsByTopicResponse><ListSubscriptionsByTopicResult><Subscriptions></Subscriptions></ListSubscriptionsByTopicResult></ListSubscriptionsByTopicResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=Subscribe") {
+                subscribe_counter.fetch_add(1, Ordering::SeqCst);
+                return (
+                    200,
+                    "<SubscribeResponse><SubscribeResult><SubscriptionArn>arn:aws:sns:us-east-1:0:smoke:created</SubscriptionArn></SubscribeResult></SubscribeResponse>".to_string(),
+                );
+            }
+            if request.body.contains("Action=Unsubscribe") {
+                if request.body.contains("SubscriptionArn=missing") {
+                    return (400, cache_error_xml("NotFound", "missing"));
+                }
+                return (200, "<UnsubscribeResponse/>".to_string());
+            }
+            if request.body.contains("Action=DeleteTopic") {
+                if request.body.contains("missing") {
+                    return (400, cache_error_xml("NotFound", "missing"));
+                }
+                return (200, "<DeleteTopicResponse/>".to_string());
+            }
+            (404, "unhandled".to_string())
+        });
+        let client = HttpMinistackClient::new();
+        let sns_endpoint = format!("http://localhost:{sns_port}");
+        let topic = client
+            .ensure_topic(
+                &sns_endpoint,
+                &TopicRequest {
+                    name: "smoke".to_string(),
+                },
+            )
+            .expect("create topic");
+        assert_eq!(topic.topic_arn, "arn:aws:sns:us-east-1:0:smoke");
+        let request = SubscriptionRequest {
+            topic: "smoke".to_string(),
+            queue: "q".to_string(),
+            topic_arn: "arn:aws:sns:us-east-1:0:smoke".to_string(),
+            queue_arn: "arn:aws:sqs:us-east-1:0:q".to_string(),
+            raw_message_delivery: true,
+        };
+        let sub = client
+            .ensure_subscription(&sns_endpoint, &request)
+            .expect("create subscription");
+        assert_eq!(
+            sub.subscription_arn,
+            "arn:aws:sns:us-east-1:0:smoke:created"
+        );
+        assert!(sub.raw_message_delivery);
+        let existing = client
+            .ensure_subscription(
+                &sns_endpoint,
+                &SubscriptionRequest {
+                    topic_arn: "arn:aws:sns:us-east-1:0:existing".to_string(),
+                    ..request.clone()
+                },
+            )
+            .expect("existing subscription");
+        assert_eq!(existing.subscription_arn, "arn:existing");
+        assert_eq!(subscribe_calls.load(Ordering::SeqCst), 1);
+        let subscribe_request = sns_requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .find(|request| request.body.contains("Action=Subscribe"))
+            .cloned()
+            .expect("subscribe request");
+        for token in [
+            "Version=2010-03-31",
+            "Protocol=sqs",
+            "Endpoint=arn%3Aaws%3Asqs%3Aus-east-1%3A0%3Aq",
+            "Attributes.entry.1.key=RawMessageDelivery",
+            "Attributes.entry.1.value=true",
+        ] {
+            assert!(
+                subscribe_request.body.contains(token),
+                "missing {token}: {}",
+                subscribe_request.body
+            );
+        }
+        assert!(client
+            .delete_subscription(&sns_endpoint, "arn:created")
+            .expect("delete subscription"));
+        assert!(!client
+            .delete_subscription(&sns_endpoint, "missing")
+            .expect("missing subscription"));
+        assert!(client
+            .delete_topic(&sns_endpoint, "arn:aws:sns:us-east-1:0:t")
+            .expect("delete topic"));
+        assert!(!client
+            .delete_topic(&sns_endpoint, "missing")
+            .expect("missing topic"));
+
+        let (events_port, event_requests) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let body = &request.body;
+            match target {
+                "AWSEvents.CreateEventBus" => {
+                    if body.contains("existing-bus") {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceAlreadyExistsException\",\"message\":\"exists\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (200, "{}".to_string())
+                    }
+                }
+                "AWSEvents.PutRule" => (200, "{}".to_string()),
+                "AWSEvents.PutTargets" => {
+                    if body.contains("failing-target") {
+                        (
+                            200,
+                            "{\"FailedEntryCount\":1,\"FailedEntries\":[{\"ErrorCode\":\"InvalidTarget\",\"ErrorMessage\":\"bad target\",\"TargetId\":\"failing-target\"}]}".to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "{\"FailedEntryCount\":0,\"FailedEntries\":[]}".to_string(),
+                        )
+                    }
+                }
+                "AWSEvents.RemoveTargets" | "AWSEvents.DeleteRule" | "AWSEvents.DeleteEventBus" => {
+                    if body.contains("missing") {
+                        (
+                            400,
+                            "{\"__type\":\"ResourceNotFoundException\",\"message\":\"missing\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (200, "{}".to_string())
+                    }
+                }
+                _ => (404, "{}".to_string()),
+            }
+        });
+        let events_endpoint = format!("http://localhost:{events_port}");
+        let bus = client
+            .ensure_event_bus(
+                &events_endpoint,
+                &EventBusRequest {
+                    name: "existing-bus".to_string(),
+                },
+            )
+            .expect("already existing bus is idempotent");
+        assert_eq!(bus.status, "available");
+        let rule_request = EventRuleRequest {
+            bus: "existing-bus".to_string(),
+            name: "rule".to_string(),
+            event_pattern: "{\"source\":[\"test\"]}".to_string(),
+            state: EventRuleState::Disabled,
+            description: Some("rule description".to_string()),
+        };
+        let rule = client
+            .ensure_event_rule(&events_endpoint, &rule_request)
+            .expect("put rule");
+        assert_eq!(rule.status, "available");
+        assert_eq!(rule.state, "DISABLED");
+        let target_request = EventTargetRequest {
+            bus: "existing-bus".to_string(),
+            rule: "rule".to_string(),
+            id: "target".to_string(),
+            target_arn: "arn:aws:sqs:us-east-1:0:q".to_string(),
+            input: Some("{\"constant\":true}".to_string()),
+        };
+        assert_eq!(
+            client
+                .ensure_event_target(&events_endpoint, &target_request)
+                .expect("put target")
+                .status,
+            "available"
+        );
+        let failing = client
+            .ensure_event_target(
+                &events_endpoint,
+                &EventTargetRequest {
+                    id: "failing-target".to_string(),
+                    ..target_request.clone()
+                },
+            )
+            .expect_err("failed entry count");
+        let message = failing.to_string();
+        assert!(message.contains("InvalidTarget"), "{message}");
+        assert!(message.contains("failing-target"), "{message}");
+        assert!(message.contains("bad target"), "{message}");
+
+        assert!(client
+            .delete_event_target(&events_endpoint, "existing-bus", "rule", "target")
+            .expect("remove target"));
+        assert!(!client
+            .delete_event_target(&events_endpoint, "existing-bus", "rule", "missing")
+            .expect("missing target"));
+        assert!(client
+            .delete_event_rule(&events_endpoint, "existing-bus", "rule")
+            .expect("delete rule"));
+        assert!(!client
+            .delete_event_rule(&events_endpoint, "existing-bus", "missing")
+            .expect("missing rule"));
+        assert!(client
+            .delete_event_bus(&events_endpoint, "existing-bus")
+            .expect("delete bus"));
+        assert!(!client
+            .delete_event_bus(&events_endpoint, "missing")
+            .expect("missing bus"));
+
+        let recorded = event_requests.lock().expect("requests").clone();
+        let put_rule = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str) == Some("AWSEvents.PutRule")
+            })
+            .expect("put rule request");
+        for token in [
+            "\"Name\":\"rule\"",
+            "\"EventBusName\":\"existing-bus\"",
+            "\"EventPattern\":\"{\\\"source\\\":[\\\"test\\\"]}\"",
+            "\"State\":\"DISABLED\"",
+            "\"Description\":\"rule description\"",
+        ] {
+            assert!(
+                put_rule.body.contains(token),
+                "missing {token}: {}",
+                put_rule.body
+            );
+        }
+        let put_targets = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AWSEvents.PutTargets")
+            })
+            .expect("put targets request");
+        for token in [
+            "\"Rule\":\"rule\"",
+            "\"EventBusName\":\"existing-bus\"",
+            "\"Id\":\"target\"",
+            "\"Arn\":\"arn:aws:sqs:us-east-1:0:q\"",
+            "\"Input\":\"{\\\"constant\\\":true}\"",
+        ] {
+            assert!(
+                put_targets.body.contains(token),
+                "missing {token}: {}",
+                put_targets.body
+            );
+        }
+        let remove_targets = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AWSEvents.RemoveTargets")
+            })
+            .expect("remove targets request");
+        assert!(remove_targets.body.contains("\"Ids\":[\"target\"]"));
     }
 }

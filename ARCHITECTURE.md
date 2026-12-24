@@ -308,6 +308,30 @@ serialize `ether_core::EtherCliResponse` (success or failure) as the single
 JSON line and let the frontend inspect `ok`, `data`, and `error.code`. The
 `ether-core` crate itself never prints to stdout or stderr.
 
+## Messaging Resource Flow
+
+`domain::messaging` defines validated, canonically ordered `ResourcesConfig`
+values (secrets, queues, topics, subscriptions, event buses, event rules, event
+targets) and persisted `ResourcesRecord` values that never carry secret values.
+`infrastructure::manifest` resolves `value_env` host variables while loading
+`.ether.toml`; `contract::resource_environment_pairs` emits ordered
+`ETHER_SECRET_*`, `ETHER_QUEUE_*`, `ETHER_TOPIC_*`, and `ETHER_EVENT_BUS_*`
+bindings with local dummy secret exposure and `<redacted>` custom values.
+`CloudProvisioner` exposes default `NotImplemented` ensure/delete methods for
+each resource kind, and `HttpMinistackClient` implements them over the existing
+pure-Rust HTTP exchange using Secrets Manager/EventBridge AWS JSON 1.1 and
+SQS/SNS Query APIs.
+
+`application::resources` provisions resources after cache seeding and before
+`SEED_COMPLETED` (secrets, DLQ-first queues, topics, subscriptions, event buses,
+rules, targets) and cleans them in exact reverse dependency order. `up` emits
+`RESOURCES_PROVISIONED`, `down` emits `RESOURCES_CLEANED` before
+`SANDBOX_STOPPED`, and `prune` cleans pending resources before runtime pruning
+while reporting removed resource lists. Any provisioning or deletion failure
+emits a redacted `SANDBOX_ERROR` and keeps checkpoints retryable; no secret
+value is ever persisted or emitted beyond the explicit local dummy
+`ether-local` binding.
+
 ## Release and Versioning
 
 - Workspace version is `0.1.0` in `Cargo.toml` `[workspace.package]`; both crates

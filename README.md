@@ -530,14 +530,144 @@ extensions = ["vector"]
 init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_smoke VALUES (1);"
 ```
 
+### Messaging resources (`secrets`, `queues`, `topics`, `subscriptions`, `event_buses`, `event_rules`, `event_targets`)
+
+`.ether.toml` may declare Secrets Manager secrets, SQS queues, SNS topics and
+subscriptions, and EventBridge event buses, rules, and targets. `ether up`
+provisions them through MiniStack's local endpoint after buckets, tables,
+database, and cache resources and before `SEED_COMPLETED`, appending one
+`RESOURCES_PROVISIONED` event with redacted resource metadata. `down` and
+`prune` delete them in reverse dependency order (event targets, event rules,
+event buses, subscriptions, topics, queues, then secrets), emit
+`RESOURCES_CLEANED`, and treat externally deleted resources as cleaned.
+
+Example manifest with literal secret values (use `value_env` in prose instead
+of a literal when the value should come from the host environment):
+
+```toml
+[sandbox]
+name = "demo-messaging"
+startup_timeout_ms = 60000
+
+[cloud.ministack]
+port = 4566
+services = ["s3", "dynamodb"]
+
+[[secrets]]
+name = "app/dummy"
+description = "local dummy secret"
+value = "ether-local"
+
+[[secrets]]
+name = "app/custom"
+value = "custom-secret"
+
+[[queues]]
+name = "app-dlq"
+
+[[queues]]
+name = "app-queue"
+visibility_timeout_seconds = 45
+dead_letter_queue = "app-dlq"
+max_receive_count = 3
+
+[[queues]]
+name = "app-fifo.fifo"
+fifo = true
+content_based_deduplication = true
+
+[[topics]]
+name = "app-topic"
+
+[[subscriptions]]
+topic = "app-topic"
+queue = "app-queue"
+raw_message_delivery = true
+
+[[event_buses]]
+name = "app-bus"
+
+[[event_rules]]
+bus = "app-bus"
+name = "app-rule"
+event_pattern = '{"source":["ether.smoke"]}'
+
+[[event_targets]]
+bus = "app-bus"
+rule = "app-rule"
+id = "app-target"
+queue = "app-queue"
+```
+
+- `[[secrets]]`: `name` (1 to 512 ASCII `[A-Za-z0-9/_+=.@-]` characters),
+  optional non-empty `description`, and exactly one of `value` (literal) or
+  `value_env` (host environment variable name matching
+  `^[A-Za-z_][A-Za-z0-9_]*$`, resolved while loading `.ether.toml`; `value_env`
+  is intentionally not used in the TOML example above so documentation
+  contracts never need host variables). Secret values are never emitted:
+  only the local dummy value `ether-local` is exposed in
+  `ETHER_SECRET_<KEY>`, while every custom or `value_env` secret binding is
+  `<redacted>`. Values never appear in `up`/`status`/`down`/`prune` JSON,
+  events, checkpoints, logs, or error messages.
+- `[[queues]]`: `name` (1 to 80 ASCII `[A-Za-z0-9_-]`; FIFO queues require a
+  terminal `.fifo` suffix), `fifo` (default `false`),
+  `content_based_deduplication` (default `false`; requires `fifo = true`),
+  `visibility_timeout_seconds` (`0..=43200`, default `30`),
+  `message_retention_seconds` (`60..=1209600`, default `345600`),
+  `delay_seconds` (`0..=900`, default `0`), `receive_wait_time_seconds`
+  (`0..=20`, default `0`), optional `dead_letter_queue` (declared queue of the
+  same FIFO setting, acyclic), and optional `max_receive_count` (`1..=1000`,
+  default `5` with a DLQ, invalid without one).
+- `[[topics]]`: `name` (1 to 256 ASCII `[A-Za-z0-9_-]`).
+- `[[subscriptions]]`: `topic` and `queue` (declared topic and declared
+  non-FIFO queue), and `raw_message_delivery` (default `false`).
+- `[[event_buses]]`: `name` (1 to 256 ASCII `[A-Za-z0-9._-]`; `default` and
+  names beginning with `aws` are rejected).
+- `[[event_rules]]`: `bus` (declared event bus), `name` (1 to 64 ASCII
+  `[A-Za-z0-9._-]`), non-empty `event_pattern`, optional `state` (`ENABLED` by
+  default or `DISABLED`), and optional `description`.
+- `[[event_targets]]`: `bus`, `rule`, `id` (1 to 64 ASCII `[A-Za-z0-9._-]`),
+  exactly one source of `queue`, `topic`, or `arn`, and optional non-empty
+  `input`.
+
+Names are trimmed, duplicates are rejected per collection, subscriptions may
+not target FIFO queues, event rules and targets must resolve to declared
+buses/rules, DLQ references must be acyclic and FIFO-compatible, and generated
+env names must be collision-free. Collections are canonically sorted (secrets,
+topics, and buses by name; subscriptions by `(topic, queue)`; rules by
+`(bus, name)`; targets by `(bus, rule, id)`; queues DLQ-first with
+lexicographic tie-breaks) so provisioning, output, env key order, events, and
+cleanup are deterministic.
+
+Provisioning calls MiniStack through the deterministic request set: Secrets
+Manager AWS JSON 1.1 (`DescribeSecret`, `CreateSecret`, `PutSecretValue`,
+`DeleteSecret`), SQS Query API `2012-11-05` (`GetQueueUrl`, `CreateQueue`,
+`GetQueueAttributes`, `DeleteQueue`), SNS Query API `2010-03-31`
+(`CreateTopic`, `ListSubscriptionsByTopic`, `Subscribe`, `Unsubscribe`,
+`DeleteTopic`), and EventBridge AWS JSON 1.1 (`CreateEventBus`, `PutRule`,
+`PutTargets`, `RemoveTargets`, `DeleteRule`, `DeleteEventBus`). Existing
+resources are reused or updated idempotently.
+
+Env bindings are appended after the existing database, Redis, and Memcached
+keys in record order: `ETHER_SECRET_<KEY>_ARN` and `ETHER_SECRET_<KEY>` per
+secret, `ETHER_QUEUE_<KEY>_URL` and `ETHER_QUEUE_<KEY>_ARN` per queue,
+`ETHER_TOPIC_<KEY>_ARN` per topic, and `ETHER_EVENT_BUS_<KEY>` per event bus,
+where `<KEY>` uppercases the resource name with each non-alphanumeric run
+collapsed to `_`. `up` automatically adds `secretsmanager`, `sqs`, `sns`, or
+`eventbridge` to MiniStack `SERVICES` when the declared resources require
+them. `up`/`status`/`down` append optional `resources` metadata with the seven
+lists; `prune` appends optional `removed_secrets`, `removed_queues`,
+`removed_topics`, `removed_subscriptions`, `removed_event_buses`,
+`removed_event_rules`, and `removed_event_targets` keys only when non-empty.
+
 ## Runtime State and Telemetry
 
 - Checkpoint: `.ether/sandboxes/<sandbox-id>.json` stores `schema_version`, `id`,
   `state`, `container_id`, `container_name`, `network_id`, `network_name`,
   `endpoint_url`, `port`, `image`, `started_at_unix_secs`,
   `updated_at_unix_secs`, `seeded_buckets`, `seeded_tables`, `warnings`,
-  `nested_containers`, `runtime_socket`, and optional `database`, `redis`, and
-  `memcached` records (the database record has fixed order `service`, `engine`,
+  `nested_containers`, `runtime_socket`, and optional `database`, `redis`,
+  `memcached`, and `resources` records (the database record has fixed order `service`, `engine`,
   `engine_version`, `instance_class`, `allocated_storage`,
   `instance_identifier`, `host`, `port`, `database`, `user`, `status`,
   `nested_container_name`, `extensions`, `init_sql_applied`; cache records use
@@ -545,19 +675,26 @@ init_sql = "CREATE TABLE IF NOT EXISTS ether_smoke(id int); INSERT INTO ether_sm
   `host`, `port`, `endpoints`, `cluster_mode`, `cluster_endpoints`,
   `num_node_groups`, `replicas_per_node_group`, `num_cache_nodes`,
   `auth_token_enabled`, `transit_encryption_enabled`, `status`,
-  `nested_container_name`). No password or `auth_token` is persisted. The
-  nested/warning/service fields are additive and default cleanly when older
-  checkpoints are loaded. `prune` removes the checkpoint.
+  `nested_container_name`). The optional `resources` record stores fixed-order
+  `secrets`, `queues`, `topics`, `subscriptions`, `event_buses`, `event_rules`,
+  and `event_targets` metadata with no secret values. No password, `auth_token`,
+  or secret value is persisted. The nested/warning/service/resource fields are
+  additive and default cleanly when older checkpoints are loaded. `prune`
+  removes the checkpoint.
 - Events: `.ether/sandboxes/<sandbox-id>.events.jsonl` is append-only JSONL.
   Each line is one compact object with fixed key order `schema_version`,
   `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
   `SANDBOX_INITIALIZED`, `IMAGE_VERIFIED`, `CONTAINER_STARTED`,
-  `HEALTHCHECK_PASSED`, `SEED_COMPLETED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`,
-  and `SANDBOX_ERROR`.
+  `HEALTHCHECK_PASSED`, `SEED_COMPLETED`, `RESOURCES_PROVISIONED`,
+  `RESOURCES_CLEANED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`, and
+  `SANDBOX_ERROR`. Resource events are emitted only when `.ether.toml`
+  declares resources, so no-resource workspaces keep the seven-event sequence.
 - Successful lifecycle order is five `up` events (`SANDBOX_INITIALIZED`,
   `IMAGE_VERIFIED`, `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`,
-  `SEED_COMPLETED`), then `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on
-  `prune`. `status` emits no events and `prune` keeps the append-only event file.
+  `SEED_COMPLETED`), with `RESOURCES_PROVISIONED` inserted before
+  `SEED_COMPLETED` when resources are declared, then `RESOURCES_CLEANED` and
+  `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on `prune`. `status` emits
+  no events and `prune` keeps the append-only event file.
 - RDS and ElastiCache provisioning failures emit `SANDBOX_ERROR` with redacted
   detail (including raw and form-encoded auth tokens), attempt best-effort
   `DeleteDBInstance` and `DeleteCacheCluster`/`DeleteReplicationGroup` plus

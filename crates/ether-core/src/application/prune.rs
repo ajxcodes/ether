@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 
 use super::lifecycle;
+use super::resources::{cleanup_resources, pending_resources_exist};
 use crate::domain::{
     is_sandbox_container_name, ministack_container_name, ministack_endpoint_url,
     sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EtherError,
-    LifecycleEventKind, NetworkId, PruneReport, SandboxId, MANAGED_LABEL, MINISTACK_CONTAINER_PORT,
+    LifecycleEventKind, NetworkId, PruneReport, ResourcesRecord, SandboxId, MANAGED_LABEL,
+    MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -28,6 +30,13 @@ struct CacheCleanupTask {
     sandbox_id: Option<SandboxId>,
     pending: bool,
     endpoint: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResourceCleanupTask {
+    sandbox_id: SandboxId,
+    endpoint: String,
+    resources: ResourcesRecord,
 }
 
 pub struct PruneUseCase<'a> {
@@ -176,11 +185,41 @@ impl<'a> PruneUseCase<'a> {
                 .collect(),
         };
 
+        let mut resource_tasks: Vec<ResourceCleanupTask> = Vec::new();
+        for record in &records {
+            if record.resources.is_empty() {
+                continue;
+            }
+            if let PruneScope::Sandbox(id) = &scope {
+                if &record.id != id {
+                    continue;
+                }
+            }
+            let endpoint = record
+                .endpoint_url
+                .clone()
+                .or_else(|| record.port.map(ministack_endpoint_url))
+                .or_else(|| self.endpoint_url.clone())
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            resource_tasks.push(ResourceCleanupTask {
+                sandbox_id: record.id.clone(),
+                endpoint,
+                resources: record.resources.clone(),
+            });
+        }
+        resource_tasks.sort_by(|left, right| {
+            left.sandbox_id
+                .as_str()
+                .cmp(right.sandbox_id.as_str())
+                .then_with(|| left.endpoint.cmp(&right.endpoint))
+        });
+
         let mut failed_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut failed_rds_identifiers: BTreeSet<String> = BTreeSet::new();
         let mut failed_cache_identifiers: BTreeSet<String> = BTreeSet::new();
         let mut error_emitted: BTreeSet<SandboxId> = BTreeSet::new();
         let mut first_error: Option<EtherError> = None;
+        let mut cleaned_resource_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
 
         if let Some(cloud) = self.cloud {
             for task in &active_tasks {
@@ -217,6 +256,28 @@ impl<'a> PruneUseCase<'a> {
                         &mut error_emitted,
                         &mut first_error,
                     );
+                }
+            }
+            for task in &mut resource_tasks {
+                if !pending_resources_exist(&task.resources) {
+                    continue;
+                }
+                match cleanup_resources(cloud, &task.endpoint, &mut task.resources, true) {
+                    Ok(()) => {
+                        cleaned_resource_sandboxes.insert(task.sandbox_id.clone());
+                    }
+                    Err(error) => {
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            Some(&task.sandbox_id),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                        );
+                    }
                 }
             }
         }
@@ -448,6 +509,18 @@ impl<'a> PruneUseCase<'a> {
         for id in &removed {
             self.repository.remove(id)?;
             let now_ms = self.clock.now_unix_millis();
+            if cleaned_resource_sandboxes.contains(id) {
+                if let Some(task) = resource_tasks.iter().find(|task| &task.sandbox_id == id) {
+                    lifecycle::emit(
+                        self.events,
+                        id,
+                        LifecycleEventKind::ResourcesCleaned,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(task.resources.event_detail_json()),
+                    )?;
+                }
+            }
             lifecycle::emit(
                 self.events,
                 id,
@@ -472,12 +545,67 @@ impl<'a> PruneUseCase<'a> {
             .map(|task| task.identifier.clone())
             .filter(|identifier| !failed_cache_identifiers.contains(identifier))
             .collect();
+        let mut removed_secrets: BTreeSet<String> = BTreeSet::new();
+        let mut removed_queues: BTreeSet<String> = BTreeSet::new();
+        let mut removed_topics: BTreeSet<String> = BTreeSet::new();
+        let mut removed_subscriptions: BTreeSet<String> = BTreeSet::new();
+        let mut removed_event_buses: BTreeSet<String> = BTreeSet::new();
+        let mut removed_event_rules: BTreeSet<String> = BTreeSet::new();
+        let mut removed_event_targets: BTreeSet<String> = BTreeSet::new();
+        for task in &resource_tasks {
+            for secret in &task.resources.secrets {
+                if secret.status == "deleted" {
+                    removed_secrets.insert(secret.name.clone());
+                }
+            }
+            for queue in &task.resources.queues {
+                if queue.status == "deleted" {
+                    removed_queues.insert(queue.name.clone());
+                }
+            }
+            for topic in &task.resources.topics {
+                if topic.status == "deleted" {
+                    removed_topics.insert(topic.name.clone());
+                }
+            }
+            for subscription in &task.resources.subscriptions {
+                if subscription.status == "deleted" {
+                    removed_subscriptions
+                        .insert(format!("{}->{}", subscription.topic, subscription.queue));
+                }
+            }
+            for bus in &task.resources.event_buses {
+                if bus.status == "deleted" {
+                    removed_event_buses.insert(bus.name.clone());
+                }
+            }
+            for rule in &task.resources.event_rules {
+                if rule.status == "deleted" {
+                    removed_event_rules.insert(format!("{}/{}", rule.bus, rule.name));
+                }
+            }
+            for target in &task.resources.event_targets {
+                if target.status == "deleted" {
+                    removed_event_targets
+                        .insert(format!("{}/{}/{}", target.bus, target.rule, target.id));
+                }
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
         Ok(PruneReport::from_parts(removed, removed_networks)
             .with_removed_rds_instances(removed_rds_instances)
-            .with_removed_cache_instances(removed_cache_instances))
+            .with_removed_cache_instances(removed_cache_instances)
+            .with_removed_resources(
+                removed_secrets.into_iter().collect(),
+                removed_queues.into_iter().collect(),
+                removed_topics.into_iter().collect(),
+                removed_subscriptions.into_iter().collect(),
+                removed_event_buses.into_iter().collect(),
+                removed_event_rules.into_iter().collect(),
+                removed_event_targets.into_iter().collect(),
+            ))
     }
 }
 
@@ -1246,5 +1374,356 @@ mod tests {
             &"runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-redis"
                 .to_string()
         ));
+    }
+
+    fn messaging_resources(tag: &str, deleted: bool) -> crate::domain::ResourcesRecord {
+        use crate::domain::{
+            EventBusRecord, EventRuleRecord, EventTargetRecord, QueueRecord, ResourcesRecord,
+            SecretRecord, SubscriptionRecord, TopicRecord,
+        };
+        let status = if deleted { "deleted" } else { "available" }.to_string();
+        let bus = format!("{tag}-bus");
+        let rule = format!("{tag}-rule");
+        ResourcesRecord {
+            secrets: vec![
+                SecretRecord {
+                    name: format!("{tag}/z-secret"),
+                    arn: format!("arn:aws:secretsmanager:us-east-1:0:secret:{tag}/z-secret"),
+                    description: None,
+                    local_dummy_credentials: false,
+                    status: status.clone(),
+                },
+                SecretRecord {
+                    name: format!("{tag}/a-secret"),
+                    arn: format!("arn:aws:secretsmanager:us-east-1:0:secret:{tag}/a-secret"),
+                    description: None,
+                    local_dummy_credentials: false,
+                    status: status.clone(),
+                },
+            ],
+            queues: vec![
+                QueueRecord {
+                    name: format!("{tag}-z-queue"),
+                    queue_url: format!("http://localhost:4566/000000000000/{tag}-z-queue"),
+                    queue_arn: format!("arn:aws:sqs:us-east-1:0:{tag}-z-queue"),
+                    fifo: false,
+                    status: status.clone(),
+                },
+                QueueRecord {
+                    name: format!("{tag}-a-queue"),
+                    queue_url: format!("http://localhost:4566/000000000000/{tag}-a-queue"),
+                    queue_arn: format!("arn:aws:sqs:us-east-1:0:{tag}-a-queue"),
+                    fifo: false,
+                    status: status.clone(),
+                },
+            ],
+            topics: vec![TopicRecord {
+                name: format!("{tag}-topic"),
+                topic_arn: format!("arn:aws:sns:us-east-1:0:{tag}-topic"),
+                status: status.clone(),
+            }],
+            subscriptions: vec![SubscriptionRecord {
+                topic: format!("{tag}-topic"),
+                queue: format!("{tag}-a-queue"),
+                subscription_arn: format!("arn:aws:sns:us-east-1:0:{tag}-topic:{tag}-a-queue"),
+                raw_message_delivery: true,
+                status: status.clone(),
+            }],
+            event_buses: vec![EventBusRecord {
+                name: bus.clone(),
+                status: status.clone(),
+            }],
+            event_rules: vec![EventRuleRecord {
+                bus: bus.clone(),
+                name: rule.clone(),
+                state: "ENABLED".to_string(),
+                status: status.clone(),
+            }],
+            event_targets: vec![
+                EventTargetRecord {
+                    bus: bus.clone(),
+                    rule: rule.clone(),
+                    id: format!("{tag}-a-target"),
+                    target_arn: format!("arn:aws:sqs:us-east-1:0:{tag}-a-queue"),
+                    status: status.clone(),
+                },
+                EventTargetRecord {
+                    bus: bus.clone(),
+                    rule: rule.clone(),
+                    id: format!("{tag}-b-target"),
+                    target_arn: format!("arn:aws:sqs:us-east-1:0:{tag}-a-queue"),
+                    status,
+                },
+            ],
+        }
+    }
+
+    fn record_with_messaging(id: &str, resources: crate::domain::ResourcesRecord) -> SandboxRecord {
+        let sandbox_id = SandboxId::new(id).expect("id");
+        SandboxRecord::new(sandbox_id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&sandbox_id))
+            .with_network("net-1", sandbox_network_name(&sandbox_id))
+            .with_endpoint(ministack_endpoint_url(MINI_STACK_PORT), MINI_STACK_PORT)
+            .with_resources(resources)
+    }
+
+    const MINI_STACK_PORT: u16 = 4566;
+
+    #[test]
+    fn prune_cleans_messaging_resources_reports_removed_lists_and_removes_checkpoint() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "ctr-1",
+                "ether-sandbox-sbx-1-ministack",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "ctr-2",
+                "ether-sandbox-sbx-2-ministack",
+                true,
+                "running",
+                None,
+            ),
+        ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![
+            record_with_messaging("sbx-1", messaging_resources("one", false)),
+            record_with_messaging("sbx-2", messaging_resources("two", true)),
+        ]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+
+        let report = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        )
+        .expect("prune succeeds");
+        assert!(repository.list().expect("list").is_empty());
+        assert_eq!(
+            report.removed_secrets,
+            vec![
+                "one/a-secret".to_string(),
+                "one/z-secret".to_string(),
+                "two/a-secret".to_string(),
+                "two/z-secret".to_string(),
+            ]
+        );
+        assert_eq!(
+            report.removed_queues,
+            vec![
+                "one-a-queue".to_string(),
+                "one-z-queue".to_string(),
+                "two-a-queue".to_string(),
+                "two-z-queue".to_string(),
+            ]
+        );
+        assert_eq!(
+            report.removed_topics,
+            vec!["one-topic".to_string(), "two-topic".to_string()]
+        );
+        assert_eq!(
+            report.removed_subscriptions,
+            vec![
+                "one-topic->one-a-queue".to_string(),
+                "two-topic->two-a-queue".to_string(),
+            ]
+        );
+        assert_eq!(
+            report.removed_event_buses,
+            vec!["one-bus".to_string(), "two-bus".to_string()]
+        );
+        assert_eq!(
+            report.removed_event_rules,
+            vec![
+                "one-bus/one-rule".to_string(),
+                "two-bus/two-rule".to_string()
+            ]
+        );
+        assert_eq!(
+            report.removed_event_targets,
+            vec![
+                "one-bus/one-rule/one-a-target".to_string(),
+                "one-bus/one-rule/one-b-target".to_string(),
+                "two-bus/two-rule/two-a-target".to_string(),
+                "two-bus/two-rule/two-b-target".to_string(),
+            ]
+        );
+
+        let recorded_calls = calls.snapshot();
+        let positions: Vec<usize> = [
+            "cloud.delete_event_target:one-bus/one-rule/one-b-target",
+            "cloud.delete_event_target:one-bus/one-rule/one-a-target",
+            "cloud.delete_event_rule:one-bus/one-rule",
+            "cloud.delete_event_bus:one-bus",
+            "cloud.delete_subscription:arn:aws:sns:us-east-1:0:one-topic:one-a-queue",
+            "cloud.delete_topic:arn:aws:sns:us-east-1:0:one-topic",
+            "cloud.delete_queue:http://localhost:4566/000000000000/one-a-queue",
+            "cloud.delete_queue:http://localhost:4566/000000000000/one-z-queue",
+            "cloud.delete_secret:one/a-secret",
+            "cloud.delete_secret:one/z-secret",
+        ]
+        .iter()
+        .map(|expected| {
+            recorded_calls
+                .iter()
+                .position(|call| call == expected)
+                .unwrap_or_else(|| panic!("missing {expected}: {recorded_calls:?}"))
+        })
+        .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let prune_position = recorded_calls
+            .iter()
+            .position(|call| call == "runtime.prune_by_label:ether.managed=true")
+            .expect("prune call");
+        assert!(positions[0] < prune_position, "{recorded_calls:?}");
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call.starts_with("cloud.delete_event_target:two")
+                || call.starts_with("cloud.delete_secret:two")));
+
+        let recorded_events = events.events();
+        let cleaned_one = recorded_events
+            .iter()
+            .position(|event| {
+                event.sandbox_id.as_str() == "sbx-1"
+                    && event.kind == LifecycleEventKind::ResourcesCleaned
+            })
+            .expect("cleaned one");
+        let pruned_one = recorded_events
+            .iter()
+            .position(|event| {
+                event.sandbox_id.as_str() == "sbx-1"
+                    && event.kind == LifecycleEventKind::SandboxPruned
+            })
+            .expect("pruned one");
+        assert!(cleaned_one < pruned_one);
+        assert!(!recorded_events.iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-2"
+                && event.kind == LifecycleEventKind::ResourcesCleaned
+        }));
+        assert!(recorded_events.iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-2" && event.kind == LifecycleEventKind::SandboxPruned
+        }));
+
+        let no_calls = CallLog::new();
+        let no_runtime = RecordingRuntime::new(no_calls.clone());
+        let no_cloud = RecordingCloudProvisioner::new(no_calls.clone());
+        let mut no_repository =
+            RecordingRepository::new(no_calls.clone()).with_records(vec![SandboxRecord::new(
+                SandboxId::new("plain").expect("id"),
+                SandboxState::Stopped,
+            )]);
+        let mut no_events = RecordingEventSink::new(no_calls.clone());
+        let no_report = block_on(
+            PruneUseCase::new(
+                Some(&no_runtime),
+                &mut no_repository,
+                &mut no_events,
+                &clock,
+            )
+            .with_cloud(&no_cloud)
+            .execute(PruneScope::All),
+        )
+        .expect("no-resource prune");
+        assert!(no_report.removed_secrets.is_empty());
+        assert!(no_report.removed_queues.is_empty());
+        assert!(no_report.removed_topics.is_empty());
+        assert!(no_report.removed_subscriptions.is_empty());
+        assert!(no_report.removed_event_buses.is_empty());
+        assert!(no_report.removed_event_rules.is_empty());
+        assert!(no_report.removed_event_targets.is_empty());
+        assert!(!no_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("cloud.delete_")));
+    }
+
+    #[test]
+    fn prune_resource_delete_failure_keeps_checkpoint_and_emits_error() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "ctr-1",
+                "ether-sandbox-sbx-1-ministack",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "ctr-2",
+                "ether-sandbox-sbx-2-ministack",
+                true,
+                "running",
+                None,
+            ),
+        ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone()).with_resource_delete_error(
+            "event_target:one-bus/one-rule/one-b-target",
+            "delete failed for one target",
+        );
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![
+            record_with_messaging("sbx-1", messaging_resources("one", false)),
+            record_with_messaging("sbx-2", messaging_resources("two", false)),
+        ]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+
+        let result = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        );
+        assert!(result.is_err());
+        let recorded_events = events.events();
+        assert_eq!(
+            recorded_events
+                .iter()
+                .filter(|event| {
+                    event.sandbox_id.as_str() == "sbx-1"
+                        && event.kind == LifecycleEventKind::SandboxError
+                })
+                .count(),
+            1
+        );
+        assert!(!recorded_events.iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-1" && event.kind == LifecycleEventKind::SandboxPruned
+        }));
+        assert!(recorded_events.iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-2" && event.kind == LifecycleEventKind::SandboxPruned
+        }));
+        assert!(recorded_events.iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-2"
+                && event.kind == LifecycleEventKind::ResourcesCleaned
+        }));
+        let remaining = repository.list().expect("list");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id.as_str(), "sbx-1");
+        assert!(remaining[0]
+            .resources
+            .event_targets
+            .iter()
+            .all(|target| target.status == "available"));
+        let recorded_calls = calls.snapshot();
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.stop_and_remove_container:ether-sandbox-sbx-2-ministack"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "cloud.delete_secret:two/a-secret"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "cloud.delete_event_target:one-bus/one-rule/one-b-target"));
     }
 }

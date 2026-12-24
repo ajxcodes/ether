@@ -174,6 +174,7 @@ impl<'a> StatusUseCase<'a> {
                 database,
                 redis,
                 memcached,
+                resources: record.resources.clone(),
             };
 
             if let Some(mut existing) = persisted {
@@ -760,5 +761,67 @@ mod tests {
             .snapshot()
             .iter()
             .any(|call| call.starts_with("cloud.describe_cache_instance")));
+    }
+
+    #[test]
+    fn status_reports_resource_metadata_without_secret_values_or_extra_cloud_calls() {
+        use crate::domain::{QueueRecord, ResourcesRecord, SecretRecord, TopicRecord};
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let resources = ResourcesRecord {
+            secrets: vec![SecretRecord {
+                name: "app/secret".to_string(),
+                arn: "arn:aws:secretsmanager:us-east-1:0:secret:app/secret".to_string(),
+                description: Some("desc".to_string()),
+                local_dummy_credentials: false,
+                status: "available".to_string(),
+            }],
+            queues: vec![QueueRecord {
+                name: "queue".to_string(),
+                queue_url: "http://localhost:4566/0/queue".to_string(),
+                queue_arn: "arn:aws:sqs:us-east-1:0:queue".to_string(),
+                fifo: false,
+                status: "available".to_string(),
+            }],
+            topics: vec![TopicRecord {
+                name: "topic".to_string(),
+                topic_arn: "arn:aws:sns:us-east-1:0:topic".to_string(),
+                status: "available".to_string(),
+            }],
+            ..ResourcesRecord::default()
+        };
+        let record = running_record("sbx-1", 1000).with_resources(resources.clone());
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let clock = FixedClock::new(1_120_000);
+
+        let reports =
+            block_on(StatusUseCase::new(None, &mut repository, &cloud, &clock).execute(Some(&id)))
+                .expect("status succeeds");
+        assert_eq!(reports[0].resources, resources);
+        assert!(reports[0].resources.secrets[0].status == "available");
+        assert!(!calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("cloud.describe")));
+        let debug = format!("{:?}", reports[0]);
+        assert!(!debug.contains("secret-value"), "{debug}");
+
+        let empty_record = running_record("sbx-2", 1000);
+        let empty_id = SandboxId::new("sbx-2").expect("id");
+        let empty_calls = CallLog::new();
+        let mut empty_repository =
+            RecordingRepository::new(empty_calls.clone()).with_records(vec![empty_record]);
+        let empty_cloud = RecordingCloudProvisioner::new(empty_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(None, &mut empty_repository, &empty_cloud, &clock)
+                .execute(Some(&empty_id)),
+        )
+        .expect("status empty resources");
+        assert!(reports[0].resources.is_empty());
+        assert!(!empty_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("cloud.describe")));
     }
 }

@@ -48,7 +48,8 @@ fn ether_in_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)], remove: &
 fn stdout(output: Output) -> String {
     assert!(
         output.status.success(),
-        "ether failed: stderr={}",
+        "ether failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("stdout must be utf8")
@@ -738,6 +739,40 @@ mod mock_support {
         pub transit_encryption_enabled: bool,
     }
 
+    #[derive(Clone)]
+    pub struct MockSecret {
+        pub value: String,
+        pub description: Option<String>,
+    }
+
+    #[derive(Clone)]
+    pub struct MockQueue {
+        pub url: String,
+        pub arn: String,
+    }
+
+    #[derive(Clone)]
+    pub struct MockSubscription {
+        pub arn: String,
+        pub topic_arn: String,
+        pub queue_arn: String,
+    }
+
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    pub struct MockEventRule {
+        pub event_pattern: String,
+        pub state: String,
+        pub description: Option<String>,
+    }
+
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    pub struct MockEventTarget {
+        pub target_arn: String,
+        pub input: Option<String>,
+    }
+
     pub struct MockState {
         pub alive: bool,
         pub port: u16,
@@ -752,6 +787,14 @@ mod mock_support {
         pub rds_post_bodies: Vec<String>,
         pub cache_clusters: BTreeMap<String, MockCacheCluster>,
         pub replication_groups: BTreeMap<String, MockReplicationGroup>,
+        pub secrets: BTreeMap<String, MockSecret>,
+        pub queues: BTreeMap<String, MockQueue>,
+        pub topics: BTreeMap<String, String>,
+        pub subscriptions: BTreeMap<String, MockSubscription>,
+        pub event_buses: BTreeMap<String, bool>,
+        pub event_rules: BTreeMap<(String, String), MockEventRule>,
+        pub event_targets: BTreeMap<(String, String, String), MockEventTarget>,
+        pub api_calls: Vec<String>,
     }
 
     fn percent_decode(value: &str) -> String {
@@ -852,10 +895,505 @@ mod mock_support {
         )
     }
 
+    fn xml_error(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>"
+        )
+    }
+
+    fn json_error(kind: &str, message: &str) -> String {
+        serde_json::json!({"__type": kind, "message": message}).to_string()
+    }
+
+    fn json_body(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
+    fn route_json(
+        target: &str,
+        body: &[u8],
+        state: &Arc<Mutex<MockState>>,
+    ) -> (u16, &'static str, Vec<u8>) {
+        let payload = json_body(body);
+        let mut guard = state.lock().expect("state mutex");
+        guard.api_calls.push(format!(
+            "target={target} body={}",
+            String::from_utf8_lossy(body)
+        ));
+        let string_field = |key: &str| {
+            payload
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        match target {
+            "secretsmanager.DescribeSecret" => {
+                let name = string_field("SecretId");
+                let Some(secret) = guard.secrets.get(&name).cloned() else {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "secret not found").into_bytes(),
+                    );
+                };
+                let mut response = serde_json::json!({
+                    "ARN": format!("arn:aws:secretsmanager:us-east-1:000000000000:secret:{name}"),
+                    "Name": name,
+                });
+                if let Some(description) = secret.description {
+                    response["Description"] = serde_json::Value::String(description);
+                }
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    response.to_string().into_bytes(),
+                )
+            }
+            "secretsmanager.CreateSecret" => {
+                let name = string_field("Name");
+                if guard.secrets.contains_key(&name) {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceExistsException", "secret exists").into_bytes(),
+                    );
+                }
+                let description = payload
+                    .get("Description")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                let secret = MockSecret {
+                    value: string_field("SecretString"),
+                    description,
+                };
+                guard.secrets.insert(name.clone(), secret);
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    serde_json::json!({
+                        "ARN": format!("arn:aws:secretsmanager:us-east-1:000000000000:secret:{name}"),
+                        "Name": name,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            "secretsmanager.PutSecretValue" => {
+                let name = string_field("SecretId");
+                let Some(secret) = guard.secrets.get_mut(&name) else {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "secret not found").into_bytes(),
+                    );
+                };
+                secret.value = string_field("SecretString");
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    serde_json::json!({
+                        "ARN": format!("arn:aws:secretsmanager:us-east-1:000000000000:secret:{name}"),
+                        "Name": name,
+                        "VersionId": "v1",
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            "secretsmanager.DeleteSecret" => {
+                let name = string_field("SecretId");
+                if guard.secrets.remove(&name).is_none() {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "secret not found").into_bytes(),
+                    );
+                }
+                (200, "application/x-amz-json-1.1", b"{}".to_vec())
+            }
+            "AWSEvents.CreateEventBus" => {
+                let name = string_field("Name");
+                if guard.event_buses.contains_key(&name) {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceAlreadyExistsException", "bus exists").into_bytes(),
+                    );
+                }
+                guard.event_buses.insert(name, true);
+                (200, "application/x-amz-json-1.1", b"{}".to_vec())
+            }
+            "AWSEvents.DeleteEventBus" => {
+                let name = string_field("Name");
+                if guard.event_buses.remove(&name).is_none() {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "bus not found").into_bytes(),
+                    );
+                }
+                (200, "application/x-amz-json-1.1", b"{}".to_vec())
+            }
+            "AWSEvents.PutRule" => {
+                let name = string_field("Name");
+                let bus = string_field("EventBusName");
+                if !guard.event_buses.contains_key(&bus) {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "bus not found").into_bytes(),
+                    );
+                }
+                let rule = MockEventRule {
+                    event_pattern: string_field("EventPattern"),
+                    state: payload
+                        .get("State")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("ENABLED")
+                        .to_string(),
+                    description: payload
+                        .get("Description")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                guard.event_rules.insert((bus.clone(), name.clone()), rule);
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    serde_json::json!({
+                        "RuleArn": format!("arn:aws:events:us-east-1:000000000000:rule/{bus}/{name}"),
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            "AWSEvents.DeleteRule" => {
+                let name = string_field("Name");
+                let bus = string_field("EventBusName");
+                if guard.event_rules.remove(&(bus, name)).is_none() {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "rule not found").into_bytes(),
+                    );
+                }
+                (200, "application/x-amz-json-1.1", b"{}".to_vec())
+            }
+            "AWSEvents.PutTargets" => {
+                let rule = string_field("Rule");
+                let bus = string_field("EventBusName");
+                if !guard.event_rules.contains_key(&(bus.clone(), rule.clone())) {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "rule not found").into_bytes(),
+                    );
+                }
+                if let Some(targets) = payload.get("Targets").and_then(|value| value.as_array()) {
+                    for target in targets {
+                        let id = target
+                            .get("Id")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let arn = target
+                            .get("Arn")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let input = target
+                            .get("Input")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string);
+                        guard.event_targets.insert(
+                            (bus.clone(), rule.clone(), id),
+                            MockEventTarget {
+                                target_arn: arn,
+                                input,
+                            },
+                        );
+                    }
+                }
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    serde_json::json!({"FailedEntryCount": 0, "FailedEntries": []})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "AWSEvents.RemoveTargets" => {
+                let rule = string_field("Rule");
+                let bus = string_field("EventBusName");
+                if !guard.event_rules.contains_key(&(bus.clone(), rule.clone())) {
+                    return (
+                        400,
+                        "application/x-amz-json-1.1",
+                        json_error("ResourceNotFoundException", "rule not found").into_bytes(),
+                    );
+                }
+                if let Some(ids) = payload.get("Ids").and_then(|value| value.as_array()) {
+                    for id in ids {
+                        if let Some(id) = id.as_str() {
+                            guard.event_targets.remove(&(
+                                bus.clone(),
+                                rule.clone(),
+                                id.to_string(),
+                            ));
+                        }
+                    }
+                }
+                (
+                    200,
+                    "application/x-amz-json-1.1",
+                    serde_json::json!({"FailedEntryCount": 0, "FailedEntries": []})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            _ => (
+                400,
+                "application/x-amz-json-1.1",
+                json_error("UnknownOperationException", target).into_bytes(),
+            ),
+        }
+    }
+
+    fn route_query_resources(
+        action: &str,
+        params: &BTreeMap<String, String>,
+        state: &Arc<Mutex<MockState>>,
+    ) -> Option<(u16, &'static str, Vec<u8>)> {
+        let mut guard = state.lock().expect("state mutex");
+        match action {
+            "GetQueueUrl" => {
+                let name = params.get("QueueName").cloned().unwrap_or_default();
+                match guard.queues.get(&name) {
+                    Some(queue) => Some((
+                        200,
+                        "application/xml",
+                        format!(
+                            "<GetQueueUrlResponse><GetQueueUrlResult><QueueUrl>{}</QueueUrl></GetQueueUrlResult></GetQueueUrlResponse>",
+                            queue.url
+                        )
+                        .into_bytes(),
+                    )),
+                    None => Some((
+                        400,
+                        "application/xml",
+                        xml_error("AWS.SimpleQueueService.NonExistentQueue", "queue not found")
+                            .into_bytes(),
+                    )),
+                }
+            }
+            "CreateQueue" => {
+                let name = params.get("QueueName").cloned().unwrap_or_default();
+                if guard.queues.contains_key(&name) {
+                    return Some((
+                        400,
+                        "application/xml",
+                        xml_error("AWS.SimpleQueueService.QueueNameExists", "queue exists")
+                            .into_bytes(),
+                    ));
+                }
+                let url = format!("http://localhost:{}/000000000000/{name}", guard.port);
+                let arn = format!("arn:aws:sqs:us-east-1:000000000000:{name}");
+                guard.queues.insert(
+                    name,
+                    MockQueue {
+                        url: url.clone(),
+                        arn,
+                    },
+                );
+                Some((
+                    200,
+                    "application/xml",
+                    format!(
+                        "<CreateQueueResponse><CreateQueueResult><QueueUrl>{url}</QueueUrl></CreateQueueResult></CreateQueueResponse>"
+                    )
+                    .into_bytes(),
+                ))
+            }
+            "GetQueueAttributes" => {
+                let url = params.get("QueueUrl").cloned().unwrap_or_default();
+                let arn = guard
+                    .queues
+                    .values()
+                    .find(|queue| queue.url == url)
+                    .map(|queue| queue.arn.clone());
+                match arn {
+                    Some(arn) => Some((
+                        200,
+                        "application/xml",
+                        format!(
+                            "<GetQueueAttributesResponse><GetQueueAttributesResult><Attributes><Attribute><Name>QueueArn</Name><Value>{arn}</Value></Attribute></Attributes></GetQueueAttributesResult></GetQueueAttributesResponse>"
+                        )
+                        .into_bytes(),
+                    )),
+                    None => Some((
+                        400,
+                        "application/xml",
+                        xml_error("AWS.SimpleQueueService.NonExistentQueue", "queue not found")
+                            .into_bytes(),
+                    )),
+                }
+            }
+            "DeleteQueue" => {
+                let url = params.get("QueueUrl").cloned().unwrap_or_default();
+                let name = guard
+                    .queues
+                    .iter()
+                    .find(|(_, queue)| queue.url == url)
+                    .map(|(name, _)| name.clone());
+                match name {
+                    Some(name) => {
+                        guard.queues.remove(&name);
+                        Some((200, "application/xml", b"<DeleteQueueResponse/>".to_vec()))
+                    }
+                    None => Some((
+                        400,
+                        "application/xml",
+                        xml_error("AWS.SimpleQueueService.NonExistentQueue", "queue not found")
+                            .into_bytes(),
+                    )),
+                }
+            }
+            "CreateTopic" => {
+                let name = params.get("Name").cloned().unwrap_or_default();
+                let arn = guard
+                    .topics
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("arn:aws:sns:us-east-1:000000000000:{name}"))
+                    .clone();
+                Some((
+                    200,
+                    "application/xml",
+                    format!(
+                        "<CreateTopicResponse><CreateTopicResult><TopicArn>{arn}</TopicArn></CreateTopicResult></CreateTopicResponse>"
+                    )
+                    .into_bytes(),
+                ))
+            }
+            "DeleteTopic" => {
+                let arn = params.get("TopicArn").cloned().unwrap_or_default();
+                let existed = guard.topics.values().any(|topic| topic == &arn);
+                guard.topics.retain(|_, topic| topic != &arn);
+                guard
+                    .subscriptions
+                    .retain(|_, subscription| subscription.topic_arn != arn);
+                if existed {
+                    Some((200, "application/xml", b"<DeleteTopicResponse/>".to_vec()))
+                } else {
+                    Some((
+                        400,
+                        "application/xml",
+                        xml_error("NotFound", "topic not found").into_bytes(),
+                    ))
+                }
+            }
+            "ListSubscriptionsByTopic" => {
+                let arn = params.get("TopicArn").cloned().unwrap_or_default();
+                if !guard.topics.values().any(|topic| topic == &arn) {
+                    return Some((
+                        400,
+                        "application/xml",
+                        xml_error("NotFound", "topic not found").into_bytes(),
+                    ));
+                }
+                let mut entries = String::new();
+                for subscription in guard
+                    .subscriptions
+                    .values()
+                    .filter(|subscription| subscription.topic_arn == arn)
+                {
+                    entries.push_str(&format!(
+                        "<Subscription><SubscriptionArn>{}</SubscriptionArn><Protocol>sqs</Protocol><Endpoint>{}</Endpoint></Subscription>",
+                        subscription.arn, subscription.queue_arn
+                    ));
+                }
+                Some((
+                    200,
+                    "application/xml",
+                    format!(
+                        "<ListSubscriptionsByTopicResponse><ListSubscriptionsByTopicResult><Subscriptions>{entries}</Subscriptions></ListSubscriptionsByTopicResult></ListSubscriptionsByTopicResponse>"
+                    )
+                    .into_bytes(),
+                ))
+            }
+            "Subscribe" => {
+                let topic_arn = params.get("TopicArn").cloned().unwrap_or_default();
+                let queue_arn = params.get("Endpoint").cloned().unwrap_or_default();
+                if !guard.topics.values().any(|topic| topic == &topic_arn) {
+                    return Some((
+                        400,
+                        "application/xml",
+                        xml_error("NotFound", "topic not found").into_bytes(),
+                    ));
+                }
+                if let Some(existing) = guard
+                    .subscriptions
+                    .values()
+                    .find(|subscription| {
+                        subscription.topic_arn == topic_arn && subscription.queue_arn == queue_arn
+                    })
+                    .cloned()
+                {
+                    return Some((
+                        200,
+                        "application/xml",
+                        format!(
+                            "<SubscribeResponse><SubscribeResult><SubscriptionArn>{}</SubscriptionArn></SubscribeResult></SubscribeResponse>",
+                            existing.arn
+                        )
+                        .into_bytes(),
+                    ));
+                }
+                let arn = format!("{topic_arn}:{}", guard.subscriptions.len() + 1);
+                guard.subscriptions.insert(
+                    arn.clone(),
+                    MockSubscription {
+                        arn: arn.clone(),
+                        topic_arn,
+                        queue_arn,
+                    },
+                );
+                Some((
+                    200,
+                    "application/xml",
+                    format!(
+                        "<SubscribeResponse><SubscribeResult><SubscriptionArn>{arn}</SubscriptionArn></SubscribeResult></SubscribeResponse>"
+                    )
+                    .into_bytes(),
+                ))
+            }
+            "Unsubscribe" => {
+                let arn = params.get("SubscriptionArn").cloned().unwrap_or_default();
+                if guard.subscriptions.remove(&arn).is_some() {
+                    Some((200, "application/xml", b"<UnsubscribeResponse/>".to_vec()))
+                } else {
+                    Some((
+                        400,
+                        "application/xml",
+                        xml_error("NotFound", "subscription not found").into_bytes(),
+                    ))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn route_rds(body: &[u8], state: &Arc<Mutex<MockState>>) -> (u16, &'static str, Vec<u8>) {
         let raw_body = String::from_utf8_lossy(body).into_owned();
         let params = form_params(&raw_body);
         let action = params.get("Action").cloned().unwrap_or_default();
+        {
+            let mut guard = state.lock().expect("state mutex");
+            guard.api_calls.push(format!("body={raw_body}"));
+        }
+        if let Some(response) = route_query_resources(&action, &params, state) {
+            return response;
+        }
         let mut guard = state.lock().expect("state mutex");
         guard.rds_post_bodies.push(raw_body);
         guard.rds_actions.push(action.clone());
@@ -1119,6 +1657,7 @@ mod mock_support {
     fn route(
         method: &str,
         path: &str,
+        headers: &BTreeMap<String, String>,
         body: &[u8],
         state: &Arc<Mutex<MockState>>,
     ) -> (u16, &'static str, Vec<u8>) {
@@ -1271,6 +1810,19 @@ mod mock_support {
             );
         }
         if method == "POST" && base == "/" {
+            if let Some(target) = headers.get("x-amz-target") {
+                if target.starts_with("secretsmanager.") || target.starts_with("AWSEvents.") {
+                    return route_json(target, body, state);
+                }
+                if target.starts_with("DynamoDB") {
+                    return (
+                        200,
+                        "application/json",
+                        b"{\"TableDescription\":{\"TableName\":\"smoke-table\"}}".to_vec(),
+                    );
+                }
+                return route_json(target, body, state);
+            }
             if String::from_utf8_lossy(body).contains("Action=") {
                 return route_rds(body, state);
             }
@@ -1315,11 +1867,15 @@ mod mock_support {
         let method = parts.next().unwrap_or("GET").to_string();
         let path = parts.next().unwrap_or("/").to_string();
         let mut content_length = 0usize;
+        let mut headers = BTreeMap::new();
         for line in lines {
             if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().unwrap_or(0);
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                if name == "content-length" {
+                    content_length = value.parse().unwrap_or(0);
                 }
+                headers.insert(name, value);
             }
         }
         let body_start = header_end + 4;
@@ -1337,7 +1893,7 @@ mod mock_support {
         let body_end = (body_start + content_length).min(raw.len());
         let body = &raw[body_start..body_end];
 
-        let (status, content_type, response_body) = route(&method, &path, body, state);
+        let (status, content_type, response_body) = route(&method, &path, &headers, body, state);
         let header = format!(
             "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             reason_phrase(status),
@@ -1371,6 +1927,14 @@ mod mock_support {
             rds_post_bodies: Vec::new(),
             cache_clusters: BTreeMap::new(),
             replication_groups: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            topics: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+            event_buses: BTreeMap::new(),
+            event_rules: BTreeMap::new(),
+            event_targets: BTreeMap::new(),
+            api_calls: Vec::new(),
         }));
 
         let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
@@ -3063,4 +3627,658 @@ fn status_down_prune_json_report_cache_cleanup_without_changing_no_cache_shape()
             "removed_networks",
         ],
     );
+}
+
+#[cfg(unix)]
+fn messaging_manifest(port: u16) -> String {
+    format!(
+        r#"[sandbox]
+name = "ether"
+startup_timeout_ms = 5000
+
+[cloud.ministack]
+port = {port}
+services = ["s3", "dynamodb"]
+
+[[secrets]]
+name = "ether/smoke/dummy"
+description = "local dummy secret"
+value = "ether-local"
+
+[[secrets]]
+name = "ether/smoke/custom"
+description = "custom redacted secret"
+value = "super-secret-custom"
+
+[[secrets]]
+name = "ether/smoke/from-env"
+value_env = "ETHER_SMOKE_CLI_SECRET"
+
+[[queues]]
+name = "ether-smoke-dlq"
+
+[[queues]]
+name = "ether-smoke-queue"
+visibility_timeout_seconds = 45
+dead_letter_queue = "ether-smoke-dlq"
+max_receive_count = 3
+
+[[queues]]
+name = "ether-smoke-fifo.fifo"
+fifo = true
+content_based_deduplication = true
+
+[[queues]]
+name = "ether-smoke-fanout"
+
+[[queues]]
+name = "ether-smoke-events"
+
+[[topics]]
+name = "ether-smoke-topic"
+
+[[subscriptions]]
+topic = "ether-smoke-topic"
+queue = "ether-smoke-queue"
+raw_message_delivery = true
+
+[[subscriptions]]
+topic = "ether-smoke-topic"
+queue = "ether-smoke-fanout"
+raw_message_delivery = true
+
+[[event_buses]]
+name = "ether-smoke-bus"
+
+[[event_rules]]
+bus = "ether-smoke-bus"
+name = "ether-smoke-rule"
+event_pattern = '{{"source":["ether.smoke"]}}'
+
+[[event_targets]]
+bus = "ether-smoke-bus"
+rule = "ether-smoke-rule"
+id = "ether-smoke-target"
+queue = "ether-smoke-events"
+"#
+    )
+}
+
+#[cfg(unix)]
+const MESSAGING_ENV_KEYS: &[&str] = &[
+    "AWS_ENDPOINT_URL",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "ETHER_SANDBOX_ID",
+    "ETHER_SECRET_ETHER_SMOKE_CUSTOM_ARN",
+    "ETHER_SECRET_ETHER_SMOKE_CUSTOM",
+    "ETHER_SECRET_ETHER_SMOKE_DUMMY_ARN",
+    "ETHER_SECRET_ETHER_SMOKE_DUMMY",
+    "ETHER_SECRET_ETHER_SMOKE_FROM_ENV_ARN",
+    "ETHER_SECRET_ETHER_SMOKE_FROM_ENV",
+    "ETHER_QUEUE_ETHER_SMOKE_DLQ_URL",
+    "ETHER_QUEUE_ETHER_SMOKE_DLQ_ARN",
+    "ETHER_QUEUE_ETHER_SMOKE_EVENTS_URL",
+    "ETHER_QUEUE_ETHER_SMOKE_EVENTS_ARN",
+    "ETHER_QUEUE_ETHER_SMOKE_FANOUT_URL",
+    "ETHER_QUEUE_ETHER_SMOKE_FANOUT_ARN",
+    "ETHER_QUEUE_ETHER_SMOKE_FIFO_FIFO_URL",
+    "ETHER_QUEUE_ETHER_SMOKE_FIFO_FIFO_ARN",
+    "ETHER_QUEUE_ETHER_SMOKE_QUEUE_URL",
+    "ETHER_QUEUE_ETHER_SMOKE_QUEUE_ARN",
+    "ETHER_TOPIC_ETHER_SMOKE_TOPIC_ARN",
+    "ETHER_EVENT_BUS_ETHER_SMOKE_BUS",
+];
+
+#[cfg(unix)]
+#[test]
+fn up_json_provisions_messaging_resources_with_mock_server_and_redacts_values() {
+    let workspace = TempWorkspace::new("ether-cli-up-messaging");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    state.lock().expect("state").secrets.insert(
+        "ether/smoke/custom".to_string(),
+        mock_support::MockSecret {
+            value: "previous-secret".to_string(),
+            description: Some("custom redacted secret".to_string()),
+        },
+    );
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        messaging_manifest(port),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [
+        ("ETHER_CONTAINER_SOCKET", socket_string.as_str()),
+        ("ETHER_SMOKE_CLI_SECRET", "env-secret-value"),
+    ];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!raw.contains("super-secret-custom"), "{raw}");
+    assert!(!raw.contains("env-secret-value"), "{raw}");
+    assert!(raw.contains("ether-local"), "{raw}");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "up");
+    let data = &value["data"];
+    assert_json_fields_in_order(&raw, "\"data\":{", &["status", "env", "resources"]);
+    assert_json_fields_in_order(
+        &raw,
+        "\"resources\":{",
+        &[
+            "secrets",
+            "queues",
+            "topics",
+            "subscriptions",
+            "event_buses",
+            "event_rules",
+            "event_targets",
+        ],
+    );
+    assert_eq!(
+        data["resources"]["secrets"]
+            .as_array()
+            .expect("secrets")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("name"))
+            .collect::<Vec<_>>(),
+        vec![
+            "ether/smoke/custom",
+            "ether/smoke/dummy",
+            "ether/smoke/from-env"
+        ]
+    );
+    assert_eq!(data["resources"]["queues"][0]["name"], "ether-smoke-dlq");
+    assert_json_fields_in_order(
+        &raw,
+        "\"secrets\":[{",
+        &[
+            "name",
+            "arn",
+            "description",
+            "local_dummy_credentials",
+            "status",
+        ],
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"queues\":[{",
+        &["name", "queue_url", "queue_arn", "fifo", "status"],
+    );
+    for key in [
+        "secrets",
+        "queues",
+        "topics",
+        "subscriptions",
+        "event_buses",
+        "event_rules",
+        "event_targets",
+    ] {
+        assert!(data["resources"][key]
+            .as_array()
+            .expect("resource array")
+            .iter()
+            .all(|entry| entry["status"] == "available"));
+    }
+    assert_json_fields_in_order(&raw, "\"env\":{", MESSAGING_ENV_KEYS);
+    let env_value = &data["env"];
+    assert_eq!(env_value["ETHER_SECRET_ETHER_SMOKE_DUMMY"], "ether-local");
+    assert_eq!(env_value["ETHER_SECRET_ETHER_SMOKE_CUSTOM"], "<redacted>");
+    assert_eq!(env_value["ETHER_SECRET_ETHER_SMOKE_FROM_ENV"], "<redacted>");
+    assert_eq!(
+        env_value["ETHER_EVENT_BUS_ETHER_SMOKE_BUS"],
+        "ether-smoke-bus"
+    );
+
+    let checkpoint_raw = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(
+        !checkpoint_raw.contains("super-secret-custom"),
+        "{checkpoint_raw}"
+    );
+    assert!(
+        !checkpoint_raw.contains("env-secret-value"),
+        "{checkpoint_raw}"
+    );
+    assert!(
+        checkpoint_raw.contains("\"resources\":{"),
+        "{checkpoint_raw}"
+    );
+    let events_raw =
+        fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+            .expect("events");
+    assert!(!events_raw.contains("super-secret-custom"), "{events_raw}");
+    assert!(!events_raw.contains("env-secret-value"), "{events_raw}");
+    let events: Vec<serde_json::Value> = events_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "SANDBOX_INITIALIZED",
+            "IMAGE_VERIFIED",
+            "CONTAINER_STARTED",
+            "HEALTHCHECK_PASSED",
+            "RESOURCES_PROVISIONED",
+            "SEED_COMPLETED",
+        ]
+    );
+
+    let calls = state.lock().expect("state").api_calls.clone();
+    for token in [
+        "secretsmanager.DescribeSecret",
+        "secretsmanager.CreateSecret",
+        "secretsmanager.PutSecretValue",
+        "Action=CreateQueue",
+        "Action=GetQueueAttributes",
+        "Action=CreateTopic",
+        "Action=Subscribe",
+        "target=AWSEvents.CreateEventBus",
+        "target=AWSEvents.PutRule",
+        "target=AWSEvents.PutTargets",
+    ] {
+        assert!(
+            calls.iter().any(|call| call.contains(token)),
+            "missing {token}: {calls:?}"
+        );
+    }
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("secretsmanager.CreateSecret")
+            && call.contains("ether/smoke/dummy")));
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("secretsmanager.PutSecretValue")
+            && call.contains("ether/smoke/custom")));
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("Action=CreateQueue") && call.contains("ether-smoke-queue")));
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("Action=CreateTopic") && call.contains("ether-smoke-topic")));
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("AWSEvents.PutRule") && call.contains("ether-smoke-rule")));
+    assert!(calls
+        .iter()
+        .any(|call| call.contains("AWSEvents.PutTargets") && call.contains("ether-smoke-target")));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_messaging_resources_are_idempotent_and_respect_no_resource_shape() {
+    let workspace = TempWorkspace::new("ether-cli-up-messaging-idem");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        messaging_manifest(port),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [
+        ("ETHER_CONTAINER_SOCKET", socket_string.as_str()),
+        ("ETHER_SMOKE_CLI_SECRET", "env-secret-value"),
+    ];
+    let first_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let second_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!first_raw.contains("super-secret-custom"));
+    assert!(!second_raw.contains("super-secret-custom"));
+    assert!(!second_raw.contains("env-secret-value"));
+    let first = parse_json(&first_raw);
+    let second = parse_json(&second_raw);
+    assert_eq!(first["ok"], true);
+    assert_eq!(second["ok"], true);
+    assert_eq!(first["data"]["resources"], second["data"]["resources"]);
+    assert_eq!(first["data"]["env"], second["data"]["env"]);
+    assert_eq!(
+        second["data"]["env"]["ETHER_SECRET_ETHER_SMOKE_CUSTOM"],
+        "<redacted>"
+    );
+    let calls = state.lock().expect("state").api_calls.clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("secretsmanager.CreateSecret"))
+            .count(),
+        3,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("Action=CreateQueue"))
+            .count(),
+        5,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("Action=Subscribe"))
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.contains("AWSEvents.CreateEventBus"))
+            .count()
+            >= 2,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.contains("AWSEvents.PutRule"))
+            .count()
+            >= 2
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.contains("AWSEvents.PutTargets"))
+            .count()
+            >= 2
+    );
+
+    let plain_workspace = TempWorkspace::new("ether-cli-up-messaging-plain");
+    let plain_socket = plain_workspace.path().join("runtime.sock");
+    let (plain_port, _plain_state) = mock_support::spawn_mock_server(&plain_socket);
+    fs::write(
+        plain_workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\n\n[cloud.ministack]\nport = {plain_port}\nservices = [\"s3\", \"dynamodb\"]\n"
+        ),
+    )
+    .expect("write plain manifest");
+    let plain_socket_string = plain_socket.to_string_lossy().into_owned();
+    let plain_env = [("ETHER_CONTAINER_SOCKET", plain_socket_string.as_str())];
+    let plain_up = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["up", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!plain_up.contains("\"resources\""), "{plain_up}");
+    assert_json_fields_in_order(
+        &plain_up,
+        "\"data\":{",
+        &["status", "env", "image", "nested", "warnings"],
+    );
+    let plain_status = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["status", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!plain_status.contains("\"resources\""), "{plain_status}");
+    let plain_down = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["down", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!plain_down.contains("\"resources\""), "{plain_down}");
+    let plain_prune = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["prune", "--all", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!plain_prune.contains("removed_secrets"), "{plain_prune}");
+    let plain_events = fs::read_to_string(
+        plain_workspace
+            .path()
+            .join(".ether/sandboxes/ether.events.jsonl"),
+    )
+    .expect("plain events");
+    let plain_kinds: Vec<String> = plain_events
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("event")["kind"]
+                .as_str()
+                .expect("kind")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(plain_kinds.len(), 7, "{plain_kinds:?}");
+    assert_eq!(
+        plain_kinds,
+        vec![
+            "SANDBOX_INITIALIZED",
+            "IMAGE_VERIFIED",
+            "CONTAINER_STARTED",
+            "HEALTHCHECK_PASSED",
+            "SEED_COMPLETED",
+            "SANDBOX_STOPPED",
+            "SANDBOX_PRUNED",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_down_prune_json_report_messaging_resources_and_cleanup() {
+    let workspace = TempWorkspace::new("ether-cli-messaging-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        messaging_manifest(port),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [
+        ("ETHER_CONTAINER_SOCKET", socket_string.as_str()),
+        ("ETHER_SMOKE_CLI_SECRET", "env-secret-value"),
+    ];
+    let remove = ["DOCKER_HOST"];
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_eq!(parse_json(&up_raw)["ok"], true);
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    assert!(!status_raw.contains("super-secret-custom"), "{status_raw}");
+    assert!(!status_raw.contains("env-secret-value"), "{status_raw}");
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(
+        status["data"]["resources"]["secrets"]
+            .as_array()
+            .expect("secrets")
+            .len(),
+        3
+    );
+    assert_json_fields_in_order(
+        &status_raw,
+        "\"resources\":{",
+        &[
+            "secrets",
+            "queues",
+            "topics",
+            "subscriptions",
+            "event_buses",
+            "event_rules",
+            "event_targets",
+        ],
+    );
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    assert!(!down_raw.contains("super-secret-custom"), "{down_raw}");
+    assert!(!down_raw.contains("env-secret-value"), "{down_raw}");
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    let down_resources = &down["data"]["resources"];
+    for key in [
+        "secrets",
+        "queues",
+        "topics",
+        "subscriptions",
+        "event_buses",
+        "event_rules",
+        "event_targets",
+    ] {
+        assert!(down_resources[key]
+            .as_array()
+            .expect("resource array")
+            .iter()
+            .all(|entry| entry["status"] == "deleted"));
+    }
+    let events_raw =
+        fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+            .expect("events");
+    assert!(!events_raw.contains("super-secret-custom"));
+    assert!(!events_raw.contains("env-secret-value"));
+    let kinds: Vec<String> = events_raw
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("event")["kind"]
+                .as_str()
+                .expect("kind")
+                .to_string()
+        })
+        .collect();
+    let cleaned_index = kinds
+        .iter()
+        .position(|kind| kind == "RESOURCES_CLEANED")
+        .expect("cleaned event");
+    let stopped_index = kinds
+        .iter()
+        .position(|kind| kind == "SANDBOX_STOPPED")
+        .expect("stopped event");
+    assert!(cleaned_index < stopped_index, "{kinds:?}");
+    let calls = state.lock().expect("state").api_calls.clone();
+    for token in [
+        "AWSEvents.RemoveTargets",
+        "AWSEvents.DeleteRule",
+        "AWSEvents.DeleteEventBus",
+        "Action=Unsubscribe",
+        "Action=DeleteTopic",
+        "Action=DeleteQueue",
+        "secretsmanager.DeleteSecret",
+    ] {
+        assert!(
+            calls.iter().any(|call| call.contains(token)),
+            "missing {token}: {calls:?}"
+        );
+    }
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    assert!(!prune_raw.contains("super-secret-custom"));
+    assert!(!prune_raw.contains("env-secret-value"));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert!(prune["data"]["removed_sandboxes"]
+        .as_array()
+        .expect("sandboxes")
+        .iter()
+        .any(|id| id == "ether"));
+    assert_eq!(
+        prune["data"]["removed_secrets"],
+        serde_json::json!([
+            "ether/smoke/custom",
+            "ether/smoke/dummy",
+            "ether/smoke/from-env"
+        ])
+    );
+    assert_eq!(
+        prune["data"]["removed_queues"],
+        serde_json::json!([
+            "ether-smoke-dlq",
+            "ether-smoke-events",
+            "ether-smoke-fanout",
+            "ether-smoke-fifo.fifo",
+            "ether-smoke-queue"
+        ])
+    );
+    assert_eq!(
+        prune["data"]["removed_topics"],
+        serde_json::json!(["ether-smoke-topic"])
+    );
+    assert_eq!(
+        prune["data"]["removed_subscriptions"],
+        serde_json::json!([
+            "ether-smoke-topic->ether-smoke-fanout",
+            "ether-smoke-topic->ether-smoke-queue"
+        ])
+    );
+    assert_eq!(
+        prune["data"]["removed_event_buses"],
+        serde_json::json!(["ether-smoke-bus"])
+    );
+    assert_eq!(
+        prune["data"]["removed_event_rules"],
+        serde_json::json!(["ether-smoke-bus/ether-smoke-rule"])
+    );
+    assert_eq!(
+        prune["data"]["removed_event_targets"],
+        serde_json::json!(["ether-smoke-bus/ether-smoke-rule/ether-smoke-target"])
+    );
+
+    let second_prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_eq!(parse_json(&second_prune_raw)["ok"], true);
+    for key in [
+        "removed_secrets",
+        "removed_queues",
+        "removed_topics",
+        "removed_subscriptions",
+        "removed_event_buses",
+        "removed_event_rules",
+        "removed_event_targets",
+    ] {
+        assert!(
+            !second_prune_raw.contains(key),
+            "second prune must omit empty {key}: {second_prune_raw}"
+        );
+    }
 }

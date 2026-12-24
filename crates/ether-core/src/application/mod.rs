@@ -3,6 +3,7 @@ mod down;
 mod init;
 mod lifecycle;
 mod prune;
+mod resources;
 mod status;
 mod up;
 

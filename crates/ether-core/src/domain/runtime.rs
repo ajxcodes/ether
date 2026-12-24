@@ -62,6 +62,13 @@ pub struct PruneReport {
     pub removed_networks: Vec<NetworkId>,
     pub removed_rds_instances: Vec<String>,
     pub removed_cache_instances: Vec<String>,
+    pub removed_secrets: Vec<String>,
+    pub removed_queues: Vec<String>,
+    pub removed_topics: Vec<String>,
+    pub removed_subscriptions: Vec<String>,
+    pub removed_event_buses: Vec<String>,
+    pub removed_event_rules: Vec<String>,
+    pub removed_event_targets: Vec<String>,
 }
 
 impl PruneReport {
@@ -71,6 +78,13 @@ impl PruneReport {
             removed_networks: Vec::new(),
             removed_rds_instances: Vec::new(),
             removed_cache_instances: Vec::new(),
+            removed_secrets: Vec::new(),
+            removed_queues: Vec::new(),
+            removed_topics: Vec::new(),
+            removed_subscriptions: Vec::new(),
+            removed_event_buses: Vec::new(),
+            removed_event_rules: Vec::new(),
+            removed_event_targets: Vec::new(),
         }
     }
 
@@ -80,6 +94,13 @@ impl PruneReport {
             removed_networks,
             removed_rds_instances: Vec::new(),
             removed_cache_instances: Vec::new(),
+            removed_secrets: Vec::new(),
+            removed_queues: Vec::new(),
+            removed_topics: Vec::new(),
+            removed_subscriptions: Vec::new(),
+            removed_event_buses: Vec::new(),
+            removed_event_rules: Vec::new(),
+            removed_event_targets: Vec::new(),
         }
     }
 
@@ -90,6 +111,27 @@ impl PruneReport {
 
     pub fn with_removed_cache_instances(mut self, removed_cache_instances: Vec<String>) -> Self {
         self.removed_cache_instances = removed_cache_instances;
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_removed_resources(
+        mut self,
+        removed_secrets: Vec<String>,
+        removed_queues: Vec<String>,
+        removed_topics: Vec<String>,
+        removed_subscriptions: Vec<String>,
+        removed_event_buses: Vec<String>,
+        removed_event_rules: Vec<String>,
+        removed_event_targets: Vec<String>,
+    ) -> Self {
+        self.removed_secrets = removed_secrets;
+        self.removed_queues = removed_queues;
+        self.removed_topics = removed_topics;
+        self.removed_subscriptions = removed_subscriptions;
+        self.removed_event_buses = removed_event_buses;
+        self.removed_event_rules = removed_event_rules;
+        self.removed_event_targets = removed_event_targets;
         self
     }
 }

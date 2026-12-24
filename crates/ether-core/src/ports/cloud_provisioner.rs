@@ -1,6 +1,9 @@
 use crate::domain::{
-    CacheInstance, CacheProvisionRequest, EtherError, ExecuteSqlRequest, RdsInstance,
-    RdsProvisionRequest,
+    CacheInstance, CacheProvisionRequest, EtherError, EventBusInstance, EventBusRequest,
+    EventRuleInstance, EventRuleRequest, EventTargetInstance, EventTargetRequest,
+    ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest,
+    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
+    TopicRequest,
 };
 
 pub trait CloudProvisioner: Send + Sync {
@@ -108,6 +111,127 @@ pub trait CloudProvisioner: Send + Sync {
         let _ = (endpoint_url, identifier);
         Err(EtherError::NotImplemented(
             "delete_cache_instance".to_string(),
+        ))
+    }
+
+    fn ensure_secret(
+        &self,
+        endpoint_url: &str,
+        request: &SecretRequest,
+    ) -> Result<SecretInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_secret".to_string()))
+    }
+
+    fn delete_secret(&self, endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, name);
+        Err(EtherError::NotImplemented("delete_secret".to_string()))
+    }
+
+    fn ensure_queue(
+        &self,
+        endpoint_url: &str,
+        request: &QueueRequest,
+    ) -> Result<QueueInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_queue".to_string()))
+    }
+
+    fn delete_queue(&self, endpoint_url: &str, queue_url: &str) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, queue_url);
+        Err(EtherError::NotImplemented("delete_queue".to_string()))
+    }
+
+    fn ensure_topic(
+        &self,
+        endpoint_url: &str,
+        request: &TopicRequest,
+    ) -> Result<TopicInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_topic".to_string()))
+    }
+
+    fn delete_topic(&self, endpoint_url: &str, topic_arn: &str) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, topic_arn);
+        Err(EtherError::NotImplemented("delete_topic".to_string()))
+    }
+
+    fn ensure_subscription(
+        &self,
+        endpoint_url: &str,
+        request: &SubscriptionRequest,
+    ) -> Result<SubscriptionInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented(
+            "ensure_subscription".to_string(),
+        ))
+    }
+
+    fn delete_subscription(
+        &self,
+        endpoint_url: &str,
+        subscription_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, subscription_arn);
+        Err(EtherError::NotImplemented(
+            "delete_subscription".to_string(),
+        ))
+    }
+
+    fn ensure_event_bus(
+        &self,
+        endpoint_url: &str,
+        request: &EventBusRequest,
+    ) -> Result<EventBusInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_event_bus".to_string()))
+    }
+
+    fn delete_event_bus(&self, endpoint_url: &str, name: &str) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, name);
+        Err(EtherError::NotImplemented("delete_event_bus".to_string()))
+    }
+
+    fn ensure_event_rule(
+        &self,
+        endpoint_url: &str,
+        request: &EventRuleRequest,
+    ) -> Result<EventRuleInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_event_rule".to_string()))
+    }
+
+    fn delete_event_rule(
+        &self,
+        endpoint_url: &str,
+        bus: &str,
+        name: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, bus, name);
+        Err(EtherError::NotImplemented("delete_event_rule".to_string()))
+    }
+
+    fn ensure_event_target(
+        &self,
+        endpoint_url: &str,
+        request: &EventTargetRequest,
+    ) -> Result<EventTargetInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented(
+            "ensure_event_target".to_string(),
+        ))
+    }
+
+    fn delete_event_target(
+        &self,
+        endpoint_url: &str,
+        bus: &str,
+        rule: &str,
+        id: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, bus, rule, id);
+        Err(EtherError::NotImplemented(
+            "delete_event_target".to_string(),
         ))
     }
 }
