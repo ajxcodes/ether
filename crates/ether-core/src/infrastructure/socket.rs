@@ -242,9 +242,6 @@ mod unix {
             stream
                 .flush()
                 .map_err(|error| EtherError::Socket(error.to_string()))?;
-            stream
-                .shutdown(std::net::Shutdown::Write)
-                .map_err(|error| EtherError::Socket(error.to_string()))?;
 
             let mut raw_response = Vec::new();
             stream
@@ -319,39 +316,85 @@ pub use windows_pipe::WindowsPipeTransport;
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
+
+    fn read_http_request(stream: &mut UnixStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+
+        let header_end = loop {
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            let read = stream.read(&mut buffer).expect("read request headers");
+            assert!(
+                read > 0,
+                "connection closed before request headers completed"
+            );
+            request.extend_from_slice(&buffer[..read]);
+        };
+
+        let header_text = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .unwrap_or(0);
+        let total_length = header_end + 4 + content_length;
+        while request.len() < total_length {
+            let read = stream.read(&mut buffer).expect("read request body");
+            assert!(read > 0, "connection closed before request body completed");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        request.truncate(total_length);
+        request
+    }
+
+    fn serve_single_exchange(
+        socket_path: &std::path::Path,
+        delay: Duration,
+        respond: impl FnOnce(&[u8]) -> &'static [u8] + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(socket_path).expect("bind unix listener");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let request = read_http_request(&mut stream);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let response = respond(&request);
+            stream.write_all(response).expect("write response");
+            stream.flush().expect("flush response");
+        })
+    }
 
     #[test]
     fn unix_socket_http_round_trip() {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket_path = dir.path().join("runtime.sock");
-        let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
-
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept connection");
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).expect("read request");
-            let request_text = String::from_utf8(request).expect("utf8 request");
+        let server = serve_single_exchange(&socket_path, Duration::ZERO, |request| {
+            let request_text = String::from_utf8_lossy(request);
             assert!(
                 request_text.starts_with("GET /version HTTP/1.1\r\n"),
                 "unexpected request: {request_text:?}"
             );
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\npong",
-                )
-                .expect("write response");
-            stream.flush().expect("flush response");
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\npong"
         });
 
         let transport = UnixSocketTransport::new(&socket_path);
         let request = http::Request::builder()
             .method("GET")
             .uri("http://localhost/version")
+            .header("Connection", "close")
             .body(Vec::new())
             .expect("build request");
         let response = transport.exchange(request).expect("round trip");
@@ -359,6 +402,89 @@ mod tests {
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.body(), b"pong");
+    }
+
+    #[test]
+    fn unix_socket_round_trip_survives_delayed_response_without_half_close() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("delayed.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let request = read_http_request(&mut stream);
+            let request_text = String::from_utf8_lossy(&request);
+            assert!(
+                request_text.starts_with("GET /containers/json HTTP/1.1\r\n"),
+                "unexpected request: {request_text:?}"
+            );
+
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("set read timeout");
+            let mut extra = [0u8; 1];
+            match stream.read(&mut extra) {
+                Ok(0) => panic!("client half-closed the request stream"),
+                Ok(_) => panic!("client sent unexpected trailing request bytes"),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(error) => panic!("unexpected read error: {error}"),
+            }
+
+            thread::sleep(Duration::from_millis(150));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]",
+                )
+                .expect("write delayed response");
+            stream.flush().expect("flush delayed response");
+        });
+
+        let transport = UnixSocketTransport::new(&socket_path);
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("http://localhost/containers/json")
+            .header("Connection", "close")
+            .body(Vec::new())
+            .expect("build request");
+        let response = transport.exchange(request).expect("delayed round trip");
+        server.join().expect("server thread");
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.body(), b"[]");
+    }
+
+    #[test]
+    fn unix_socket_post_with_empty_body_round_trip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("empty-post.sock");
+        let server = serve_single_exchange(&socket_path, Duration::ZERO, |request| {
+            let request_text = String::from_utf8_lossy(request);
+            assert!(
+                request_text.starts_with("POST /networks/create HTTP/1.1\r\n"),
+                "unexpected request: {request_text:?}"
+            );
+            assert!(
+                request_text
+                    .to_ascii_lowercase()
+                    .contains("content-length: 0\r\n"),
+                "expected Content-Length: 0, got {request_text:?}"
+            );
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        });
+
+        let transport = UnixSocketTransport::new(&socket_path);
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/networks/create")
+            .header("Connection", "close")
+            .body(Vec::new())
+            .expect("build request");
+        let response = transport.exchange(request).expect("round trip");
+        server.join().expect("server thread");
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.body(), b"{}");
     }
 }
 
