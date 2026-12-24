@@ -62,7 +62,7 @@
     "tagPolicy": "required",
     "tagPrefix": "v",
     "tagWaitTimeoutSeconds": 900,
-    "versionSource": { "kind": "regex", "file": "Cargo.toml", "pattern": "^version\\s*=\\s*\"([^\"]+)\"" }
+    "versionSource": { "kind": "regex", "file": "Cargo.toml", "pattern": "\\[workspace\\.package\\]\\s*\\nversion\\s*=\\s*\"([^\"]+)\"" }
   },
   "postRelease": {
     "checks": [
