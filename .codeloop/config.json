@@ -1,0 +1,85 @@
+{
+  "runner": "auto",
+  "opencode": {
+    "model": "ollama/ornith:9b-128k"
+  },
+  "models": {
+    "planner": "pro",
+    "implementer": "inherit",
+    "gate": "flash_lite",
+    "reviewer": "flash",
+    "ingester": "flash"
+  },
+  "options": {
+    "commitAfter": false,
+    "gateTimeoutSeconds": 300,
+    "autoApproveInYolo": true,
+    "enableMcpInPlanner": true
+  },
+  "circuitBreakers": {
+    "maxTurnsPerSubagent": 15,
+    "maxGateRetries": 3,
+    "maxConcurrentSubagents": 4,
+    "maxWallClockDurationSeconds": 900,
+    "tokenBudgetThreshold": 150000,
+    "leaseTtlSeconds": 120,
+    "maxLeaseAbandons": 3,
+    "actionOnTrip": "pause_for_human"
+  },
+  "triage": {
+    "requireApproval": "always"
+  },
+  "git": {
+    "remote": "origin",
+    "baseBranch": "main",
+    "forge": "github"
+  },
+  "verification": {
+    "ecosystem": "rust",
+    "monorepo": false,
+    "markers": {
+      "dockerCompose": false,
+      "migrationTool": null,
+      "e2eTool": null
+    },
+    "fastCheck": [
+      {
+        "id": "fmt",
+        "label": "Rust Format Check",
+        "command": "cargo fmt --all -- --check"
+      },
+      {
+        "id": "clippy",
+        "label": "Rust Clippy Lint",
+        "command": "cargo clippy --workspace --all-targets -- -D warnings"
+      }
+    ],
+    "smoke": {
+      "timeoutSeconds": 300,
+      "steps": [
+        {
+          "id": "test",
+          "label": "Rust Workspace Test Suite",
+          "command": "cargo test --workspace"
+        }
+      ]
+    },
+    "gates": [
+      {
+        "id": "fmt",
+        "label": "Rust Format Check",
+        "command": "cargo fmt --all -- --check"
+      },
+      {
+        "id": "clippy",
+        "label": "Rust Clippy Lint",
+        "command": "cargo clippy --workspace --all-targets -- -D warnings"
+      },
+      {
+        "id": "test",
+        "label": "Rust Workspace Test Suite",
+        "command": "cargo test --workspace"
+      }
+    ]
+  }
+}

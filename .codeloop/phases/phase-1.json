@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-1",
+  "title": "Phase 1: Core Scaffold",
+  "collectorBranch": "phase/1-core-scaffold",
+  "baseBranch": "main",
+  "milestone": { "title": "Phase 1: Core Scaffold" },
+  "label": "phase:1",
+  "umbrellaIssue": 1,
+  "excludedIssues": [],
+  "issues": [
+    {
+      "number": 2,
+      "rationale": "Initialize the Rust multi-crate workspace, open-core feature boundary, crate layout and CI/critique quality gates before any feature work.",
+      "mode": "plan",
+      "risks": ["Cargo workspace and feature flags must keep the tree free of C OpenSSL dependencies."]
+    },
+    {
+      "number": 3,
+      "rationale": "Define the ContainerRuntime port and pure-Rust socket auto-detection engine (ether doctor) that later lifecycle commands depend on.",
+      "mode": "plan",
+      "risks": ["Runtime detection must stay vendor-agnostic and deterministic across Linux, macOS and WSL."]
+    },
+    {
+      "number": 4,
+      "rationale": "Implement the declarative .ether.toml manifest parser and deterministic JSON CLI output contract consumed by ether-core consumers.",
+      "mode": "plan",
+      "risks": ["JSON envelope schema changes after dogfooding would break codeloop and codedeck consumers."]
+    },
+    {
+      "number": 5,
+      "rationale": "Implement the single-sandbox MiniStack lifecycle (up, down, status, prune) and append-only .events.jsonl telemetry.",
+      "mode": "plan",
+      "risks": ["Container leak on abort or failed boot must be prevented by label-based pruning."]
+    },
+    {
+      "number": 6,
+      "rationale": "Run the post-dogfooding architecture audit and edge-case remediation before declaring the phase complete.",
+      "mode": "plan",
+      "risks": ["Audit scope can balloon; keep changes to maintenance surface and named edge cases."]
+    },
+    {
+      "number": 7,
+      "rationale": "Final regression verification, documentation sync and v0.1.0 SemVer release tagging.",
+      "mode": "plan",
+      "risks": ["Release requires auto-tag workflow and clean main branch history."]
+    }
+  ],
+  "mergePolicy": { "method": "merge", "allowNoChecks": false },
+  "waitPolicy": {
+    "checkTimeoutSeconds": 900,
+    "checkIntervalSeconds": 30,
+    "noChecksGraceSeconds": 30,
+    "commentGraceSeconds": 30,
+    "maxTriageRounds": 3,
+    "maxReviewRounds": 3
+  },
+  "release": {
+    "targetVersion": "0.1.0",
+    "baseBranch": "main",
+    "expectedSemVerLabel": "release:minor",
+    "tagPolicy": "required",
+    "tagPrefix": "v",
+    "tagWaitTimeoutSeconds": 900,
+    "versionSource": { "kind": "regex", "file": "Cargo.toml", "pattern": "^version\\s*=\\s*\"([^\"]+)\"" }
+  },
+  "postRelease": {
+    "checks": [
+      {
+        "id": "release-tag-verification",
+        "title": "Verify v0.1.0 release tag and release workflow result",
+        "type": "checklist",
+        "items": [
+          "Confirm the v0.1.0 tag exists on main and points at the release merge commit",
+          "Confirm the auto-tag workflow published the GitHub Release for v0.1.0"
+        ],
+        "readOnly": true
+      }
+    ]
+  },
+  "standingRules": [
+    "Keep the working tree clean between issues.",
+    "Stay within the ordered issue list; do not start a later issue before the previous one is closed."
+  ],
+  "stopConditions": [
+    "Stop on ambiguous GitHub or git state.",
+    "Stop if a required CI check is missing or failing and cannot be resolved through triage."
+  ],
+  "reporting": { "updateUmbrella": true, "redactPatterns": [] }
+}
