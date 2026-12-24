@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     name = "ether",
     version,
     about = "Ether sandbox lifecycle CLI",
-    after_help = "Phase 1 command surface: doctor, up, down, status, prune. Global flags --json and --worktree <ID> may appear before or after the subcommand."
+    after_help = "Phase 1 command surface: doctor, init, up, down, status, prune. Global flags --json and --worktree <ID> may appear before or after the subcommand."
 )]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit deterministic JSON output")]
@@ -28,6 +28,12 @@ pub struct Cli {
 pub enum Command {
     /// Report runtime capabilities and build edition
     Doctor,
+    /// Scaffold a starter .ether.toml manifest and update .gitignore
+    Init {
+        /// Overwrite an existing .ether.toml
+        #[arg(long)]
+        force: bool,
+    },
     /// Bring up a sandbox (Phase 1 stub)
     Up,
     /// Tear down a sandbox (Phase 1 stub)
@@ -42,6 +48,7 @@ impl Command {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Doctor => "doctor",
+            Self::Init { .. } => "init",
             Self::Up => "up",
             Self::Down => "down",
             Self::Status => "status",

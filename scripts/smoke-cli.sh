@@ -18,13 +18,13 @@ case "$feature" in
 esac
 
 cargo build "${build_args[@]}"
-binary="./target/debug/ether"
+binary="$(pwd)/target/debug/ether"
 
 version="$("$binary" --version)"
 test "$version" = "ether 0.1.0"
 
 help_output="$("$binary" --help)"
-for token in --json --worktree doctor up down status prune; do
+for token in --json --worktree doctor init up down status prune; do
   grep -q -- "$token" <<<"$help_output"
 done
 
@@ -34,26 +34,137 @@ python3 - "$doctor_json" "$expected_edition" <<'PY'
 import json
 import sys
 
-report = json.loads(sys.argv[1])
+raw = sys.argv[1]
+resp = json.loads(raw)
 expected_edition = sys.argv[2]
-assert report["schema_version"] == 1
-assert report["command"] == "doctor"
-assert report["edition"] == expected_edition
-assert report["status"] in {"ok", "degraded", "unavailable"}
-assert isinstance(report["engine"], str) and report["engine"]
-assert isinstance(report["arch"], str) and report["arch"]
-assert isinstance(report["os"], str) and report["os"]
-assert report["version"] is None or isinstance(report["version"], str)
-assert report["socket_path"] is None or isinstance(report["socket_path"], str)
-assert isinstance(report["rootless"], bool)
-assert isinstance(report["warnings"], list)
+assert list(resp.keys()) == [
+    "ok",
+    "command",
+    "sandbox_id",
+    "timestamp",
+    "data",
+    "error",
+], list(resp.keys())
+assert resp["ok"] is True
+assert resp["command"] == "doctor"
+assert resp["sandbox_id"] is None
+assert resp["timestamp"] is None
+assert resp["error"] is None
+data = resp["data"]
+assert list(data.keys()) == [
+    "edition",
+    "status",
+    "engine",
+    "version",
+    "socket_path",
+    "rootless",
+    "arch",
+    "os",
+    "warnings",
+], list(data.keys())
+assert data["edition"] == expected_edition
+assert data["status"] in {"ok", "degraded", "unavailable"}
+assert isinstance(data["engine"], str) and data["engine"]
+assert isinstance(data["arch"], str) and data["arch"]
+assert isinstance(data["os"], str) and data["os"]
+assert data["version"] is None or isinstance(data["version"], str)
+assert data["socket_path"] is None or isinstance(data["socket_path"], str)
+assert isinstance(data["rootless"], bool)
+assert isinstance(data["warnings"], list)
 print("doctor schema check passed")
 PY
 
-if [ "$feature" = "pro" ]; then
-  expected_status='{"schema_version":1,"command":"status","worktree":"wt-smoke","edition":"pro","status":"stub"}'
-  test "$("$binary" --json --worktree wt-smoke status)" = "$expected_status"
-  test "$("$binary" status --json --worktree wt-smoke)" = "$expected_status"
-fi
+status_json="$("$binary" --json --worktree wt-smoke status)"
+test "$status_json" = "$("$binary" --json --worktree wt-smoke status)"
+expected_status="{\"ok\":true,\"command\":\"status\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{\"status\":\"stub\",\"worktree\":\"wt-smoke\",\"edition\":\"${expected_edition}\"},\"error\":null}"
+test "$status_json" = "$expected_status"
+test "$("$binary" status --json --worktree wt-smoke)" = "$expected_status"
+
+sandbox="$(mktemp -d)"
+trap 'rm -rf "$sandbox"' EXIT
+
+(
+  cd "$sandbox"
+
+  "$binary" up --json > up.json
+  python3 - up.json "$expected_edition" <<'PY'
+import json
+import sys
+
+raw = open(sys.argv[1], "rb").read()
+assert raw.endswith(b"\n") and raw.count(b"\n") == 1, raw
+resp = json.loads(raw)
+assert list(resp.keys()) == [
+    "ok",
+    "command",
+    "sandbox_id",
+    "timestamp",
+    "data",
+    "error",
+], list(resp.keys())
+assert resp["ok"] is True
+assert resp["command"] == "up"
+assert resp["sandbox_id"] == "ether"
+assert resp["timestamp"] is None
+assert resp["error"] is None
+assert resp["data"] == {
+    "status": "stub",
+    "worktree": None,
+    "edition": sys.argv[2],
+    "manifest_source": "zero-file-default",
+}, resp["data"]
+PY
+  test ! -f .ether.toml
+
+  printf 'node_modules/\n' > .gitignore
+  "$binary" init --json > init1.json
+  python3 - init1.json <<'PY'
+import json
+import sys
+
+resp = json.load(open(sys.argv[1]))
+assert resp["ok"] is True
+assert resp["command"] == "init"
+assert resp["sandbox_id"] is None
+assert resp["timestamp"] is None
+assert resp["error"] is None
+assert resp["data"] == {
+    "manifest": ".ether.toml",
+    "gitignore": ".gitignore",
+    "manifest_written": True,
+    "gitignore_updated": True,
+}, resp["data"]
+PY
+  test -f .ether.toml
+  cp .ether.toml manifest.first
+  cp .gitignore gitignore.first
+  "$binary" init --json > init2.json
+  cmp .ether.toml manifest.first
+  cmp .gitignore gitignore.first
+  python3 - init2.json .gitignore <<'PY'
+import json
+import sys
+
+resp = json.load(open(sys.argv[1]))
+assert resp["ok"] is True
+assert resp["data"]["manifest_written"] is False
+assert resp["data"]["gitignore_updated"] is False
+lines = [line.strip() for line in open(sys.argv[2])]
+assert lines.count(".ether/") == 1, lines
+assert "node_modules/" in lines, lines
+PY
+
+  "$binary" up --json > up-file.json
+  python3 - up-file.json <<'PY'
+import json
+import sys
+
+resp = json.load(open(sys.argv[1]))
+assert resp["ok"] is True
+assert resp["command"] == "up"
+assert resp["sandbox_id"] == "ether"
+assert resp["data"]["manifest_source"] == "file"
+PY
+)
 
 echo "CLI smoke (${feature}) passed"

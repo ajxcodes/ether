@@ -4,6 +4,7 @@ mod manifest;
 mod runtime_client;
 mod socket;
 mod socket_detection;
+mod workspace_files;
 mod wslc;
 
 pub use doctor_runtime::{detect_runtime_health, diagnose_runtime};
@@ -21,4 +22,5 @@ pub use socket_detection::{
     DetectedRuntime, DetectionOutcome, Endpoint, RuntimeProvider, SocketDetector,
     SocketEnvironment, SupportedOs, SystemEnvironment,
 };
+pub use workspace_files::SystemWorkspaceFiles;
 pub use wslc::{CommandSpec, WslcRuntime, WslcVersion};

@@ -1,20 +1,23 @@
-use ether_core::RuntimeHealthReport;
+use ether_core::{EtherCliError, EtherCliResponse, InitOutcome, RuntimeHealthReport};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
-pub struct JsonEnvelope<'a> {
-    pub schema_version: u8,
-    pub command: &'a str,
+pub struct StubData<'a> {
+    pub status: &'a str,
     pub worktree: Option<&'a str>,
     pub edition: &'a str,
-    pub status: &'a str,
 }
 
 #[derive(Debug, Serialize)]
-pub struct DoctorJsonReport<'a> {
-    pub schema_version: u8,
-    pub command: &'a str,
+pub struct UpData<'a> {
+    pub status: &'a str,
     pub worktree: Option<&'a str>,
+    pub edition: &'a str,
+    pub manifest_source: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorData<'a> {
     pub edition: &'a str,
     pub status: &'a str,
     pub engine: &'a str,
@@ -26,34 +29,50 @@ pub struct DoctorJsonReport<'a> {
     pub warnings: &'a [String],
 }
 
+#[derive(Debug, Serialize)]
+pub struct InitData<'a> {
+    pub manifest: &'a str,
+    pub gitignore: &'a str,
+    pub manifest_written: bool,
+    pub gitignore_updated: bool,
+}
+
 pub fn render_json(command: &str, worktree: Option<&str>, edition: &str) -> String {
-    let envelope = JsonEnvelope {
-        schema_version: 1,
-        command,
+    let data = StubData {
+        status: "stub",
         worktree,
         edition,
-        status: "stub",
     };
-    let mut rendered =
-        serde_json::to_string(&envelope).expect("JSON envelope serialization cannot fail");
-    rendered.push('\n');
-    rendered
+    EtherCliResponse::success(command, None, data).to_json_line()
 }
 
-pub fn render_human(command: &str, worktree: Option<&str>, edition: &str) -> String {
-    let worktree = worktree.unwrap_or("none");
-    format!("{command}: stub (edition {edition}, worktree {worktree})\n")
-}
-
-pub fn render_doctor_json(
-    report: &RuntimeHealthReport,
+pub fn render_up_json(
+    sandbox_id: &str,
     worktree: Option<&str>,
     edition: &str,
+    manifest_source: &str,
 ) -> String {
-    let rendered = DoctorJsonReport {
-        schema_version: 1,
-        command: "doctor",
+    let data = UpData {
+        status: "stub",
         worktree,
+        edition,
+        manifest_source,
+    };
+    EtherCliResponse::success("up", Some(sandbox_id.to_string()), data).to_json_line()
+}
+
+pub fn render_init_json(outcome: &InitOutcome) -> String {
+    let data = InitData {
+        manifest: ".ether.toml",
+        gitignore: ".gitignore",
+        manifest_written: outcome.manifest_written,
+        gitignore_updated: outcome.gitignore_updated,
+    };
+    EtherCliResponse::success("init", None, data).to_json_line()
+}
+
+pub fn render_doctor_json(report: &RuntimeHealthReport, edition: &str) -> String {
+    let data = DoctorData {
         edition,
         status: report.status.as_str(),
         engine: &report.engine,
@@ -64,10 +83,35 @@ pub fn render_doctor_json(
         os: &report.os,
         warnings: &report.warnings,
     };
-    let mut rendered =
-        serde_json::to_string(&rendered).expect("doctor JSON report serialization cannot fail");
-    rendered.push('\n');
-    rendered
+    EtherCliResponse::success("doctor", None, data).to_json_line()
+}
+
+pub fn render_error_json(command: &str, sandbox_id: Option<&str>, error: &EtherCliError) -> String {
+    EtherCliResponse::<serde_json::Value>::failure(
+        command,
+        sandbox_id.map(str::to_string),
+        error.clone(),
+    )
+    .to_json_line()
+}
+
+pub fn render_human(command: &str, worktree: Option<&str>, edition: &str) -> String {
+    let worktree = worktree.unwrap_or("none");
+    format!("{command}: stub (edition {edition}, worktree {worktree})\n")
+}
+
+pub fn render_init_human(outcome: &InitOutcome) -> String {
+    let manifest_state = if outcome.manifest_written {
+        "written"
+    } else {
+        "unchanged"
+    };
+    let gitignore_state = if outcome.gitignore_updated {
+        "updated"
+    } else {
+        "unchanged"
+    };
+    format!("init: .ether.toml {manifest_state}, .gitignore {gitignore_state}\n")
 }
 
 pub fn render_doctor_human(report: &RuntimeHealthReport, _edition: &str) -> String {
