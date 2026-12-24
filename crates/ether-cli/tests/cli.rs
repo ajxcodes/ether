@@ -142,49 +142,60 @@ fn help_documents_phase_one_command_surface() {
 }
 
 #[test]
-fn json_output_uses_deterministic_envelope_for_stub_subcommands() {
-    let edition = expected_edition();
-    let workspace = TempWorkspace::new("ether-cli-stub");
-    for command in ["down", "status", "prune"] {
-        let first = stdout(ether_in(workspace.path(), &["--json", command]));
-        let second = stdout(ether_in(workspace.path(), &["--json", command]));
-        assert_eq!(first, second, "output must be byte-identical across runs");
-        assert_eq!(
-            first,
-            format!(
-                "{{\"ok\":true,\"command\":\"{command}\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"status\":\"stub\",\"worktree\":null,\"edition\":\"{edition}\"}},\"error\":null}}\n"
-            )
-        );
-    }
+fn json_output_uses_deterministic_envelope_for_no_runtime_status() {
+    let workspace = TempWorkspace::new("ether-cli-status");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
 
-    let first_up = stdout(ether_in(workspace.path(), &["--json", "up"]));
-    let second_up = stdout(ether_in(workspace.path(), &["--json", "up"]));
-    assert_eq!(first_up, second_up);
+    let first = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
     assert_eq!(
-        first_up,
-        format!(
-            "{{\"ok\":true,\"command\":\"up\",\"sandbox_id\":\"ether\",\"timestamp\":null,\"data\":{{\"status\":\"stub\",\"worktree\":null,\"edition\":\"{edition}\",\"manifest_source\":\"zero-file-default\"}},\"error\":null}}\n"
-        )
+        first, second,
+        "status output must be byte-identical across runs"
     );
+    assert_envelope_key_order(&first);
+    let value = parse_json(&first);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "status");
+    assert_eq!(value["data"]["status"], "STOPPED");
+    assert_eq!(value["data"]["health"], "stopped");
 }
 
 #[test]
 fn worktree_flag_is_accepted_before_and_after_subcommand() {
     let workspace = TempWorkspace::new("ether-cli-worktree");
-    let before = stdout(ether_in(
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let before = stdout(ether_in_with_env(
         workspace.path(),
         &["--json", "--worktree", "wt-1", "status"],
+        &env,
+        &["DOCKER_HOST"],
     ));
-    let after = stdout(ether_in(
+    let after = stdout(ether_in_with_env(
         workspace.path(),
         &["status", "--json", "--worktree", "wt-1"],
+        &env,
+        &["DOCKER_HOST"],
     ));
     assert_eq!(before, after);
     assert!(before.contains("\"worktree\":\"wt-1\""));
     assert_eq!(
         before,
         format!(
-            "{{\"ok\":true,\"command\":\"status\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"status\":\"stub\",\"worktree\":\"wt-1\",\"edition\":\"{}\"}},\"error\":null}}\n",
+            "{{\"ok\":true,\"command\":\"status\",\"sandbox_id\":null,\"timestamp\":null,\"data\":{{\"status\":\"STOPPED\",\"worktree\":\"wt-1\",\"edition\":\"{}\",\"sandbox_id\":\"ether\",\"container_id\":null,\"container_name\":\"ether-sandbox-ether-ministack\",\"container_running\":false,\"container_state\":\"unknown\",\"health\":\"stopped\",\"uptime_seconds\":null,\"ports\":[],\"endpoint_url\":null}},\"error\":null}}\n",
             expected_edition()
         )
     );
@@ -192,17 +203,20 @@ fn worktree_flag_is_accepted_before_and_after_subcommand() {
 
 #[test]
 fn up_json_uses_zero_file_default_blueprint_without_ether_toml() {
-    let edition = expected_edition();
     let workspace = TempWorkspace::new("ether-cli-up-default");
-    let output = ether_in(workspace.path(), &["up", "--json"]);
-    let raw = stdout(output);
-    assert_eq!(
-        raw,
-        format!(
-            "{{\"ok\":true,\"command\":\"up\",\"sandbox_id\":\"ether\",\"timestamp\":null,\"data\":{{\"status\":\"stub\",\"worktree\":null,\"edition\":\"{edition}\",\"manifest_source\":\"zero-file-default\"}},\"error\":null}}\n"
-        )
-    );
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let output = ether_in_with_env(workspace.path(), &["up", "--json"], &env, &["DOCKER_HOST"]);
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "runtime");
     assert!(!workspace.path().join(".ether.toml").exists());
+    assert!(!workspace.path().join(".ether").exists());
 }
 
 #[test]
@@ -359,16 +373,58 @@ fn json_envelope_uses_standardized_contract_for_all_subcommands() {
         serde_json::Value::Null
     );
 
-    for command in ["up", "down", "status", "prune"] {
-        let first = stdout(ether_in(workspace.path(), &["--json", command]));
-        let second = stdout(ether_in(workspace.path(), &["--json", command]));
-        assert_eq!(first, second, "{command} must be deterministic");
-        assert_envelope_key_order(&first);
-        let value = parse_json(&first);
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["command"], command);
-        assert_eq!(value["timestamp"], serde_json::Value::Null);
-    }
+    let status_first = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let status_second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "status"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(status_first, status_second);
+    assert_envelope_key_order(&status_first);
+    let status_value = parse_json(&status_first);
+    assert_eq!(status_value["ok"], true);
+    assert_eq!(status_value["command"], "status");
+    assert_eq!(status_value["timestamp"], serde_json::Value::Null);
+
+    let up_output = ether_in_with_env(workspace.path(), &["--json", "up"], &env, &["DOCKER_HOST"]);
+    assert!(!up_output.status.success());
+    let up_raw = String::from_utf8(up_output.stdout).expect("stdout must be utf8");
+    assert_envelope_key_order(&up_raw);
+    let up_value = parse_json(&up_raw);
+    assert_eq!(up_value["ok"], false);
+    assert_eq!(up_value["command"], "up");
+    assert_eq!(up_value["timestamp"], serde_json::Value::Null);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "down"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&down_raw);
+    let down_value = parse_json(&down_raw);
+    assert_eq!(down_value["ok"], true);
+    assert_eq!(down_value["command"], "down");
+    assert_eq!(down_value["timestamp"], serde_json::Value::Null);
+    assert_eq!(down_value["data"]["status"], "STOPPED");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["--json", "prune", "--all"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&prune_raw);
+    let prune_value = parse_json(&prune_raw);
+    assert_eq!(prune_value["ok"], true);
+    assert_eq!(prune_value["command"], "prune");
+    assert_eq!(prune_value["timestamp"], serde_json::Value::Null);
 
     let init_workspace = TempWorkspace::new("ether-cli-envelope-init");
     let init_first = stdout(ether_in(init_workspace.path(), &["init", "--json"]));
@@ -631,4 +687,521 @@ fn doctor_human_output_is_deterministic() {
         std::env::consts::OS,
     );
     assert_eq!(first, expected);
+}
+
+#[cfg(unix)]
+mod mock_support {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    pub struct MockState {
+        pub alive: bool,
+        pub port: u16,
+    }
+
+    fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            204 => "No Content",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "OK",
+        }
+    }
+
+    fn route(
+        method: &str,
+        path: &str,
+        state: &Arc<Mutex<MockState>>,
+    ) -> (u16, &'static str, String) {
+        let base = path.split('?').next().unwrap_or(path);
+        if method == "GET" && (base == "/_ministack/health" || base == "/_localstack/health") {
+            return (200, "application/json", "{\"status\":\"ok\"}".to_string());
+        }
+        if method == "POST" && base == "/images/create" {
+            return (
+                200,
+                "application/json",
+                "{\"Id\":\"sha256:ministack\"}".to_string(),
+            );
+        }
+        if method == "POST" && base == "/networks/create" {
+            return (200, "application/json", "{\"Id\":\"net-123\"}".to_string());
+        }
+        if method == "GET" && base == "/networks" {
+            return (
+                200,
+                "application/json",
+                "[{\"Id\":\"net-123\",\"Name\":\"ether-net-ether\"}]".to_string(),
+            );
+        }
+        if method == "DELETE" && base.starts_with("/networks/") {
+            return (204, "application/json", String::new());
+        }
+        if method == "POST" && base == "/containers/create" {
+            state.lock().expect("state mutex").alive = true;
+            return (200, "application/json", "{\"Id\":\"ctr-123\"}".to_string());
+        }
+        if method == "POST" && base == "/containers/prune" {
+            let existed = {
+                let mut guard = state.lock().expect("state mutex");
+                let existed = guard.alive;
+                guard.alive = false;
+                existed
+            };
+            let deleted = if existed {
+                "[\"ether-sandbox-ether-ministack\"]"
+            } else {
+                "[]"
+            };
+            return (
+                200,
+                "application/json",
+                format!("{{\"ContainersDeleted\":{deleted},\"SpaceReclaimed\":0}}"),
+            );
+        }
+        if method == "POST" && base.starts_with("/containers/") && base.ends_with("/start") {
+            state.lock().expect("state mutex").alive = true;
+            return (204, "application/json", String::new());
+        }
+        if method == "POST" && base.starts_with("/containers/") && base.ends_with("/stop") {
+            return (204, "application/json", String::new());
+        }
+        if method == "DELETE" && base.starts_with("/containers/") {
+            state.lock().expect("state mutex").alive = false;
+            return (204, "application/json", String::new());
+        }
+        if method == "GET" && base == "/containers/json" {
+            let alive = state.lock().expect("state mutex").alive;
+            let body = if alive {
+                "[{\"Id\":\"ctr-123\",\"Names\":[\"/ether-sandbox-ether-ministack\"],\"State\":\"running\",\"Status\":\"Up\"}]"
+            } else {
+                "[]"
+            };
+            return (200, "application/json", body.to_string());
+        }
+        if method == "GET" && base.starts_with("/containers/") && base.ends_with("/json") {
+            let (alive, port) = {
+                let guard = state.lock().expect("state mutex");
+                (guard.alive, guard.port)
+            };
+            if !alive {
+                return (
+                    404,
+                    "application/json",
+                    "{\"message\":\"No such container\"}".to_string(),
+                );
+            }
+            let body = format!(
+                "{{\"Id\":\"ctr-123\",\"Name\":\"/ether-sandbox-ether-ministack\",\"State\":{{\"Running\":true,\"Status\":\"running\",\"ExitCode\":0,\"StartedAt\":\"2026-12-24T00:00:00Z\"}},\"NetworkSettings\":{{\"Ports\":{{\"4566/tcp\":[{{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"{port}\"}}]}}}}}}"
+            );
+            return (200, "application/json", body);
+        }
+        if method == "PUT" {
+            return (200, "application/xml", String::new());
+        }
+        if method == "POST" && base == "/" {
+            return (
+                200,
+                "application/json",
+                "{\"TableDescription\":{\"TableName\":\"smoke-table\"}}".to_string(),
+            );
+        }
+        if method == "HEAD" {
+            return (200, "application/json", String::new());
+        }
+        (
+            404,
+            "application/json",
+            "{\"message\":\"unhandled\"}".to_string(),
+        )
+    }
+
+    fn handle_stream<S: Read + Write>(stream: &mut S, state: &Arc<Mutex<MockState>>) {
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let Some(request_line) = lines.next() else {
+            return;
+        };
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body_len = raw.len().saturating_sub(header_end + 4);
+        while body_len < content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    raw.extend_from_slice(&buffer[..read]);
+                    body_len += read;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let (status, content_type, body) = route(&method, &path, state);
+        let header = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reason_phrase(status),
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if status != 204 {
+            let _ = stream.write_all(body.as_bytes());
+        }
+        let _ = stream.flush();
+    }
+
+    pub fn spawn_mock_server(socket_path: &Path) -> (u16, Arc<Mutex<MockState>>) {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+        let port = tcp.local_addr().expect("local addr").port();
+        let state = Arc::new(Mutex::new(MockState { alive: false, port }));
+
+        let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
+        let unix_state = state.clone();
+        thread::spawn(move || {
+            for stream in unix.incoming() {
+                let Ok(mut stream) = stream else { break };
+                handle_stream(&mut stream, &unix_state);
+            }
+        });
+
+        let tcp_state = state.clone();
+        thread::spawn(move || {
+            for stream in tcp.incoming() {
+                let Ok(mut stream) = stream else { break };
+                handle_stream(&mut stream, &tcp_state);
+            }
+        });
+
+        (port, state)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn up_status_down_prune_lifecycle_uses_mock_runtime_and_records_events() {
+    let workspace = TempWorkspace::new("ether-cli-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\ninit_buckets = [\"smoke-bucket\"]\ninit_tables = [\"smoke-table\"]\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&up_raw);
+    let up = parse_json(&up_raw);
+    assert_eq!(up["ok"], true);
+    assert_eq!(up["command"], "up");
+    assert_eq!(up["sandbox_id"], "ether");
+    assert_eq!(up["timestamp"], serde_json::Value::Null);
+    assert_eq!(up["error"], serde_json::Value::Null);
+    let data = &up["data"];
+    assert_eq!(data["status"], "RUNNING");
+    assert_eq!(data["manifest_source"], "file");
+    assert_eq!(data["container_name"], "ether-sandbox-ether-ministack");
+    assert_eq!(data["network_name"], "ether-net-ether");
+    assert_eq!(data["endpoint_url"], format!("http://localhost:{port}"));
+    assert_eq!(data["seeded_buckets"], serde_json::json!(["smoke-bucket"]));
+    assert_eq!(data["seeded_tables"], serde_json::json!(["smoke-table"]));
+    assert_eq!(
+        data["env"]["AWS_ENDPOINT_URL"],
+        format!("http://localhost:{port}")
+    );
+    assert_eq!(data["env"]["AWS_ACCESS_KEY_ID"], "ether-local");
+    assert_eq!(data["env"]["AWS_SECRET_ACCESS_KEY"], "ether-local");
+    let env_position = up_raw.find("\"env\":").expect("env key present");
+    let env_slice = &up_raw[env_position..];
+    let mut cursor = 0usize;
+    for key in [
+        "AWS_ENDPOINT_URL",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "ETHER_SANDBOX_ID",
+    ] {
+        let needle = format!("\"{key}\":");
+        let position = env_slice[cursor..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing env key {key} in {env_slice:?}"));
+        cursor += position + needle.len();
+    }
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    assert!(checkpoint_path.exists());
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["id"], "ether");
+    assert_eq!(checkpoint["state"], "RUNNING");
+
+    let events_path = workspace.path().join(".ether/sandboxes/ether.events.jsonl");
+    let event_lines: Vec<String> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let event_values: Vec<serde_json::Value> = event_lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    let kinds: Vec<&str> = event_values
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind string"))
+        .collect();
+    for expected in [
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected}: {kinds:?}");
+    }
+    for line in &event_lines {
+        let positions = [
+            line.find("\"schema_version\":1").expect("schema_version"),
+            line.find("\"sandbox_id\":\"ether\"").expect("sandbox_id"),
+            line.find("\"kind\":").expect("kind"),
+            line.find("\"timestamp\":").expect("timestamp"),
+            line.find("\"duration_ms\":").expect("duration_ms"),
+            line.find("\"detail\":").expect("detail"),
+        ];
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "event keys out of order: {line}"
+        );
+    }
+    for event in &event_values {
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert_eq!(timestamp.len(), 24, "timestamp: {timestamp}");
+        assert_eq!(timestamp.as_bytes()[10], b'T', "timestamp: {timestamp}");
+        assert!(timestamp.ends_with('Z'), "timestamp: {timestamp}");
+    }
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["status"], "RUNNING");
+    assert_eq!(status["data"]["sandbox_id"], "ether");
+    assert_eq!(status["data"]["health"], "ok");
+    assert_eq!(status["data"]["container_running"], true);
+    assert_eq!(
+        status["data"]["ports"],
+        serde_json::json!([{"container_port": 4566, "host_port": port}])
+    );
+    assert!(status["data"]["uptime_seconds"].as_u64().is_some());
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(
+        down["data"]["container_name"],
+        "ether-sandbox-ether-ministack"
+    );
+    assert_eq!(down["data"]["network_name"], "ether-net-ether");
+
+    let stopped_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let stopped = parse_json(&stopped_raw);
+    assert_eq!(stopped["data"]["status"], "STOPPED");
+    assert_eq!(stopped["data"]["health"], "stopped");
+    assert_eq!(stopped["data"]["container_running"], false);
+
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).expect("read checkpoint"))
+            .expect("checkpoint json");
+    assert_eq!(checkpoint["state"], "STOPPED");
+    let latest_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert_eq!(
+        latest_events.last().expect("last event")["kind"],
+        "SANDBOX_STOPPED"
+    );
+
+    let _ = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(prune["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    assert_eq!(
+        prune["data"]["removed_networks"],
+        serde_json::json!(["ether-net-ether"])
+    );
+    assert!(!checkpoint_path.exists());
+    let final_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(final_events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_PRUNED"));
+}
+
+#[test]
+fn up_json_reports_runtime_error_when_no_runtime_detected() {
+    let workspace = TempWorkspace::new("ether-cli-up-no-runtime");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let output = ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &[("ETHER_CONTAINER_SOCKET", missing_string.as_str())],
+        &["DOCKER_HOST"],
+    );
+    assert!(!output.status.success());
+    let raw = String::from_utf8(output.stdout).expect("stdout must be utf8");
+    assert_envelope_key_order(&raw);
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["command"], "up");
+    assert_eq!(value["data"], serde_json::Value::Null);
+    assert_eq!(value["error"]["code"], "runtime");
+}
+
+#[test]
+fn status_and_prune_json_work_without_runtime_and_reconcile_checkpoints() {
+    let workspace = TempWorkspace::new("ether-cli-no-runtime");
+    let missing = workspace.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["sandbox_id"], serde_json::Value::Null);
+    assert_eq!(status["data"]["status"], "STOPPED");
+    assert_eq!(status["data"]["health"], "stopped");
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/ether.json");
+    assert!(!checkpoint_path.exists());
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert!(checkpoint_path.exists());
+    let events_path = workspace.path().join(".ether/sandboxes/ether.events.jsonl");
+    let events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_STOPPED"));
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    assert_eq!(prune["data"]["removed_networks"], serde_json::json!([]));
+    assert!(!checkpoint_path.exists());
+    let final_events: Vec<serde_json::Value> = fs::read_to_string(&events_path)
+        .expect("read events")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event json"))
+        .collect();
+    assert!(final_events
+        .iter()
+        .any(|event| event["kind"] == "SANDBOX_PRUNED"));
 }

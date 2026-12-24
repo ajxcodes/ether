@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{EtherError, SandboxId};
+use crate::domain::{ministack_endpoint_url, EtherError, SandboxId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EtherCliResponse<T> {
@@ -106,7 +106,7 @@ impl SandboxEnvBindings {
                 "ministack port must be in range 1..=65535 (got 0)".to_string(),
             ));
         }
-        let endpoint = format!("http://127.0.0.1:{port}");
+        let endpoint = ministack_endpoint_url(port);
         Self::new(sandbox_id.as_str(), endpoint)
     }
 
@@ -126,8 +126,8 @@ impl SandboxEnvBindings {
             aws_endpoint_url: endpoint_url.to_string(),
             aws_default_region: "us-east-1".to_string(),
             aws_region: "us-east-1".to_string(),
-            aws_access_key_id: "test".to_string(),
-            aws_secret_access_key: "test".to_string(),
+            aws_access_key_id: "ether-local".to_string(),
+            aws_secret_access_key: "ether-local".to_string(),
             ether_sandbox_id: sandbox_id.as_str().to_string(),
         })
     }
@@ -169,16 +169,16 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_env_bindings_expose_required_variables_deterministically() {
+    fn sandbox_env_bindings_emit_ether_local_dummy_credentials() {
         let bindings = SandboxEnvBindings::for_ministack("ether", 4566).expect("valid bindings");
         assert_eq!(
             bindings.env_pairs(),
             [
-                ("AWS_ENDPOINT_URL", "http://127.0.0.1:4566"),
+                ("AWS_ENDPOINT_URL", "http://localhost:4566"),
                 ("AWS_DEFAULT_REGION", "us-east-1"),
                 ("AWS_REGION", "us-east-1"),
-                ("AWS_ACCESS_KEY_ID", "test"),
-                ("AWS_SECRET_ACCESS_KEY", "test"),
+                ("AWS_ACCESS_KEY_ID", "ether-local"),
+                ("AWS_SECRET_ACCESS_KEY", "ether-local"),
                 ("ETHER_SANDBOX_ID", "ether"),
             ]
         );

@@ -2,19 +2,27 @@ use super::SandboxId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleEventKind {
-    UpRequested,
-    UpCompleted,
-    DownCompleted,
-    Pruned,
+    SandboxInitialized,
+    ImageVerified,
+    ContainerStarted,
+    HealthcheckPassed,
+    SeedCompleted,
+    SandboxStopped,
+    SandboxPruned,
+    SandboxError,
 }
 
 impl LifecycleEventKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::UpRequested => "up_requested",
-            Self::UpCompleted => "up_completed",
-            Self::DownCompleted => "down_completed",
-            Self::Pruned => "pruned",
+            Self::SandboxInitialized => "SANDBOX_INITIALIZED",
+            Self::ImageVerified => "IMAGE_VERIFIED",
+            Self::ContainerStarted => "CONTAINER_STARTED",
+            Self::HealthcheckPassed => "HEALTHCHECK_PASSED",
+            Self::SeedCompleted => "SEED_COMPLETED",
+            Self::SandboxStopped => "SANDBOX_STOPPED",
+            Self::SandboxPruned => "SANDBOX_PRUNED",
+            Self::SandboxError => "SANDBOX_ERROR",
         }
     }
 }
@@ -23,10 +31,65 @@ impl LifecycleEventKind {
 pub struct LifecycleEvent {
     pub sandbox_id: SandboxId,
     pub kind: LifecycleEventKind,
+    pub timestamp: String,
+    pub duration_ms: Option<u64>,
+    pub detail: Option<String>,
 }
 
 impl LifecycleEvent {
-    pub fn new(sandbox_id: SandboxId, kind: LifecycleEventKind) -> Self {
-        Self { sandbox_id, kind }
+    pub fn new(
+        sandbox_id: SandboxId,
+        kind: LifecycleEventKind,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self {
+            sandbox_id,
+            kind,
+            timestamp: timestamp.into(),
+            duration_ms: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = Some(duration_ms);
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_event_kinds_match_supervision_contract() {
+        let kinds = [
+            LifecycleEventKind::SandboxInitialized,
+            LifecycleEventKind::ImageVerified,
+            LifecycleEventKind::ContainerStarted,
+            LifecycleEventKind::HealthcheckPassed,
+            LifecycleEventKind::SeedCompleted,
+            LifecycleEventKind::SandboxStopped,
+            LifecycleEventKind::SandboxPruned,
+            LifecycleEventKind::SandboxError,
+        ];
+        assert_eq!(
+            kinds.map(LifecycleEventKind::as_str),
+            [
+                "SANDBOX_INITIALIZED",
+                "IMAGE_VERIFIED",
+                "CONTAINER_STARTED",
+                "HEALTHCHECK_PASSED",
+                "SEED_COMPLETED",
+                "SANDBOX_STOPPED",
+                "SANDBOX_PRUNED",
+                "SANDBOX_ERROR",
+            ]
+        );
     }
 }

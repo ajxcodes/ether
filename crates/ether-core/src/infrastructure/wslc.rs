@@ -2,9 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, Manifest, NetworkId,
-    PruneReport, RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus, SandboxId, SandboxRecord,
-    VolumeMount,
+    sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
+    ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    RuntimeStatus, SandboxId, VolumeMount,
 };
 use crate::infrastructure::runtime_client::{CommandOutput, CommandRunner};
 use crate::ports::ContainerRuntime;
@@ -132,6 +132,23 @@ impl WslcRuntime {
     }
 }
 
+fn is_missing_container_error(output: &CommandOutput) -> bool {
+    let combined = format!(
+        "{} {}",
+        output.stdout.to_ascii_lowercase(),
+        output.stderr.to_ascii_lowercase()
+    );
+    [
+        "no such container",
+        "no such object",
+        "no container with name or id",
+        "not found",
+        "does not exist",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
 fn extract_version(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -194,41 +211,103 @@ fn parse_removed_names(output: &str) -> Vec<SandboxId> {
         if normalized.is_empty() {
             continue;
         }
-        if let Ok(id) = SandboxId::new(normalized) {
+        if let Some(id) = sandbox_id_from_container_name(normalized) {
             removed.push(id);
         }
     }
     removed
 }
 
+fn parse_removed_network_names(output: &str) -> Vec<NetworkId> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(name) = item.as_str() {
+                        candidates.push(name.to_string());
+                    } else if let Some(name) = item
+                        .get("Name")
+                        .or_else(|| item.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        candidates.push(name.to_string());
+                    }
+                }
+            }
+            serde_json::Value::Object(object) => {
+                if let Some(items) = object
+                    .get("NetworksDeleted")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in items {
+                        if let Some(name) = item.as_str() {
+                            candidates.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if candidates.is_empty() {
+        candidates.extend(trimmed.lines().map(str::to_string));
+    }
+    let mut removed = Vec::new();
+    for candidate in candidates {
+        let normalized = candidate.trim();
+        if normalized.is_empty() {
+            continue;
+        }
+        if let Ok(id) = NetworkId::new(normalized) {
+            removed.push(id);
+        }
+    }
+    removed
+}
+
+fn parse_ports(value: &serde_json::Value) -> Vec<PortBinding> {
+    let mut ports = Vec::new();
+    let Some(ports_object) = value
+        .get("NetworkSettings")
+        .and_then(|settings| settings.get("Ports"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return ports;
+    };
+    for (key, bindings) in ports_object {
+        let Some(container_port) = key
+            .split('/')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        let Some(items) = bindings.as_array() else {
+            continue;
+        };
+        for binding in items {
+            let Some(host_port) = binding
+                .get("HostPort")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|port| port.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            ports.push(PortBinding::new(container_port, host_port));
+        }
+    }
+    ports
+}
+
 #[async_trait::async_trait]
 impl ContainerRuntime for WslcRuntime {
     fn capabilities(&self) -> Result<RuntimeCapabilities, EtherError> {
         RuntimeCapabilities::new(WSL_ENGINE, None, false)
-    }
-
-    fn up(&mut self, _manifest: &Manifest) -> Result<SandboxRecord, EtherError> {
-        Err(EtherError::NotImplemented(
-            "wslc legacy up is not implemented".to_string(),
-        ))
-    }
-
-    fn down(&mut self, _id: &SandboxId) -> Result<SandboxRecord, EtherError> {
-        Err(EtherError::NotImplemented(
-            "wslc legacy down is not implemented".to_string(),
-        ))
-    }
-
-    fn list(&self) -> Result<Vec<SandboxRecord>, EtherError> {
-        Err(EtherError::NotImplemented(
-            "wslc legacy list is not implemented".to_string(),
-        ))
-    }
-
-    fn prune(&mut self) -> Result<PruneReport, EtherError> {
-        Err(EtherError::NotImplemented(
-            "wslc legacy prune is not implemented".to_string(),
-        ))
     }
 
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
@@ -287,6 +366,19 @@ impl ContainerRuntime for WslcRuntime {
         NetworkId::new(name.to_string())
     }
 
+    async fn remove_network(&self, name: &str) -> Result<(), EtherError> {
+        self.run_checked(
+            vec![
+                "network".to_string(),
+                "rm".to_string(),
+                "--force".to_string(),
+                name.to_string(),
+            ],
+            "wslc network rm failed",
+        )?;
+        Ok(())
+    }
+
     async fn start_container(&self, spec: &ContainerSpec) -> Result<ContainerInstance, EtherError> {
         let mut args = vec![
             "run".to_string(),
@@ -306,6 +398,10 @@ impl ContainerRuntime for WslcRuntime {
         for mount in &spec.mounts {
             args.push("--mount".to_string());
             args.push(format_mount(mount));
+        }
+        for port in &spec.ports {
+            args.push("--publish".to_string());
+            args.push(format!("{}:{}", port.host_port, port.container_port));
         }
         args.push("--network".to_string());
         args.push("consomme".to_string());
@@ -396,22 +492,78 @@ impl ContainerRuntime for WslcRuntime {
             .or_else(|| state_object.and_then(|state| state.get("ExitCode")))
             .and_then(serde_json::Value::as_i64)
             .and_then(|code| i32::try_from(code).ok());
+        let started_at = state_object
+            .and_then(|state| state.get("StartedAt"))
+            .or_else(|| value.get("StartedAt"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let ports = parse_ports(&value);
 
-        Ok(Some(ContainerStatus::new(
-            id, name, running, state, exit_code,
-        )))
+        Ok(Some(
+            ContainerStatus::new(id, name, running, state, exit_code)
+                .with_details(started_at, ports),
+        ))
+    }
+
+    async fn list_containers(&self) -> Result<Vec<ContainerStatus>, EtherError> {
+        let output = self.run_checked(
+            vec![
+                "ps".to_string(),
+                "--all".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ],
+            "wslc ps failed",
+        )?;
+        let trimmed = output.stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|_| EtherError::Runtime("invalid wslc ps output".to_string()))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| EtherError::Runtime("wslc ps output is not an array".to_string()))?;
+        let mut containers = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item
+                .get("Id")
+                .or_else(|| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| EtherError::Runtime("wslc ps entry missing Id".to_string()))?;
+            let raw_name = item
+                .get("Names")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|names| names.first())
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| item.get("Name").and_then(serde_json::Value::as_str))
+                .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+                .unwrap_or(id);
+            let name = raw_name.trim_start_matches('/').to_string();
+            let state = item
+                .get("State")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| item.get("Status").and_then(serde_json::Value::as_str))
+                .unwrap_or("unknown")
+                .to_string();
+            let running = state.eq_ignore_ascii_case("running")
+                || state.to_ascii_lowercase().starts_with("up");
+            containers.push(ContainerStatus::new(id, name, running, state, None));
+        }
+        Ok(containers)
     }
 
     async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
-        self.run_checked(
-            vec![
-                "rm".to_string(),
-                "--force".to_string(),
-                name_or_id.to_string(),
-            ],
-            "wslc remove failed",
-        )?;
-        Ok(())
+        let output = self.execute(vec![
+            "rm".to_string(),
+            "--force".to_string(),
+            name_or_id.to_string(),
+        ])?;
+        if output.status_code == 0 || is_missing_container_error(&output) {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("wslc remove failed".to_string()))
+        }
     }
 
     async fn prune_by_label(&self, label_filter: &str) -> Result<PruneReport, EtherError> {
@@ -424,6 +576,22 @@ impl ContainerRuntime for WslcRuntime {
             "wslc prune failed",
         )?;
         Ok(PruneReport::new(parse_removed_names(&output.stdout)))
+    }
+
+    async fn prune_networks_by_label(
+        &self,
+        label_filter: &str,
+    ) -> Result<Vec<NetworkId>, EtherError> {
+        let output = self.run_checked(
+            vec![
+                "network".to_string(),
+                "prune".to_string(),
+                "--label".to_string(),
+                label_filter.to_string(),
+            ],
+            "wslc network prune failed",
+        )?;
+        Ok(parse_removed_network_names(&output.stdout))
     }
 }
 
@@ -482,6 +650,40 @@ mod tests {
             outcome.warnings.last().map(String::as_str),
             Some("no supported container runtime endpoint detected")
         );
+    }
+
+    #[test]
+    fn wslc_stop_and_remove_container_tolerates_missing_container() {
+        let runner = RecordingCommandRunner::new();
+        runner.push_output(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "container sbx-missing not found".to_string(),
+        });
+        let runtime = WslcRuntime::new(Arc::new(runner.clone()));
+
+        run_async(runtime.stop_and_remove_container("sbx-missing"))
+            .expect("missing container removal succeeds");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].args,
+            vec![
+                "rm".to_string(),
+                "--force".to_string(),
+                "sbx-missing".to_string()
+            ]
+        );
+
+        let failing_runner = RecordingCommandRunner::new();
+        failing_runner.push_output(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "permission denied".to_string(),
+        });
+        let failing_runtime = WslcRuntime::new(Arc::new(failing_runner));
+        assert!(run_async(failing_runtime.stop_and_remove_container("sbx-1")).is_err());
     }
 
     #[test]
