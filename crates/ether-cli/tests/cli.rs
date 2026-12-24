@@ -697,6 +697,7 @@ fn doctor_human_output_is_deterministic() {
 
 #[cfg(unix)]
 mod mock_support {
+    use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
@@ -708,6 +709,8 @@ mod mock_support {
         pub alive: bool,
         pub port: u16,
         pub port_conflict: bool,
+        pub sandbox_id: String,
+        pub objects: BTreeMap<String, Vec<u8>>,
     }
 
     fn reason_phrase(status: u16) -> &'static str {
@@ -723,52 +726,65 @@ mod mock_support {
     fn route(
         method: &str,
         path: &str,
+        body: &[u8],
         state: &Arc<Mutex<MockState>>,
-    ) -> (u16, &'static str, String) {
+    ) -> (u16, &'static str, Vec<u8>) {
         let base = path.split('?').next().unwrap_or(path);
+        if method == "GET" && base == "/_ping" {
+            return (200, "text/plain", b"OK".to_vec());
+        }
+        if method == "GET" && base == "/version" {
+            return (
+                200,
+                "application/json",
+                b"{\"Version\":\"5.2.1\",\"ApiVersion\":\"5.2.1\",\"Rootless\":true}".to_vec(),
+            );
+        }
         if method == "GET" && (base == "/_ministack/health" || base == "/_localstack/health") {
-            return (200, "application/json", "{\"status\":\"ok\"}".to_string());
+            return (200, "application/json", b"{\"status\":\"ok\"}".to_vec());
         }
         if method == "POST" && base == "/images/create" {
             return (
                 200,
                 "application/json",
-                "{\"Id\":\"sha256:ministack\"}".to_string(),
+                b"{\"Id\":\"sha256:ministack\"}".to_vec(),
             );
         }
         if method == "POST" && base == "/networks/create" {
-            return (200, "application/json", "{\"Id\":\"net-123\"}".to_string());
+            return (200, "application/json", b"{\"Id\":\"net-123\"}".to_vec());
         }
         if method == "GET" && base == "/networks" {
+            let sandbox_id = state.lock().expect("state mutex").sandbox_id.clone();
             return (
                 200,
                 "application/json",
-                "[{\"Id\":\"net-123\",\"Name\":\"ether-net-ether\"}]".to_string(),
+                format!("[{{\"Id\":\"net-123\",\"Name\":\"ether-net-{sandbox_id}\"}}]")
+                    .into_bytes(),
             );
         }
         if method == "DELETE" && base.starts_with("/networks/") {
-            return (204, "application/json", String::new());
+            return (204, "application/json", Vec::new());
         }
         if method == "POST" && base == "/containers/create" {
             state.lock().expect("state mutex").alive = true;
-            return (200, "application/json", "{\"Id\":\"ctr-123\"}".to_string());
+            return (200, "application/json", b"{\"Id\":\"ctr-123\"}".to_vec());
         }
         if method == "POST" && base == "/containers/prune" {
-            let existed = {
+            let (existed, sandbox_id) = {
                 let mut guard = state.lock().expect("state mutex");
                 let existed = guard.alive;
                 guard.alive = false;
-                existed
+                (existed, guard.sandbox_id.clone())
             };
             let deleted = if existed {
-                "[\"ether-sandbox-ether-ministack\"]"
+                format!("[\"ether-sandbox-{sandbox_id}-ministack\"]")
             } else {
-                "[]"
+                "[]".to_string()
             };
             return (
                 200,
                 "application/json",
-                format!("{{\"ContainersDeleted\":{deleted},\"SpaceReclaimed\":0}}"),
+                format!("{{\"ContainersDeleted\":{deleted},\"SpaceReclaimed\":0}}").into_bytes(),
             );
         }
         if method == "POST" && base.starts_with("/containers/") && base.ends_with("/start") {
@@ -777,63 +793,104 @@ mod mock_support {
                 return (
                     500,
                     "application/json",
-                    "{\"message\":\"Bind for 127.0.0.1:4566 failed: port is already allocated\"}"
-                        .to_string(),
+                    b"{\"message\":\"Bind for 127.0.0.1:4566 failed: port is already allocated\"}"
+                        .to_vec(),
                 );
             }
             state.lock().expect("state mutex").alive = true;
-            return (204, "application/json", String::new());
+            return (204, "application/json", Vec::new());
         }
         if method == "POST" && base.starts_with("/containers/") && base.ends_with("/stop") {
-            return (204, "application/json", String::new());
+            return (204, "application/json", Vec::new());
         }
         if method == "DELETE" && base.starts_with("/containers/") {
             state.lock().expect("state mutex").alive = false;
-            return (204, "application/json", String::new());
+            return (204, "application/json", Vec::new());
         }
         if method == "GET" && base == "/containers/json" {
-            let alive = state.lock().expect("state mutex").alive;
-            let body = if alive {
-                "[{\"Id\":\"ctr-123\",\"Names\":[\"/ether-sandbox-ether-ministack\"],\"State\":\"running\",\"Status\":\"Up\"}]"
-            } else {
-                "[]"
+            let (alive, sandbox_id) = {
+                let guard = state.lock().expect("state mutex");
+                (guard.alive, guard.sandbox_id.clone())
             };
-            return (200, "application/json", body.to_string());
+            let body = if alive {
+                format!(
+                    "[{{\"Id\":\"ctr-123\",\"Names\":[\"/ether-sandbox-{sandbox_id}-ministack\"],\"State\":\"running\",\"Status\":\"Up\"}}]"
+                )
+            } else {
+                "[]".to_string()
+            };
+            return (200, "application/json", body.into_bytes());
         }
         if method == "GET" && base.starts_with("/containers/") && base.ends_with("/json") {
-            let (alive, port) = {
+            let (alive, port, sandbox_id) = {
                 let guard = state.lock().expect("state mutex");
-                (guard.alive, guard.port)
+                (guard.alive, guard.port, guard.sandbox_id.clone())
             };
             if !alive {
                 return (
                     404,
                     "application/json",
-                    "{\"message\":\"No such container\"}".to_string(),
+                    b"{\"message\":\"No such container\"}".to_vec(),
                 );
             }
             let body = format!(
-                "{{\"Id\":\"ctr-123\",\"Name\":\"/ether-sandbox-ether-ministack\",\"State\":{{\"Running\":true,\"Status\":\"running\",\"ExitCode\":0,\"StartedAt\":\"2026-12-24T00:00:00Z\"}},\"NetworkSettings\":{{\"Ports\":{{\"4566/tcp\":[{{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"{port}\"}}]}}}}}}"
+                "{{\"Id\":\"ctr-123\",\"Name\":\"/ether-sandbox-{sandbox_id}-ministack\",\"State\":{{\"Running\":true,\"Status\":\"running\",\"ExitCode\":0,\"StartedAt\":\"2026-12-24T00:00:00Z\"}},\"NetworkSettings\":{{\"Ports\":{{\"4566/tcp\":[{{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"{port}\"}}]}}}}}}"
             );
-            return (200, "application/json", body);
+            return (200, "application/json", body.into_bytes());
         }
         if method == "PUT" {
-            return (200, "application/xml", String::new());
+            let trimmed = base.trim_start_matches('/');
+            if let Some((bucket, key)) = trimmed.split_once('/') {
+                if !bucket.is_empty() && !key.is_empty() {
+                    state
+                        .lock()
+                        .expect("state mutex")
+                        .objects
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                }
+            }
+            return (200, "application/xml", Vec::new());
+        }
+        if method == "GET" {
+            let trimmed = base.trim_start_matches('/');
+            if let Some((bucket, key)) = trimmed.split_once('/') {
+                if !bucket.is_empty() && !key.is_empty() {
+                    let stored = state
+                        .lock()
+                        .expect("state mutex")
+                        .objects
+                        .get(&format!("{bucket}/{key}"))
+                        .cloned();
+                    return match stored {
+                        Some(data) => (200, "application/octet-stream", data),
+                        None => (
+                            404,
+                            "application/xml",
+                            b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                        ),
+                    };
+                }
+            }
+            return (
+                404,
+                "application/json",
+                b"{\"message\":\"unhandled\"}".to_vec(),
+            );
         }
         if method == "POST" && base == "/" {
             return (
                 200,
                 "application/json",
-                "{\"TableDescription\":{\"TableName\":\"smoke-table\"}}".to_string(),
+                b"{\"TableDescription\":{\"TableName\":\"smoke-table\"}}".to_vec(),
             );
         }
         if method == "HEAD" {
-            return (200, "application/json", String::new());
+            return (200, "application/json", Vec::new());
         }
         (
             404,
             "application/json",
-            "{\"message\":\"unhandled\"}".to_string(),
+            b"{\"message\":\"unhandled\"}".to_vec(),
         )
     }
 
@@ -869,7 +926,8 @@ mod mock_support {
                 }
             }
         }
-        let mut body_len = raw.len().saturating_sub(header_end + 4);
+        let body_start = header_end + 4;
+        let mut body_len = raw.len().saturating_sub(body_start);
         while body_len < content_length {
             match stream.read(&mut buffer) {
                 Ok(0) => break,
@@ -880,16 +938,18 @@ mod mock_support {
                 Err(_) => break,
             }
         }
+        let body_end = (body_start + content_length).min(raw.len());
+        let body = &raw[body_start..body_end];
 
-        let (status, content_type, body) = route(&method, &path, state);
+        let (status, content_type, response_body) = route(&method, &path, body, state);
         let header = format!(
             "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             reason_phrase(status),
-            body.len()
+            response_body.len()
         );
         let _ = stream.write_all(header.as_bytes());
         if status != 204 {
-            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.write_all(&response_body);
         }
         let _ = stream.flush();
     }
@@ -897,6 +957,7 @@ mod mock_support {
     fn spawn_mock_server_with_options(
         socket_path: &Path,
         port_conflict: bool,
+        sandbox_id: &str,
     ) -> (u16, Arc<Mutex<MockState>>) {
         let tcp = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
         let port = tcp.local_addr().expect("local addr").port();
@@ -904,6 +965,8 @@ mod mock_support {
             alive: false,
             port,
             port_conflict,
+            sandbox_id: sandbox_id.to_string(),
+            objects: BTreeMap::new(),
         }));
 
         let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
@@ -927,13 +990,259 @@ mod mock_support {
     }
 
     pub fn spawn_mock_server(socket_path: &Path) -> (u16, Arc<Mutex<MockState>>) {
-        spawn_mock_server_with_options(socket_path, false)
+        spawn_mock_server_with_options(socket_path, false, "ether")
     }
 
     pub fn spawn_mock_server_with_port_conflict(
         socket_path: &Path,
     ) -> (u16, Arc<Mutex<MockState>>) {
-        spawn_mock_server_with_options(socket_path, true)
+        spawn_mock_server_with_options(socket_path, true, "ether")
+    }
+
+    pub fn spawn_mock_server_named(
+        socket_path: &Path,
+        sandbox_id: &str,
+    ) -> (u16, Arc<Mutex<MockState>>) {
+        spawn_mock_server_with_options(socket_path, false, sandbox_id)
+    }
+}
+
+#[cfg(unix)]
+fn mock_http_request(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect mock tcp port");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("write request headers");
+    stream.write_all(body).expect("write request body");
+    stream.flush().expect("flush request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response header terminator");
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("response status code");
+    (status, raw[header_end + 4..].to_vec())
+}
+
+#[cfg(unix)]
+fn assert_iso8601_utc_millis(timestamp: &str) {
+    let bytes = timestamp.as_bytes();
+    assert_eq!(bytes.len(), 24, "timestamp must be 24 chars: {timestamp}");
+    let digit_positions = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22];
+    for position in digit_positions {
+        assert!(
+            bytes[position].is_ascii_digit(),
+            "timestamp digit expected at {position}: {timestamp}"
+        );
+    }
+    for (position, expected) in [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'.'),
+        (23, b'Z'),
+    ] {
+        assert_eq!(
+            bytes[position], expected,
+            "timestamp separator mismatch at {position}: {timestamp}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn full_lifecycle_e2e_with_s3_roundtrip_and_ordered_events() {
+    let workspace = TempWorkspace::new("ether-cli-e2e");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server_named(&socket_path, "default");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let init_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["init", "--json"],
+        &env,
+        &remove,
+    ));
+    let init = parse_json(&init_raw);
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["command"], "init");
+    assert_eq!(init["data"]["manifest"], ".ether.toml");
+    let manifest_path = workspace.path().join(".ether.toml");
+    assert!(manifest_path.exists());
+    fs::write(
+        &manifest_path,
+        format!(
+            "[sandbox]\nname = \"default\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\n"
+        ),
+    )
+    .expect("write default sandbox manifest");
+
+    let doctor_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["doctor", "--json"],
+        &env,
+        &remove,
+    ));
+    let doctor = parse_json(&doctor_raw);
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["command"], "doctor");
+    assert_eq!(doctor["data"]["status"], "ok");
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&up_raw);
+    let up = parse_json(&up_raw);
+    assert_eq!(up["ok"], true);
+    assert_eq!(up["command"], "up");
+    assert_eq!(up["sandbox_id"], "default");
+    let data = &up["data"];
+    assert_eq!(data["status"], "RUNNING");
+    assert_eq!(data["worktree"], serde_json::Value::Null);
+    assert_eq!(data["edition"], expected_edition());
+    assert_eq!(data["manifest_source"], "file");
+    assert_eq!(data["container_name"], "ether-sandbox-default-ministack");
+    assert_eq!(data["network_name"], "ether-net-default");
+    assert_eq!(data["endpoint_url"], format!("http://localhost:{port}"));
+    assert_eq!(
+        data["env"]["AWS_ENDPOINT_URL"],
+        format!("http://localhost:{port}")
+    );
+    let endpoint = data["env"]["AWS_ENDPOINT_URL"]
+        .as_str()
+        .expect("AWS_ENDPOINT_URL string");
+    let host_port = endpoint
+        .strip_prefix("http://localhost:")
+        .expect("localhost endpoint")
+        .parse::<u16>()
+        .expect("endpoint port");
+    assert_eq!(host_port, port);
+
+    let bucket = "ether-e2e-bucket";
+    let key = "e2e/object.txt";
+    let payload = b"ether-e2e-payload";
+    let (bucket_status, _) = mock_http_request(host_port, "PUT", &format!("/{bucket}"), b"");
+    assert!(
+        matches!(bucket_status, 200 | 204 | 409),
+        "bucket PUT status: {bucket_status}"
+    );
+    let (put_status, _) = mock_http_request(host_port, "PUT", &format!("/{bucket}/{key}"), payload);
+    assert_eq!(put_status, 200);
+    let (get_status, get_body) =
+        mock_http_request(host_port, "GET", &format!("/{bucket}/{key}"), b"");
+    assert_eq!(get_status, 200);
+    assert_eq!(get_body, payload);
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["command"], "status");
+    assert_eq!(status["data"]["status"], "RUNNING");
+    assert_eq!(status["data"]["sandbox_id"], "default");
+    assert_eq!(status["data"]["health"], "ok");
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["command"], "down");
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(down["data"]["sandbox_id"], "default");
+    assert_eq!(
+        down["data"]["container_name"],
+        "ether-sandbox-default-ministack"
+    );
+    assert_eq!(down["data"]["network_name"], "ether-net-default");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(prune["command"], "prune");
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["default"])
+    );
+    assert_eq!(
+        prune["data"]["removed_networks"],
+        serde_json::json!(["ether-net-default"])
+    );
+
+    let checkpoint_path = workspace.path().join(".ether/sandboxes/default.json");
+    assert!(!checkpoint_path.exists(), "prune must remove checkpoint");
+
+    let events_path = workspace
+        .path()
+        .join(".ether/sandboxes/default.events.jsonl");
+    let event_raw = fs::read_to_string(&events_path).expect("read events");
+    let lines: Vec<&str> = event_raw.lines().collect();
+    let expected_kinds = [
+        "SANDBOX_INITIALIZED",
+        "IMAGE_VERIFIED",
+        "CONTAINER_STARTED",
+        "HEALTHCHECK_PASSED",
+        "SEED_COMPLETED",
+        "SANDBOX_STOPPED",
+        "SANDBOX_PRUNED",
+    ];
+    assert_eq!(lines.len(), expected_kinds.len(), "event lines: {lines:?}");
+    for (line, expected_kind) in lines.iter().zip(expected_kinds.iter()) {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && !line.contains(": "),
+            "event line must be compact JSON: {line}"
+        );
+        let positions = [
+            line.find("\"schema_version\":1").expect("schema_version"),
+            line.find("\"sandbox_id\":\"default\"").expect("sandbox_id"),
+            line.find("\"kind\":").expect("kind"),
+            line.find("\"timestamp\":").expect("timestamp"),
+            line.find("\"duration_ms\":").expect("duration_ms"),
+            line.find("\"detail\":").expect("detail"),
+        ];
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "event keys out of order: {line}"
+        );
+        let event = parse_json(line);
+        assert_eq!(event["schema_version"], 1);
+        assert_eq!(event["sandbox_id"], "default");
+        assert_eq!(event["kind"], *expected_kind);
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert_iso8601_utc_millis(timestamp);
     }
 }
 
