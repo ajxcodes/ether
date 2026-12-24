@@ -3,10 +3,26 @@ use std::fmt;
 
 use super::{EtherError, PortBinding};
 
-pub const LABEL_MANAGED_KEY: &str = "ether.managed";
+macro_rules! define_managed_label {
+    ($key:literal, $value:literal) => {
+        pub const LABEL_MANAGED_KEY: &str = $key;
+        pub const MANAGED_LABEL_VALUE: &str = $value;
+        pub const MANAGED_LABEL: &str = concat!($key, "=", $value);
+    };
+}
+
+define_managed_label!("ether.managed", "true");
+
 pub const LABEL_ROLE_KEY: &str = "ether.role";
 pub const LABEL_SANDBOX_KEY: &str = "ether.sandbox";
-pub const MANAGED_LABEL: &str = "ether.managed=true";
+
+pub const ROLE_MINISTACK: &str = "ministack";
+pub const ROLE_NETWORK: &str = "network";
+
+pub const SANDBOX_CONTAINER_PREFIX: &str = "ether-sandbox-";
+pub const LEGACY_CONTAINER_PREFIX: &str = "codeloop-sandbox-";
+pub const MINISTACK_CONTAINER_SUFFIX: &str = "-ministack";
+pub const MINISTACK_CONTAINER_PORT: u16 = 4566;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SandboxId(String);
@@ -36,7 +52,12 @@ impl fmt::Display for SandboxId {
 }
 
 pub fn ministack_container_name(id: &SandboxId) -> String {
-    format!("ether-sandbox-{}-ministack", id.as_str())
+    format!(
+        "{}{}{}",
+        SANDBOX_CONTAINER_PREFIX,
+        id.as_str(),
+        MINISTACK_CONTAINER_SUFFIX
+    )
 }
 
 pub fn sandbox_network_name(id: &SandboxId) -> String {
@@ -47,14 +68,24 @@ pub fn ministack_endpoint_url(port: u16) -> String {
     format!("http://localhost:{port}")
 }
 
+pub fn sandbox_label_filter(id: &SandboxId) -> String {
+    format!("{LABEL_SANDBOX_KEY}={}", id.as_str())
+}
+
+pub fn is_sandbox_container_name(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('/');
+    trimmed.starts_with(SANDBOX_CONTAINER_PREFIX) || trimmed.starts_with(LEGACY_CONTAINER_PREFIX)
+}
+
 pub fn sandbox_id_from_container_name(raw: &str) -> Option<SandboxId> {
     let trimmed = raw.trim().trim_start_matches('/');
     if trimmed.is_empty() {
         return None;
     }
-    let candidate = if let Some(rest) = trimmed.strip_prefix("ether-sandbox-") {
-        rest.strip_suffix("-ministack").unwrap_or(rest)
-    } else if let Some(rest) = trimmed.strip_prefix("codeloop-sandbox-") {
+    let candidate = if let Some(rest) = trimmed.strip_prefix(SANDBOX_CONTAINER_PREFIX) {
+        rest.strip_suffix(MINISTACK_CONTAINER_SUFFIX)
+            .unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix(LEGACY_CONTAINER_PREFIX) {
         rest
     } else {
         trimmed
@@ -64,7 +95,10 @@ pub fn sandbox_id_from_container_name(raw: &str) -> Option<SandboxId> {
 
 pub fn managed_labels(id: &SandboxId, role: &str) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
-    labels.insert(LABEL_MANAGED_KEY.to_string(), "true".to_string());
+    labels.insert(
+        LABEL_MANAGED_KEY.to_string(),
+        MANAGED_LABEL_VALUE.to_string(),
+    );
     labels.insert(LABEL_SANDBOX_KEY.to_string(), id.as_str().to_string());
     labels.insert(LABEL_ROLE_KEY.to_string(), role.to_string());
     labels
@@ -222,6 +256,15 @@ mod tests {
                 .as_str(),
             "demo"
         );
+        assert!(is_sandbox_container_name("ether-sandbox-sbx-1-ministack"));
+        assert!(is_sandbox_container_name("codeloop-sandbox-demo"));
+        assert!(!is_sandbox_container_name("unrelated"));
+        assert_eq!(sandbox_label_filter(&id), "ether.sandbox=sbx-1");
+        assert_eq!(
+            format!("{LABEL_MANAGED_KEY}={MANAGED_LABEL_VALUE}"),
+            MANAGED_LABEL
+        );
+        assert_eq!(MINISTACK_CONTAINER_PORT, 4566);
         assert_eq!(SandboxState::Running.as_str(), "RUNNING");
         assert_eq!(SandboxState::Degraded.as_str(), "DEGRADED");
         assert_eq!(SandboxState::Stopped.as_str(), "STOPPED");

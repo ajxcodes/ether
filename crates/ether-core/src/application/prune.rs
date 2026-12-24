@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use crate::domain::{
-    format_iso8601_utc, ministack_container_name, sandbox_id_from_container_name,
-    sandbox_network_name, EtherError, LifecycleEvent, LifecycleEventKind, NetworkId, PruneReport,
-    SandboxId, MANAGED_LABEL,
+    format_iso8601_utc, is_sandbox_container_name, ministack_container_name,
+    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EtherError,
+    LifecycleEvent, LifecycleEventKind, NetworkId, PruneReport, SandboxId, MANAGED_LABEL,
 };
 use crate::ports::{Clock, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -50,9 +50,7 @@ impl<'a> PruneUseCase<'a> {
 
                     for status in runtime.list_containers().await? {
                         let trimmed = status.name.trim().trim_start_matches('/');
-                        if trimmed.starts_with("codeloop-sandbox-")
-                            || trimmed.starts_with("ether-sandbox-")
-                        {
+                        if is_sandbox_container_name(trimmed) {
                             if let Some(id) = sandbox_id_from_container_name(trimmed) {
                                 if let Err(error) = runtime.stop_and_remove_container(trimmed).await
                                 {
@@ -83,7 +81,7 @@ impl<'a> PruneUseCase<'a> {
             }
             PruneScope::Sandbox(id) => {
                 if let Some(runtime) = self.runtime {
-                    let filter = format!("ether.sandbox={}", id.as_str());
+                    let filter = sandbox_label_filter(&id);
                     if let Err(error) = runtime.prune_by_label(&filter).await {
                         self.emit_error(&id, start_ms, &error)?;
                         return Err(error);
@@ -150,7 +148,9 @@ mod tests {
     use crate::application::test_support::{
         CallLog, FixedClock, RecordingEventSink, RecordingRepository, RecordingRuntime,
     };
-    use crate::domain::{ContainerStatus, SandboxRecord, SandboxState};
+    use crate::domain::{
+        ContainerStatus, SandboxRecord, SandboxState, LEGACY_CONTAINER_PREFIX, MANAGED_LABEL,
+    };
 
     fn run_async<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -164,11 +164,12 @@ mod tests {
         let calls = CallLog::new();
         let sbx_1 = SandboxId::new("sbx-1").expect("valid sandbox id");
         let sbx_2 = SandboxId::new("sbx-2").expect("valid sandbox id");
+        let legacy_container = format!("{LEGACY_CONTAINER_PREFIX}sbx-2");
         let runtime = RecordingRuntime::new(calls.clone())
             .with_prune_report(PruneReport::new(vec![sbx_1.clone()]))
             .with_list_containers(vec![ContainerStatus::new(
                 "ctr-2",
-                "codeloop-sandbox-sbx-2",
+                &legacy_container,
                 true,
                 "running",
                 None,
@@ -222,11 +223,13 @@ mod tests {
         );
 
         let recorded_calls = calls.snapshot();
-        assert!(recorded_calls.contains(&"runtime.prune_by_label:ether.managed=true".to_string()));
-        assert!(recorded_calls
-            .contains(&"runtime.prune_networks_by_label:ether.managed=true".to_string()));
-        assert!(recorded_calls
-            .contains(&"runtime.stop_and_remove_container:codeloop-sandbox-sbx-2".to_string()));
+        assert!(recorded_calls.contains(&format!("runtime.prune_by_label:{MANAGED_LABEL}")));
+        assert!(
+            recorded_calls.contains(&format!("runtime.prune_networks_by_label:{MANAGED_LABEL}"))
+        );
+        assert!(recorded_calls.contains(&format!(
+            "runtime.stop_and_remove_container:{legacy_container}"
+        )));
     }
 
     #[test]
@@ -275,11 +278,18 @@ mod tests {
         assert_eq!(recorded_events[0].kind, LifecycleEventKind::SandboxPruned);
 
         let recorded_calls = calls.snapshot();
-        assert!(recorded_calls.contains(&"runtime.prune_by_label:ether.sandbox=sbx-2".to_string()));
-        assert!(recorded_calls.contains(
-            &"runtime.stop_and_remove_container:ether-sandbox-sbx-2-ministack".to_string()
-        ));
-        assert!(recorded_calls.contains(&"runtime.remove_network:ether-net-sbx-2".to_string()));
+        assert!(recorded_calls.contains(&format!(
+            "runtime.prune_by_label:{}",
+            sandbox_label_filter(&sbx_2)
+        )));
+        assert!(recorded_calls.contains(&format!(
+            "runtime.stop_and_remove_container:{}",
+            ministack_container_name(&sbx_2)
+        )));
+        assert!(recorded_calls.contains(&format!(
+            "runtime.remove_network:{}",
+            sandbox_network_name(&sbx_2)
+        )));
         assert!(!recorded_calls.iter().any(|call| call.contains("sbx-1")));
     }
 }

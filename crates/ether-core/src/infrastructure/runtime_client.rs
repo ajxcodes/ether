@@ -654,7 +654,8 @@ impl ContainerRuntime for SocketContainerRuntime {
             .transport
             .exchange(http_request("POST", &stop_uri, Vec::new()))
             .map_err(|_| EtherError::Runtime("stop container request failed".to_string()))?;
-        if !(stop_response.status().is_success() || stop_response.status().as_u16() == 404) {
+        let stop_status = stop_response.status().as_u16();
+        if !(stop_response.status().is_success() || matches!(stop_status, 304 | 404)) {
             return Err(EtherError::Runtime("stop container failed".to_string()));
         }
 
@@ -827,6 +828,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{SandboxId, VolumeMount};
+    use crate::infrastructure::socket::decode_response;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedRequest {
@@ -875,6 +877,33 @@ mod tests {
                 .expect("responses mutex poisoned")
                 .pop_front()
                 .unwrap_or_else(|| Err(EtherError::Socket("no scripted response".to_string())))
+        }
+    }
+
+    struct RawTransport {
+        responses: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl RawTransport {
+        fn new(responses: Vec<Vec<u8>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    impl SocketTransport for RawTransport {
+        fn exchange(
+            &self,
+            _request: http::Request<Vec<u8>>,
+        ) -> Result<http::Response<Vec<u8>>, EtherError> {
+            let raw = self
+                .responses
+                .lock()
+                .expect("responses mutex poisoned")
+                .pop_front()
+                .ok_or_else(|| EtherError::Socket("no scripted raw response".to_string()))?;
+            decode_response(&raw)
         }
     }
 
@@ -1265,6 +1294,80 @@ mod tests {
     }
 
     #[test]
+    fn stop_and_remove_container_treats_stop_304_as_success_and_deletes() {
+        let transport = MockTransport::new(vec![Ok(response(304, b"")), Ok(response(204, b""))]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-1-ministack"))
+            .expect("already-stopped container removal succeeds");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("POST", "/containers/ether-sandbox-sbx-1-ministack/stop"),
+                ("DELETE", "/containers/ether-sandbox-sbx-1-ministack"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stopped_container_down_and_cleanup_removal_paths_succeed() {
+        let transport = MockTransport::new(vec![
+            Ok(response(304, b"")),
+            Ok(response(204, b"")),
+            Ok(response(204, b"")),
+            Ok(response(304, b"")),
+            Ok(response(204, b"")),
+            Ok(response(204, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        // `ether down` removal of a stopped container and its network.
+        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-down-ministack"))
+            .expect("down removes stopped container");
+        run_async(runtime.remove_network("ether-net-sbx-down")).expect("down removes network");
+
+        // `ether up` failure cleanup after a container was created but never started.
+        run_async(runtime.stop_and_remove_container("ether-sandbox-sbx-cleanup-ministack"))
+            .expect("cleanup removes created container");
+        run_async(runtime.remove_network("ether-net-sbx-cleanup"))
+            .expect("cleanup removes network");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("POST", "/containers/ether-sandbox-sbx-down-ministack/stop"),
+                ("DELETE", "/containers/ether-sandbox-sbx-down-ministack"),
+                ("DELETE", "/networks/ether-net-sbx-down"),
+                (
+                    "POST",
+                    "/containers/ether-sandbox-sbx-cleanup-ministack/stop"
+                ),
+                ("DELETE", "/containers/ether-sandbox-sbx-cleanup-ministack"),
+                ("DELETE", "/networks/ether-net-sbx-cleanup"),
+            ]
+        );
+    }
+
+    #[test]
     fn ensure_network_recovers_from_already_exists_and_stop_404_is_idempotent() {
         let transport = MockTransport::new(vec![
             Ok(json_response(
@@ -1437,5 +1540,39 @@ mod tests {
                 ("DELETE", "/networks/net-2"),
             ]
         );
+    }
+
+    #[test]
+    fn container_runtime_parses_chunked_json_list_containers_response() {
+        let payload = serde_json::to_vec(&serde_json::json!([{
+            "Id": "ctr-chunked",
+            "Names": ["/ether-sandbox-sbx-chunked-ministack"],
+            "State": "running",
+            "Status": "Up 1 minute",
+        }]))
+        .expect("json payload");
+        let split = payload.len() / 2;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        raw.extend_from_slice(format!("{:x};part=one\r\n", split).as_bytes());
+        raw.extend_from_slice(&payload[..split]);
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(format!("{:x};part=two\r\n", payload.len() - split).as_bytes());
+        raw.extend_from_slice(&payload[split..]);
+        raw.extend_from_slice(b"\r\n0\r\nX-Trailer: done\r\n\r\n");
+
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(RawTransport::new(vec![raw])),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let containers = run_async(runtime.list_containers()).expect("list containers");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].id, "ctr-chunked");
+        assert_eq!(containers[0].name, "ether-sandbox-sbx-chunked-ministack");
+        assert!(containers[0].running);
     }
 }

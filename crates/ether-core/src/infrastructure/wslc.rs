@@ -132,6 +132,23 @@ impl WslcRuntime {
     }
 }
 
+fn is_missing_container_error(output: &CommandOutput) -> bool {
+    let combined = format!(
+        "{} {}",
+        output.stdout.to_ascii_lowercase(),
+        output.stderr.to_ascii_lowercase()
+    );
+    [
+        "no such container",
+        "no such object",
+        "no container with name or id",
+        "not found",
+        "does not exist",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
 fn extract_version(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -537,15 +554,16 @@ impl ContainerRuntime for WslcRuntime {
     }
 
     async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
-        self.run_checked(
-            vec![
-                "rm".to_string(),
-                "--force".to_string(),
-                name_or_id.to_string(),
-            ],
-            "wslc remove failed",
-        )?;
-        Ok(())
+        let output = self.execute(vec![
+            "rm".to_string(),
+            "--force".to_string(),
+            name_or_id.to_string(),
+        ])?;
+        if output.status_code == 0 || is_missing_container_error(&output) {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("wslc remove failed".to_string()))
+        }
     }
 
     async fn prune_by_label(&self, label_filter: &str) -> Result<PruneReport, EtherError> {
@@ -632,6 +650,40 @@ mod tests {
             outcome.warnings.last().map(String::as_str),
             Some("no supported container runtime endpoint detected")
         );
+    }
+
+    #[test]
+    fn wslc_stop_and_remove_container_tolerates_missing_container() {
+        let runner = RecordingCommandRunner::new();
+        runner.push_output(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "container sbx-missing not found".to_string(),
+        });
+        let runtime = WslcRuntime::new(Arc::new(runner.clone()));
+
+        run_async(runtime.stop_and_remove_container("sbx-missing"))
+            .expect("missing container removal succeeds");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].args,
+            vec![
+                "rm".to_string(),
+                "--force".to_string(),
+                "sbx-missing".to_string()
+            ]
+        );
+
+        let failing_runner = RecordingCommandRunner::new();
+        failing_runner.push_output(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "permission denied".to_string(),
+        });
+        let failing_runtime = WslcRuntime::new(Arc::new(failing_runner));
+        assert!(run_async(failing_runtime.stop_and_remove_container("sbx-1")).is_err());
     }
 
     #[test]

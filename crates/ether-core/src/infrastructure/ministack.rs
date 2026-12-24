@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::EtherError;
+use crate::infrastructure::socket::decode_chunked_body;
 use crate::ports::CloudProvisioner;
 
 const BACKOFF_BASE_MS: u64 = 25;
@@ -97,10 +98,32 @@ fn exchange(
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .ok_or_else(|| EtherError::Runtime("invalid ministack HTTP status line".to_string()))?;
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_string())
-        .unwrap_or_default();
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| {
+            EtherError::Runtime(
+                "invalid ministack HTTP response: missing header terminator".to_string(),
+            )
+        })?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    let raw_body = &raw[header_end + 4..];
+    let decoded_body = if chunked {
+        decode_chunked_body(raw_body).map_err(|error| {
+            EtherError::Runtime(format!("invalid ministack HTTP response: {error}"))
+        })?
+    } else {
+        raw_body.to_vec()
+    };
+    let body = String::from_utf8_lossy(&decoded_body).into_owned();
     Ok(HttpResponse { status, body })
 }
 
@@ -454,5 +477,35 @@ mod tests {
             .wait_until_ready(&format!("http://localhost:{unhealthy_port}"), 120)
             .expect_err("always unhealthy server must time out");
         assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    #[test]
+    fn exchange_decodes_chunked_responses_with_extensions_and_trailers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let request = read_http_request(&mut stream).expect("read request");
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/chunked");
+            let raw = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+                "5;foo=bar\r\n{\"sta\r\n",
+                "a\r\ntus\":\"ok\"}\r\n",
+                "0\r\nX-Stream: done\r\nX-Other: 1\r\n\r\n",
+            );
+            stream.write_all(raw.as_bytes()).expect("write response");
+            stream.flush().expect("flush response");
+        });
+
+        let endpoint = format!("http://localhost:{port}");
+        let response =
+            exchange(&endpoint, "POST", "/chunked", &[], b"{\"probe\":true}").expect("exchange");
+        server.join().expect("server thread");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"status\":\"ok\"}");
     }
 }

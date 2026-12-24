@@ -47,8 +47,86 @@ pub(crate) fn encode_request(request: &http::Request<Vec<u8>>) -> Vec<u8> {
     encoded
 }
 
+pub(crate) fn decode_chunked_body(raw_body: &[u8]) -> Result<Vec<u8>, EtherError> {
+    let mut decoded = Vec::new();
+    let mut cursor = 0usize;
+
+    loop {
+        let line_end = find_crlf(raw_body, cursor).ok_or_else(|| {
+            EtherError::Socket(
+                "malformed HTTP response: missing chunk size line terminator".to_string(),
+            )
+        })?;
+        let size_line = std::str::from_utf8(&raw_body[cursor..line_end]).map_err(|error| {
+            EtherError::Socket(format!("malformed HTTP response chunk size: {error}"))
+        })?;
+        let size_token = size_line.split(';').next().unwrap_or_default().trim();
+        if size_token.is_empty() {
+            return Err(EtherError::Socket(
+                "malformed HTTP response: empty chunk size".to_string(),
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_token, 16).map_err(|_| {
+            EtherError::Socket(format!(
+                "malformed HTTP response chunk size: {size_token:?}"
+            ))
+        })?;
+        cursor = line_end + 2;
+
+        if chunk_size == 0 {
+            loop {
+                let trailer_end = find_crlf(raw_body, cursor).ok_or_else(|| {
+                    EtherError::Socket(
+                        "malformed HTTP response: unterminated chunked trailers".to_string(),
+                    )
+                })?;
+                if trailer_end == cursor {
+                    break;
+                }
+                let trailer =
+                    std::str::from_utf8(&raw_body[cursor..trailer_end]).map_err(|error| {
+                        EtherError::Socket(format!("malformed HTTP response trailer: {error}"))
+                    })?;
+                if trailer.split_once(':').is_none() {
+                    return Err(EtherError::Socket(
+                        "malformed HTTP response trailer".to_string(),
+                    ));
+                }
+                cursor = trailer_end + 2;
+            }
+            break;
+        }
+
+        let chunk_end = cursor.checked_add(chunk_size).ok_or_else(|| {
+            EtherError::Socket("malformed HTTP response: chunk size overflow".to_string())
+        })?;
+        if chunk_end > raw_body.len() {
+            return Err(EtherError::Socket(
+                "malformed HTTP response: truncated chunked body".to_string(),
+            ));
+        }
+        decoded.extend_from_slice(&raw_body[cursor..chunk_end]);
+        if !matches!(raw_body.get(chunk_end..), Some(rest) if rest.starts_with(b"\r\n")) {
+            return Err(EtherError::Socket(
+                "malformed HTTP response: missing CRLF after chunk data".to_string(),
+            ));
+        }
+        cursor = chunk_end + 2;
+    }
+
+    Ok(decoded)
+}
+
+fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .map(|offset| start + offset)
+}
+
 pub(crate) fn decode_response(raw: &[u8]) -> Result<http::Response<Vec<u8>>, EtherError> {
-    use http::header::{HeaderName, HeaderValue, CONTENT_LENGTH};
+    use http::header::{HeaderName, HeaderValue, CONTENT_LENGTH, TRANSFER_ENCODING};
     use http::{Response, StatusCode};
 
     let header_end = raw
@@ -76,6 +154,7 @@ pub(crate) fn decode_response(raw: &[u8]) -> Result<http::Response<Vec<u8>>, Eth
 
     let mut builder = Response::builder().status(status);
     let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     for line in lines {
         let (name, value) = line
             .split_once(':')
@@ -89,6 +168,13 @@ pub(crate) fn decode_response(raw: &[u8]) -> Result<http::Response<Vec<u8>>, Eth
                     .map_err(|error| EtherError::Socket(error.to_string()))?,
             );
         }
+        if name.eq_ignore_ascii_case(TRANSFER_ENCODING.as_str())
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| EtherError::Socket(error.to_string()))?;
         let header_value = HeaderValue::from_bytes(value.as_bytes())
@@ -97,14 +183,18 @@ pub(crate) fn decode_response(raw: &[u8]) -> Result<http::Response<Vec<u8>>, Eth
     }
 
     let raw_body = &raw[header_end + 4..];
-    let body = match content_length {
-        Some(length) if raw_body.len() >= length => raw_body[..length].to_vec(),
-        Some(_) => {
-            return Err(EtherError::Socket(
-                "malformed HTTP response: truncated body".to_string(),
-            ))
+    let body = if chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        match content_length {
+            Some(length) if raw_body.len() >= length => raw_body[..length].to_vec(),
+            Some(_) => {
+                return Err(EtherError::Socket(
+                    "malformed HTTP response: truncated body".to_string(),
+                ))
+            }
+            None => raw_body.to_vec(),
         }
-        None => raw_body.to_vec(),
     };
 
     builder
@@ -269,5 +359,42 @@ mod tests {
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.body(), b"pong");
+    }
+}
+
+#[cfg(test)]
+mod response_decoding_tests {
+    use super::decode_response;
+
+    #[test]
+    fn decodes_chunked_response_with_multiple_chunks() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ntRaNsFeR-eNcOdInG: Chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        let response = decode_response(raw).expect("decode chunked response");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.body(), b"Wikipedia");
+    }
+
+    #[test]
+    fn decodes_chunked_response_with_extensions_and_trailers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=bar\r\nhello\r\n6;ext=\"quoted;value\"\r\n world\r\n0\r\nX-Trailer: yes\r\nX-Other: 1\r\n\r\n";
+        let response = decode_response(raw).expect("decode chunked response");
+        assert_eq!(response.body(), b"hello world");
+    }
+
+    #[test]
+    fn rejects_malformed_chunked_framing() {
+        let invalid_size =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nbad\r\n0\r\n\r\n";
+        let error = decode_response(invalid_size).expect_err("invalid chunk size must fail");
+        assert!(error.to_string().contains("chunk size"), "{error}");
+
+        let truncated = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        let error = decode_response(truncated).expect_err("truncated chunk must fail");
+        assert!(error.to_string().contains("truncated"), "{error}");
+
+        let missing_crlf =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n";
+        let error = decode_response(missing_crlf).expect_err("missing CRLF must fail");
+        assert!(error.to_string().contains("CRLF"), "{error}");
     }
 }

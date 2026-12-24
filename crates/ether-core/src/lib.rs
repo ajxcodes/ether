@@ -11,13 +11,16 @@ pub use application::{
 };
 pub use contract::{EtherCliError, EtherCliResponse, SandboxEnvBindings};
 pub use domain::{
-    format_iso8601_utc, managed_labels, ministack_container_name, ministack_endpoint_url,
-    sandbox_id_from_container_name, sandbox_network_name, CloudConfig, ContainerInstance,
-    ContainerSpec, ContainerStatus, EtherError, EtherManifest, ImageInfo, LifecycleEvent,
-    LifecycleEventKind, Manifest, MiniStackConfig, NetworkId, PortBinding, PostgresConfig,
-    PruneReport, RedisConfig, RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus,
-    SandboxConfig, SandboxId, SandboxRecord, SandboxState, SandboxStatusReport, ServicesConfig,
-    SinkConfig, VolumeMount, LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, MANAGED_LABEL,
+    format_iso8601_utc, is_sandbox_container_name, managed_labels, ministack_container_name,
+    ministack_endpoint_url, sandbox_id_from_container_name, sandbox_label_filter,
+    sandbox_network_name, CloudConfig, ContainerInstance, ContainerSpec, ContainerStatus,
+    EtherError, EtherManifest, ImageInfo, LifecycleEvent, LifecycleEventKind, Manifest,
+    MiniStackConfig, NetworkId, PortBinding, PostgresConfig, PruneReport, RedisConfig,
+    RuntimeCapabilities, RuntimeHealthReport, RuntimeStatus, SandboxConfig, SandboxId,
+    SandboxRecord, SandboxState, SandboxStatusReport, ServicesConfig, SinkConfig, VolumeMount,
+    LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, LEGACY_CONTAINER_PREFIX, MANAGED_LABEL,
+    MANAGED_LABEL_VALUE, MINISTACK_CONTAINER_PORT, MINISTACK_CONTAINER_SUFFIX, ROLE_MINISTACK,
+    ROLE_NETWORK, SANDBOX_CONTAINER_PREFIX,
 };
 pub use features::{build_edition, BuildEdition};
 #[cfg(unix)]

@@ -4,10 +4,9 @@ use crate::domain::{
     format_iso8601_utc, managed_labels, ministack_container_name, ministack_endpoint_url,
     sandbox_network_name, ContainerSpec, EtherError, EtherManifest, LifecycleEvent,
     LifecycleEventKind, PortBinding, SandboxId, SandboxRecord, SandboxState,
+    MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
-
-const MINISTACK_CONTAINER_PORT: u16 = 4566;
 
 pub struct UpUseCase<'a> {
     runtime: &'a dyn ContainerRuntime,
@@ -68,7 +67,7 @@ impl<'a> UpUseCase<'a> {
             None,
         )?;
 
-        let network_labels = managed_labels(&id, "network");
+        let network_labels = managed_labels(&id, ROLE_NETWORK);
         let network_id = match self
             .runtime
             .ensure_network(&network_name, &network_labels)
@@ -81,7 +80,7 @@ impl<'a> UpUseCase<'a> {
         let spec = match ContainerSpec::new(
             container_name.clone(),
             image.to_string(),
-            managed_labels(&id, "ministack"),
+            managed_labels(&id, ROLE_MINISTACK),
             BTreeMap::new(),
             Vec::new(),
             Some(network_name.clone()),
@@ -243,7 +242,10 @@ mod tests {
         CallLog, FixedClock, RecordingCloudProvisioner, RecordingEventSink, RecordingRepository,
         RecordingRuntime,
     };
-    use crate::domain::{CloudConfig, MiniStackConfig, SandboxConfig, ServicesConfig};
+    use crate::domain::{
+        CloudConfig, MiniStackConfig, SandboxConfig, ServicesConfig, LABEL_MANAGED_KEY,
+        LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, MANAGED_LABEL_VALUE,
+    };
 
     fn test_manifest(init_buckets: Vec<String>, init_tables: Vec<String>) -> EtherManifest {
         EtherManifest::new(
@@ -252,7 +254,7 @@ mod tests {
                 MiniStackConfig::new(
                     true,
                     "ministackorg/ministack:latest",
-                    4566,
+                    i64::from(MINISTACK_CONTAINER_PORT),
                     vec!["s3".to_string(), "dynamodb".to_string()],
                     init_buckets,
                     init_tables,
@@ -283,6 +285,10 @@ mod tests {
             vec!["sbx-bucket".to_string()],
             vec!["sbx-table".to_string()],
         );
+        let id = SandboxId::new("sbx-1").expect("sandbox id");
+        let container_name = ministack_container_name(&id);
+        let network_name = sandbox_network_name(&id);
+        let endpoint = ministack_endpoint_url(MINISTACK_CONTAINER_PORT);
 
         let record = run_async(
             UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
@@ -296,11 +302,11 @@ mod tests {
                 "events.emit:SANDBOX_INITIALIZED".to_string(),
                 "runtime.ensure_image:ministackorg/ministack:latest".to_string(),
                 "events.emit:IMAGE_VERIFIED".to_string(),
-                "runtime.ensure_network:ether-net-sbx-1".to_string(),
-                "runtime.start_container:ether-sandbox-sbx-1-ministack".to_string(),
+                format!("runtime.ensure_network:{network_name}"),
+                format!("runtime.start_container:{container_name}"),
                 "events.emit:CONTAINER_STARTED".to_string(),
                 "repo.save".to_string(),
-                "cloud.wait_until_ready:http://localhost:4566".to_string(),
+                format!("cloud.wait_until_ready:{endpoint}"),
                 "events.emit:HEALTHCHECK_PASSED".to_string(),
                 "cloud.ensure_bucket:sbx-bucket".to_string(),
                 "cloud.ensure_table:sbx-table".to_string(),
@@ -310,33 +316,36 @@ mod tests {
         );
 
         let spec = runtime.captured_spec().expect("captured container spec");
-        assert_eq!(spec.network.as_deref(), Some("ether-net-sbx-1"));
-        assert_eq!(spec.ports, vec![PortBinding::new(4566, 4566)]);
+        assert_eq!(spec.network.as_deref(), Some(network_name.as_str()));
         assert_eq!(
-            spec.labels.get("ether.managed").map(String::as_str),
-            Some("true")
+            spec.ports,
+            vec![PortBinding::new(
+                MINISTACK_CONTAINER_PORT,
+                MINISTACK_CONTAINER_PORT
+            )]
         );
         assert_eq!(
-            spec.labels.get("ether.sandbox").map(String::as_str),
-            Some("sbx-1")
+            spec.labels.get(LABEL_MANAGED_KEY).map(String::as_str),
+            Some(MANAGED_LABEL_VALUE)
         );
         assert_eq!(
-            spec.labels.get("ether.role").map(String::as_str),
-            Some("ministack")
+            spec.labels.get(LABEL_SANDBOX_KEY).map(String::as_str),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            spec.labels.get(LABEL_ROLE_KEY).map(String::as_str),
+            Some(ROLE_MINISTACK)
         );
         let network_labels = runtime
             .captured_network_labels()
             .expect("captured network labels");
         assert_eq!(
-            network_labels.get("ether.role").map(String::as_str),
-            Some("network")
+            network_labels.get(LABEL_ROLE_KEY).map(String::as_str),
+            Some(ROLE_NETWORK)
         );
 
         assert_eq!(record.state, SandboxState::Running);
-        assert_eq!(
-            record.endpoint_url.as_deref(),
-            Some("http://localhost:4566")
-        );
+        assert_eq!(record.endpoint_url.as_deref(), Some(endpoint.as_str()));
         assert_eq!(record.seeded_buckets, vec!["sbx-bucket".to_string()]);
         assert_eq!(record.seeded_tables, vec!["sbx-table".to_string()]);
     }
@@ -350,6 +359,9 @@ mod tests {
         let clock = FixedClock::new(1_700_000_000_123);
         let cloud = RecordingCloudProvisioner::new(calls.clone()).with_failing_bucket("sbx-bucket");
         let manifest = test_manifest(vec!["sbx-bucket".to_string()], Vec::new());
+        let id = SandboxId::new("sbx-1").expect("sandbox id");
+        let container_name = ministack_container_name(&id);
+        let network_name = sandbox_network_name(&id);
 
         let result = run_async(
             UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
@@ -376,14 +388,13 @@ mod tests {
         assert!(
             recorded_calls
                 .iter()
-                .any(|call| call
-                    == "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack"),
+                .any(|call| call == &format!("runtime.stop_and_remove_container:{container_name}")),
             "{recorded_calls:?}"
         );
         assert!(
             recorded_calls
                 .iter()
-                .any(|call| call == "runtime.remove_network:ether-net-sbx-1"),
+                .any(|call| call == &format!("runtime.remove_network:{network_name}")),
             "{recorded_calls:?}"
         );
     }

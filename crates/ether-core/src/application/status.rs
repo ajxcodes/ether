@@ -1,10 +1,8 @@
 use crate::domain::{
     ministack_container_name, ministack_endpoint_url, EtherError, PortBinding, SandboxId,
-    SandboxRecord, SandboxState, SandboxStatusReport,
+    SandboxRecord, SandboxState, SandboxStatusReport, MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, SandboxStateRepository};
-
-const MINISTACK_CONTAINER_PORT: u16 = 4566;
 
 pub struct StatusUseCase<'a> {
     runtime: Option<&'a dyn ContainerRuntime>,
@@ -166,14 +164,20 @@ mod tests {
     fn running_record(id: &str, started_secs: u64) -> SandboxRecord {
         let sandbox_id = SandboxId::new(id).expect("valid sandbox id");
         SandboxRecord::new(sandbox_id, SandboxState::Running)
-            .with_endpoint("http://localhost:4566", 4566)
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
             .with_timestamps(Some(started_secs), Some(started_secs))
     }
 
     fn running_status(name: &str) -> ContainerStatus {
         ContainerStatus::new("ctr-123", name, true, "running", Some(0)).with_details(
             Some("2026-12-24T00:00:00Z".to_string()),
-            vec![PortBinding::new(4566, 4566)],
+            vec![PortBinding::new(
+                MINISTACK_CONTAINER_PORT,
+                MINISTACK_CONTAINER_PORT,
+            )],
         )
     }
 
@@ -181,10 +185,11 @@ mod tests {
     fn status_reports_running_with_health_uptime_and_ports() {
         let calls = CallLog::new();
         let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let container_name = ministack_container_name(&id);
         let mut repository = RecordingRepository::new(calls.clone())
             .with_records(vec![running_record("sbx-1", 1000)]);
         let runtime = RecordingRuntime::new(calls.clone())
-            .with_inspect(Some(running_status("ether-sandbox-sbx-1-ministack")));
+            .with_inspect(Some(running_status(&container_name)));
         let cloud = RecordingCloudProvisioner::new(calls.clone());
         let clock = FixedClock::new(1_120_000);
 
@@ -198,17 +203,24 @@ mod tests {
         assert_eq!(report.state, SandboxState::Running);
         assert_eq!(report.health, "ok");
         assert_eq!(report.uptime_seconds, Some(120));
-        assert_eq!(report.ports, vec![PortBinding::new(4566, 4566)]);
+        assert_eq!(
+            report.ports,
+            vec![PortBinding::new(
+                MINISTACK_CONTAINER_PORT,
+                MINISTACK_CONTAINER_PORT
+            )]
+        );
     }
 
     #[test]
     fn status_reports_degraded_when_container_running_but_health_fails() {
         let calls = CallLog::new();
         let id = SandboxId::new("sbx-1").expect("valid sandbox id");
+        let container_name = ministack_container_name(&id);
         let mut repository = RecordingRepository::new(calls.clone())
             .with_records(vec![running_record("sbx-1", 1000)]);
         let runtime = RecordingRuntime::new(calls.clone())
-            .with_inspect(Some(running_status("ether-sandbox-sbx-1-ministack")));
+            .with_inspect(Some(running_status(&container_name)));
         let cloud = RecordingCloudProvisioner::new(calls.clone()).with_healthy(false);
         let clock = FixedClock::new(1_120_000);
 
