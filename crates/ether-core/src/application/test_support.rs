@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
@@ -5,7 +7,7 @@ use crate::domain::{
     LifecycleEventKind, Manifest, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
     RuntimeStatus, SandboxId, SandboxRecord, SandboxState,
 };
-use crate::ports::{ContainerRuntime, EventSink, SandboxStateRepository};
+use crate::ports::{ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles};
 
 #[derive(Debug, Clone, Default)]
 pub struct CallLog {
@@ -206,6 +208,36 @@ impl EventSink for RecordingEventSink {
             format!("events.emit:{}", event.kind.as_str())
         };
         self.calls.push(call);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryWorkspaceFiles {
+    files: BTreeMap<PathBuf, String>,
+}
+
+impl InMemoryWorkspaceFiles {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_text(&mut self, path: PathBuf, contents: &str) {
+        self.files.insert(path, contents.to_string());
+    }
+
+    pub fn text(&self, path: &Path) -> Option<String> {
+        self.files.get(path).cloned()
+    }
+}
+
+impl WorkspaceFiles for InMemoryWorkspaceFiles {
+    fn read_file(&self, path: &Path) -> Result<Option<String>, EtherError> {
+        Ok(self.files.get(path).cloned())
+    }
+
+    fn write_file(&mut self, path: &Path, content: &str) -> Result<(), EtherError> {
+        self.files.insert(path.to_path_buf(), content.to_string());
         Ok(())
     }
 }

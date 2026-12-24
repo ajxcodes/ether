@@ -20,4 +20,6 @@ pub enum EtherError {
     Socket(String),
     #[error("not implemented: {0}")]
     NotImplemented(String),
+    #[error("workspace error: {0}")]
+    Workspace(String),
 }
