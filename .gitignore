@@ -8,8 +8,12 @@
 .agyloop/logs/
 .agyloop/critique-update-cache.json
 .agyloop/phases/
+.agyloop/ledger/
 .agyloop/*.bak
 .worktrees/
+
+# codeloop local plan artifacts
+artifacts/plans/
 
 # Rust build artifacts and editor backups
 /target/
