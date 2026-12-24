@@ -7,7 +7,7 @@ mod up;
 #[cfg(test)]
 pub mod test_support;
 
-pub use doctor::{DoctorReport, DoctorUseCase};
+pub use doctor::{DoctorDiagnosis, DoctorReport, DoctorUseCase};
 pub use down::DownUseCase;
 pub use prune::PruneUseCase;
 pub use status::StatusUseCase;

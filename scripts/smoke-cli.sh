@@ -28,9 +28,27 @@ for token in --json --worktree doctor up down status prune; do
   grep -q -- "$token" <<<"$help_output"
 done
 
-expected_doctor="{\"schema_version\":1,\"command\":\"doctor\",\"worktree\":null,\"edition\":\"${expected_edition}\",\"status\":\"stub\"}"
-test "$("$binary" --json doctor)" = "$expected_doctor"
-test "$("$binary" --json doctor)" = "$("$binary" --json doctor)"
+doctor_json="$("$binary" --json doctor)"
+test "$doctor_json" = "$("$binary" --json doctor)"
+python3 - "$doctor_json" "$expected_edition" <<'PY'
+import json
+import sys
+
+report = json.loads(sys.argv[1])
+expected_edition = sys.argv[2]
+assert report["schema_version"] == 1
+assert report["command"] == "doctor"
+assert report["edition"] == expected_edition
+assert report["status"] in {"ok", "degraded", "unavailable"}
+assert isinstance(report["engine"], str) and report["engine"]
+assert isinstance(report["arch"], str) and report["arch"]
+assert isinstance(report["os"], str) and report["os"]
+assert report["version"] is None or isinstance(report["version"], str)
+assert report["socket_path"] is None or isinstance(report["socket_path"], str)
+assert isinstance(report["rootless"], bool)
+assert isinstance(report["warnings"], list)
+print("doctor schema check passed")
+PY
 
 if [ "$feature" = "pro" ]; then
   expected_status='{"schema_version":1,"command":"status","worktree":"wt-smoke","edition":"pro","status":"stub"}'

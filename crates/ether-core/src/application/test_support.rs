@@ -1,15 +1,15 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::domain::{
-    EtherError, LifecycleEvent, LifecycleEventKind, Manifest, PruneReport, RuntimeCapabilities,
-    SandboxId, SandboxRecord, SandboxState,
+    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, LifecycleEvent,
+    LifecycleEventKind, Manifest, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    RuntimeStatus, SandboxId, SandboxRecord, SandboxState,
 };
 use crate::ports::{ContainerRuntime, EventSink, SandboxStateRepository};
 
 #[derive(Debug, Clone, Default)]
 pub struct CallLog {
-    calls: Rc<RefCell<Vec<String>>>,
+    calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl CallLog {
@@ -18,11 +18,14 @@ impl CallLog {
     }
 
     pub fn push(&self, call: impl Into<String>) {
-        self.calls.borrow_mut().push(call.into());
+        self.calls
+            .lock()
+            .expect("call log mutex poisoned")
+            .push(call.into());
     }
 
     pub fn snapshot(&self) -> Vec<String> {
-        self.calls.borrow().clone()
+        self.calls.lock().expect("call log mutex poisoned").clone()
     }
 }
 
@@ -32,11 +35,23 @@ pub struct RecordingRuntime {
     up_record: SandboxRecord,
     down_record: SandboxRecord,
     prune_report: PruneReport,
+    health: RuntimeHealthReport,
 }
 
 impl RecordingRuntime {
     pub fn new(calls: CallLog) -> Self {
         let id = SandboxId::new("sbx-1").expect("valid default sandbox id");
+        let health = RuntimeHealthReport::new(
+            RuntimeStatus::Ok,
+            "fake-runtime",
+            Some("1.2.3".to_string()),
+            Some("/tmp/fake-runtime.sock".to_string()),
+            true,
+            "x86_64",
+            "linux",
+            Vec::new(),
+        )
+        .expect("valid default runtime health");
         Self {
             calls,
             capabilities: RuntimeCapabilities::new("fake-runtime", Some("1.2.3".to_string()), true)
@@ -44,10 +59,12 @@ impl RecordingRuntime {
             up_record: SandboxRecord::new(id.clone(), SandboxState::Running),
             down_record: SandboxRecord::new(id.clone(), SandboxState::Stopped),
             prune_report: PruneReport::new(vec![id]),
+            health,
         }
     }
 }
 
+#[async_trait::async_trait]
 impl ContainerRuntime for RecordingRuntime {
     fn capabilities(&self) -> Result<RuntimeCapabilities, EtherError> {
         Ok(self.capabilities.clone())
@@ -73,6 +90,58 @@ impl ContainerRuntime for RecordingRuntime {
 
     fn prune(&mut self) -> Result<PruneReport, EtherError> {
         self.calls.push("runtime.prune");
+        Ok(self.prune_report.clone())
+    }
+
+    async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError> {
+        self.calls.push("runtime.probe_health");
+        Ok(self.health.clone())
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
+        self.calls.push("runtime.ensure_image");
+        Ok(ImageInfo::new(image, Some("fake-image-id".to_string())))
+    }
+
+    async fn ensure_network(
+        &self,
+        _name: &str,
+        _labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<NetworkId, EtherError> {
+        self.calls.push("runtime.ensure_network");
+        NetworkId::new("fake-network-id")
+    }
+
+    async fn start_container(&self, spec: &ContainerSpec) -> Result<ContainerInstance, EtherError> {
+        self.calls.push("runtime.start_container");
+        Ok(ContainerInstance::new(
+            "fake-container-id",
+            spec.name.clone(),
+            spec.image.clone(),
+        ))
+    }
+
+    async fn inspect_container(
+        &self,
+        name_or_id: &str,
+    ) -> Result<Option<ContainerStatus>, EtherError> {
+        self.calls.push("runtime.inspect_container");
+        Ok(Some(ContainerStatus::new(
+            "fake-container-id",
+            name_or_id,
+            true,
+            "running",
+            None,
+        )))
+    }
+
+    async fn stop_and_remove_container(&self, _name_or_id: &str) -> Result<(), EtherError> {
+        self.calls.push("runtime.stop_and_remove_container");
+        Ok(())
+    }
+
+    async fn prune_by_label(&self, _label_filter: &str) -> Result<PruneReport, EtherError> {
+        self.calls.push("runtime.prune_by_label");
         Ok(self.prune_report.clone())
     }
 }
