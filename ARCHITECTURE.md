@@ -66,19 +66,25 @@ Feature flags and build constraints:
    `ensure_network`, `start_container`, `CloudProvisioner::wait_until_ready`,
    bucket/table seeding, optional RDS provisioning (`ensure_db_instance`,
    `wait_until_db_available`, endpoint resolution, `execute_db_sql` seed
-   statements), `SandboxStateRepository::save`, and `EventSink::emit`.
-4. `DownUseCase` deletes any RDS instance through `DeleteDBInstance`, verifies
-   nested RDS containers are gone, stops/removes the container and network,
-   marks the checkpoint database `deleted`, saves a `STOPPED` checkpoint, and
-   emits `SANDBOX_STOPPED`.
+   statements), optional ElastiCache provisioning (`ensure_cache_instance`,
+   `wait_until_cache_available`, nested published-port discovery, endpoint
+   resolution), `SandboxStateRepository::save`, and `EventSink::emit`.
+4. `DownUseCase` deletes any RDS instance through `DeleteDBInstance` and any
+   cache instances through `DeleteCacheCluster` or `DeleteReplicationGroup`,
+   verifies nested RDS and `ministack-elasticache` containers are gone,
+   stops/removes the container and network, marks checkpoint database/cache
+   records `deleted`, saves a `STOPPED` checkpoint, and emits
+   `SANDBOX_STOPPED`.
 5. `StatusUseCase` inspects the container, probes endpoint health, reconciles
-   the checkpoint, describes the optional RDS instance (`available`, `missing`,
-   `unknown`, or `deleted`) without failing status on describe errors, and
-   emits no events.
-6. `PruneUseCase` deletes pending RDS instances via `DeleteDBInstance`, removes
-   managed/orphaned containers, nested RDS containers, networks, and
-   checkpoints, reports `removed_rds_instances`, keeps the append-only event
-   file, and emits `SANDBOX_PRUNED` per successful sandbox.
+   the checkpoint, describes the optional RDS instance and optional Redis and
+   Memcached cache records (`available`, `missing`, `unknown`, or `deleted`)
+   without failing status on describe errors, and emits no events.
+6. `PruneUseCase` deletes pending RDS instances via `DeleteDBInstance` and
+   pending cache clusters/replication groups before runtime pruning, removes
+   managed/orphaned containers, nested RDS and ElastiCache containers,
+   networks, and checkpoints, reports `removed_rds_instances` and
+   `removed_cache_instances`, keeps the append-only event file, and emits
+   `SANDBOX_PRUNED` per successful sandbox.
 
 Event sink: `JsonlSandboxEventSink` appends one compact JSON object per line to
 `.ether/sandboxes/<sandbox-id>.events.jsonl` with key order `schema_version`,
@@ -112,6 +118,67 @@ and events and never written to checkpoints. Provisioning or seed failures
 emit `SANDBOX_ERROR` with redacted detail, best-effort delete the RDS instance,
 clean up the sandbox container/network, and persist a `FAILED` checkpoint.
 
+## ElastiCache Redis/Valkey and Memcached Provisioning
+
+`[services.redis]` and `[services.memcached]` are validated in the pure domain
+(`CacheEngine`, `RedisConfig`, `MemcachedConfig`, `CacheProvisionRequest`,
+`CacheInstanceRecord`, `CacheEndpoint`, `CacheStatusReport`) with no I/O or
+serialization dependencies. Redis and Valkey support `engine` (`redis` default
+or `valkey`), `engine_version` (`7.0.12` or `8.0`), `node_type`
+(`cache.t3.micro` default), `port` (`6379` default), `auth_token`,
+`transit_encryption_enabled`, `cluster_mode`, `num_node_groups` (`3..=500`,
+default `3` only in cluster mode), and `replicas_per_node_group` (`0..=5`,
+default `0` only in cluster mode). Memcached supports `engine_version`
+(`1.6.17`), `node_type`, `port` (`11211`), `num_cache_nodes` (`1..=40`,
+default `1`), and `instance_identifier`. Identifier overrides match
+`^[a-z][a-z0-9-]{0,62}$`; defaults are `ether-<normalized-sandbox>-redis` and
+`ether-<normalized-sandbox>-memcached` with deterministic FNV-1a suffixes when
+longer than 63 characters. Both services require
+`[cloud.ministack].nested_containers = true` and add `elasticache` to the
+MiniStack `SERVICES` environment.
+
+`HttpMinistackClient` (ElastiCache Query API `Version=2015-02-02`, form-encoded
+POST to `/`) issues `CreateCacheCluster`, `DescribeCacheClusters`, and
+`DeleteCacheCluster` for standalone Redis/Valkey and Memcached, and
+`CreateReplicationGroup`, `DescribeReplicationGroups`, and
+`DeleteReplicationGroup` when `cluster_mode = true`. Provisioning is idempotent:
+describe runs first and `CacheClusterAlreadyExists` or
+`ReplicationGroupAlreadyExists` falls back to describe; `wait_until_cache_available`
+polls with bounded backoff until status `available` and required endpoints are
+present. `ELASTICACHE_BASE_PORT` is always forwarded; `ELASTICACHE_CLUSTER_MODE_REAL=1`
+is forwarded when `[cloud.ministack].elasticache_cluster_mode_real = true` or
+`[services.redis].cluster_mode = true`, and `DOCKER_NETWORK=ether-net-<sandbox>`
+is present whenever nested support is active. Endpoint resolution prefers
+discovered nested-container published ports, maps standalone engine ports to
+`ELASTICACHE_BASE_PORT` (Redis slot 0, Memcached next slot) on `127.0.0.1`,
+and preserves MiniStack-reported node addresses for cluster mode with
+`cluster_endpoints` and a configuration endpoint primary. Cluster mode requires
+nested container support; unsupported nested fallback with enabled cache
+services returns a clear `runtime` error naming `DOCKER_NETWORK` and cluster
+mode instead of provisioning unreachable metadata.
+
+Bindings and JSON: `RedisEnvBindings` emits `REDIS_URL`, `REDIS_HOST`,
+`REDIS_PORT`, optional `REDIS_PASSWORD`, and optional `REDIS_TLS` (`rediss`
+scheme when TLS is enabled); `MemcachedEnvBindings` emits
+`MEMCACHED_SERVERS`, `MEMCACHED_HOST`, and `MEMCACHED_PORT`. `up --json` appends
+`services.redis` (`engine`, `engine_version`, `node_type`,
+`instance_identifier`, `host`, `port`, `cluster_mode`, `cluster_endpoints`,
+`num_node_groups`, `replicas_per_node_group`, `auth_token_enabled`, optional
+`auth_token`, `local_dummy_credentials`, `transit_encryption_enabled`, `status`,
+`available`) and `services.memcached` (`engine`, `engine_version`, `node_type`,
+`instance_identifier`, `host`, `port`, `num_cache_nodes`, `endpoints`, `status`,
+`available`); `status --json` adds `redis` and `memcached` status objects;
+`down --json` adds `redis_instance` and `memcached_instance`; `prune --json`
+adds `removed_cache_instances`. Local TLS dummy credentials (`ether-local`) are
+emitted verbatim; custom `auth_token` values are `<redacted>` in JSON, use the
+percent-encoded `%3Credacted%3E` segment in `REDIS_URL`, are redacted from raw
+and form-encoded error/event detail, and are never persisted in checkpoints
+(which store only `auth_token_enabled`). Failed provisioning emits one
+redacted `SANDBOX_ERROR`, best-effort deletes cache instances and nested
+containers, removes the network, persists `FAILED` cache status, and never
+emits `SEED_COMPLETED`; `down` and `prune` cleanup failures keep retryable
+checkpoints and skip `SANDBOX_STOPPED`/`SANDBOX_PRUNED`.
+
 ## JSON Contract Ownership
 
 `ether-core::contract` owns the serialized envelope type `EtherCliResponse`
@@ -143,7 +210,8 @@ Use the same feature switch (`features = ["pro"]`) for pro builds. Public API
 entry points include `EtherManifest`, `FileManifestLoader`,
 `diagnose_runtime`, `detect_container_runtime`, `DoctorUseCase`, `UpUseCase`,
 `DownUseCase`, `StatusUseCase`, `PruneUseCase`, `EtherCliResponse`,
-`SandboxEnvBindings`, `DatabaseEnvBindings`, `FileSandboxStateRepository`,
+`SandboxEnvBindings`, `DatabaseEnvBindings`, `RedisEnvBindings`,
+`MemcachedEnvBindings`, `FileSandboxStateRepository`,
 `JsonlSandboxEventSink`, `HttpMinistackClient`, and `SystemClock`.
 
 Example async wiring in a Tauri command or backend task:

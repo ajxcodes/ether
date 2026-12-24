@@ -1,3 +1,4 @@
+mod cache;
 mod database;
 mod edition;
 mod error;
@@ -7,6 +8,11 @@ mod runtime;
 mod sandbox;
 mod time;
 
+pub use cache::{
+    memcached_instance_identifier, redis_instance_identifier, CacheEndpoint, CacheEngine,
+    CacheInstance, CacheInstanceRecord, CacheProvisionRequest, CacheStatusReport,
+    ResolvedCacheEndpoints, MEMCACHED_INSTANCE_IDENTIFIER_FIELD, REDIS_INSTANCE_IDENTIFIER_FIELD,
+};
 pub use database::{
     rds_instance_identifier, DatabaseEngine, ExecuteSqlRequest, RdsInstance, RdsInstanceRecord,
     RdsProvisionRequest,
@@ -15,14 +21,18 @@ pub use edition::{build_edition, BuildEdition};
 pub use error::EtherError;
 pub use event::{LifecycleEvent, LifecycleEventKind};
 pub use manifest::{
-    CloudConfig, EtherManifest, LambdaExecutor, Manifest, MiniStackConfig, NestedContainerConfig,
-    PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
-    DEFAULT_DATABASE_ALLOCATED_STORAGE, DEFAULT_DATABASE_ENGINE, DEFAULT_DATABASE_INSTANCE_CLASS,
-    DEFAULT_DATABASE_NAME, DEFAULT_DATABASE_PASSWORD, DEFAULT_DATABASE_USER,
-    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_FULL_IMAGE,
-    DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES,
-    DEFAULT_MYSQL_DATABASE_PORT, DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_POSTGRES_DATABASE_PORT,
-    DEFAULT_RDS_BASE_PORT, DEFAULT_SANDBOX_NAME, DEFAULT_STARTUP_TIMEOUT_MS,
+    CloudConfig, EtherManifest, LambdaExecutor, Manifest, MemcachedConfig, MiniStackConfig,
+    NestedContainerConfig, PostgresConfig, RedisConfig, SandboxConfig, ServicesConfig, SinkConfig,
+    DEFAULT_CACHE_AUTH_TOKEN, DEFAULT_CACHE_NODE_TYPE, DEFAULT_DATABASE_ALLOCATED_STORAGE,
+    DEFAULT_DATABASE_ENGINE, DEFAULT_DATABASE_INSTANCE_CLASS, DEFAULT_DATABASE_NAME,
+    DEFAULT_DATABASE_PASSWORD, DEFAULT_DATABASE_USER, DEFAULT_ELASTICACHE_BASE_PORT,
+    DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MEMCACHED_ENGINE_VERSION, DEFAULT_MEMCACHED_NUM_CACHE_NODES,
+    DEFAULT_MEMCACHED_PORT, DEFAULT_MINISTACK_FULL_IMAGE, DEFAULT_MINISTACK_IMAGE,
+    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_MYSQL_DATABASE_PORT,
+    DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_POSTGRES_DATABASE_PORT, DEFAULT_RDS_BASE_PORT,
+    DEFAULT_REDIS_ENGINE, DEFAULT_REDIS_ENGINE_VERSION, DEFAULT_REDIS_NUM_NODE_GROUPS,
+    DEFAULT_REDIS_PORT, DEFAULT_SANDBOX_NAME, DEFAULT_STARTUP_TIMEOUT_MS,
+    DEFAULT_VALKEY_ENGINE_VERSION,
 };
 pub use runtime::{
     ContainerInstance, ContainerSpec, ContainerStatus, ImageInfo, NestedContainerSupport,

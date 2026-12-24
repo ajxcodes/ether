@@ -2,7 +2,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ministack_endpoint_url, DatabaseEngine, EtherError, SandboxId};
+use crate::domain::{
+    ministack_endpoint_url, CacheEndpoint, CacheEngine, DatabaseEngine, EtherError, SandboxId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EtherCliResponse<T> {
@@ -242,6 +244,151 @@ impl DatabaseEnvBindings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedisEnvBindings {
+    pub redis_url: String,
+    pub host: String,
+    pub port: u16,
+    pub password: Option<String>,
+    pub tls: bool,
+    pub engine: CacheEngine,
+    pub local_dummy_credentials: bool,
+}
+
+impl RedisEnvBindings {
+    pub fn new(
+        engine: CacheEngine,
+        host: impl Into<String>,
+        port: u16,
+        auth_token: Option<&str>,
+        local_dummy_credentials: bool,
+        tls: bool,
+    ) -> Result<Self, EtherError> {
+        if !engine.is_redis_like() {
+            return Err(EtherError::InvalidManifest(format!(
+                "redis bindings require redis or valkey engine (got {})",
+                engine.as_str()
+            )));
+        }
+        let host = host.into().trim().to_string();
+        if host.is_empty() {
+            return Err(EtherError::InvalidManifest(
+                "redis host must not be empty".to_string(),
+            ));
+        }
+        if port == 0 {
+            return Err(EtherError::InvalidManifest(
+                "redis port must be in range 1..=65535 (got 0)".to_string(),
+            ));
+        }
+        let password = match auth_token {
+            Some(raw) => {
+                let token = raw.trim();
+                if token.is_empty() {
+                    return Err(EtherError::InvalidManifest(
+                        "redis auth token must not be empty when provided".to_string(),
+                    ));
+                }
+                if local_dummy_credentials {
+                    Some(token.to_string())
+                } else {
+                    Some("<redacted>".to_string())
+                }
+            }
+            None => None,
+        };
+        let password_segment = password
+            .as_deref()
+            .map(|value| format!(":{}@", percent_encode(value)))
+            .unwrap_or_default();
+        let redis_url = format!(
+            "{}://{}{}:{}/0",
+            engine.url_scheme(tls),
+            password_segment,
+            host,
+            port
+        );
+        Ok(Self {
+            redis_url,
+            host,
+            port,
+            password,
+            tls,
+            engine,
+            local_dummy_credentials,
+        })
+    }
+
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![
+            ("REDIS_URL", self.redis_url.clone()),
+            ("REDIS_HOST", self.host.clone()),
+            ("REDIS_PORT", self.port.to_string()),
+        ];
+        if let Some(password) = &self.password {
+            pairs.push(("REDIS_PASSWORD", password.clone()));
+        }
+        if self.tls {
+            pairs.push(("REDIS_TLS", "true".to_string()));
+        }
+        pairs
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemcachedEnvBindings {
+    pub servers: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl MemcachedEnvBindings {
+    pub fn new_from_endpoints(endpoints: &[CacheEndpoint]) -> Result<Self, EtherError> {
+        if endpoints.is_empty() {
+            return Err(EtherError::InvalidManifest(
+                "memcached bindings require at least one endpoint".to_string(),
+            ));
+        }
+        let mut unique: Vec<CacheEndpoint> = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let host = endpoint.host.trim().to_string();
+            if host.is_empty() {
+                return Err(EtherError::InvalidManifest(
+                    "memcached endpoint host must not be empty".to_string(),
+                ));
+            }
+            if endpoint.port == 0 {
+                return Err(EtherError::InvalidManifest(
+                    "memcached endpoint port must be in range 1..=65535 (got 0)".to_string(),
+                ));
+            }
+            let normalized = CacheEndpoint::new(host, endpoint.port);
+            if !unique.contains(&normalized) {
+                unique.push(normalized);
+            }
+        }
+        let first = unique.first().expect("non-empty endpoints");
+        let servers = unique
+            .iter()
+            .map(CacheEndpoint::authority)
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(Self {
+            servers,
+            host: first.host.clone(),
+            port: first.port,
+        })
+    }
+
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("MEMCACHED_SERVERS", self.servers.clone()),
+            ("MEMCACHED_HOST", self.host.clone()),
+            ("MEMCACHED_PORT", self.port.to_string()),
+        ]
+    }
+}
+
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.as_bytes() {
@@ -435,6 +582,122 @@ mod tests {
             "ether",
             "ether-local",
             true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cache_env_bindings_order_redaction_and_urls() {
+        let no_auth =
+            RedisEnvBindings::new(CacheEngine::Redis, "127.0.0.1", 16379, None, true, false)
+                .expect("no-auth redis bindings");
+        let pairs = no_auth.env_pairs();
+        assert_eq!(
+            pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec!["REDIS_URL", "REDIS_HOST", "REDIS_PORT"]
+        );
+        assert_eq!(pairs[0].1, "redis://127.0.0.1:16379/0");
+        assert_eq!(pairs[1].1, "127.0.0.1");
+        assert_eq!(pairs[2].1, "16379");
+
+        let tls_dummy = RedisEnvBindings::new(
+            CacheEngine::Redis,
+            "127.0.0.1",
+            16379,
+            Some("ether-local"),
+            true,
+            true,
+        )
+        .expect("tls dummy bindings");
+        let pairs = tls_dummy.env_pairs();
+        assert_eq!(
+            pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![
+                "REDIS_URL",
+                "REDIS_HOST",
+                "REDIS_PORT",
+                "REDIS_PASSWORD",
+                "REDIS_TLS"
+            ]
+        );
+        assert_eq!(pairs[0].1, "rediss://:ether-local@127.0.0.1:16379/0");
+        assert_eq!(pairs[3].1, "ether-local");
+        assert_eq!(pairs[4].1, "true");
+
+        let valkey =
+            RedisEnvBindings::new(CacheEngine::Valkey, "127.0.0.1", 16379, None, true, false)
+                .expect("valkey bindings");
+        assert_eq!(valkey.engine, CacheEngine::Valkey);
+        assert_eq!(valkey.redis_url, "redis://127.0.0.1:16379/0");
+        assert!(valkey.redis_url.starts_with("redis://"));
+
+        let redacted = RedisEnvBindings::new(
+            CacheEngine::Valkey,
+            "127.0.0.1",
+            16379,
+            Some("s3cr3t/tok"),
+            false,
+            true,
+        )
+        .expect("redacted bindings");
+        let pairs = redacted.env_pairs();
+        assert_eq!(pairs[0].1, "rediss://:%3Credacted%3E@127.0.0.1:16379/0");
+        assert!(pairs[0].1.contains("%3Credacted%3E"), "{}", pairs[0].1);
+        let password_pair = pairs
+            .iter()
+            .find(|(key, _)| *key == "REDIS_PASSWORD")
+            .expect("password pair");
+        assert_eq!(password_pair.1, "<redacted>");
+        for (_, value) in &pairs {
+            assert!(!value.contains("s3cr3t"), "{value}");
+        }
+
+        let memcached = MemcachedEnvBindings::new_from_endpoints(&[
+            CacheEndpoint::new("127.0.0.1", 16380),
+            CacheEndpoint::new("127.0.0.1", 16380),
+            CacheEndpoint::new("127.0.0.1", 16381),
+        ])
+        .expect("memcached bindings");
+        assert_eq!(memcached.servers, "127.0.0.1:16380,127.0.0.1:16381");
+        assert_eq!(memcached.host, "127.0.0.1");
+        assert_eq!(memcached.port, 16380);
+        let pairs = memcached.env_pairs();
+        assert_eq!(
+            pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec!["MEMCACHED_SERVERS", "MEMCACHED_HOST", "MEMCACHED_PORT"]
+        );
+        assert_eq!(pairs[0].1, "127.0.0.1:16380,127.0.0.1:16381");
+        assert_eq!(pairs[1].1, "127.0.0.1");
+        assert_eq!(pairs[2].1, "16380");
+
+        assert!(MemcachedEnvBindings::new_from_endpoints(&[]).is_err());
+        assert!(
+            MemcachedEnvBindings::new_from_endpoints(&[CacheEndpoint::new("", 16380)]).is_err()
+        );
+        assert!(
+            MemcachedEnvBindings::new_from_endpoints(&[CacheEndpoint::new("127.0.0.1", 0)])
+                .is_err()
+        );
+        assert!(RedisEnvBindings::new(
+            CacheEngine::Memcached,
+            "127.0.0.1",
+            16379,
+            None,
+            true,
+            false
+        )
+        .is_err());
+        assert!(RedisEnvBindings::new(CacheEngine::Redis, " ", 16379, None, true, false).is_err());
+        assert!(
+            RedisEnvBindings::new(CacheEngine::Redis, "127.0.0.1", 0, None, true, false).is_err()
+        );
+        assert!(RedisEnvBindings::new(
+            CacheEngine::Redis,
+            "127.0.0.1",
+            16379,
+            Some(""),
+            true,
+            false
         )
         .is_err());
     }

@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 
 use super::lifecycle;
 use crate::domain::{
-    managed_labels, ministack_container_name, ministack_endpoint_url, rds_instance_identifier,
-    sandbox_network_name, ContainerSpec, EtherError, EtherManifest, ExecuteSqlRequest,
-    LifecycleEventKind, NestedContainerSupport, PortBinding, RdsInstance, RdsInstanceRecord,
-    RdsProvisionRequest, SandboxId, SandboxRecord, SandboxState, VolumeMount,
-    MINISTACK_CONTAINER_PORT, ROLE_MINISTACK, ROLE_NETWORK,
+    managed_labels, memcached_instance_identifier, ministack_container_name,
+    ministack_endpoint_url, rds_instance_identifier, redis_instance_identifier,
+    sandbox_network_name, CacheEndpoint, CacheEngine, CacheInstanceRecord, CacheProvisionRequest,
+    ContainerSpec, EtherError, EtherManifest, ExecuteSqlRequest, LifecycleEventKind,
+    NestedContainerSupport, PortBinding, RdsInstance, RdsInstanceRecord, RdsProvisionRequest,
+    SandboxId, SandboxRecord, SandboxState, VolumeMount, MINISTACK_CONTAINER_PORT, ROLE_MINISTACK,
+    ROLE_NETWORK,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -44,6 +46,7 @@ impl<'a> UpUseCase<'a> {
 
         let id = SandboxId::new(manifest.sandbox().name())?;
         let start_ms = self.clock.now_unix_millis();
+        let nested = manifest.ministack().nested();
         let database_extensions = manifest
             .services()
             .postgres()
@@ -51,7 +54,6 @@ impl<'a> UpUseCase<'a> {
             .unwrap_or_default();
         let database_request = match manifest.services().postgres() {
             Some(postgres) if postgres.enabled() => {
-                let nested = manifest.ministack().nested();
                 if !nested.nested_containers() {
                     return Err(EtherError::InvalidManifest(
                         "[cloud.ministack].nested_containers must be true when [services.postgres] is enabled"
@@ -86,6 +88,77 @@ impl<'a> UpUseCase<'a> {
             }
             _ => None,
         };
+        let redis_request = match manifest.services().redis() {
+            Some(redis) if redis.enabled() => {
+                if !nested.nested_containers() {
+                    if redis.cluster_mode() {
+                        return Err(EtherError::InvalidManifest(
+                            "[services.redis].cluster_mode requires [cloud.ministack].nested_containers = true"
+                                .to_string(),
+                        ));
+                    }
+                    return Err(EtherError::InvalidManifest(
+                        "[services.redis] requires [cloud.ministack].nested_containers = true"
+                            .to_string(),
+                    ));
+                }
+                let instance_identifier =
+                    redis_instance_identifier(&id, redis.instance_identifier())?;
+                let fallback_host_port = cache_fallback_port(nested.elasticache_base_port(), 0)?;
+                Some(CacheProvisionRequest {
+                    service: redis.engine().service_name().to_string(),
+                    instance_identifier,
+                    engine: redis.engine(),
+                    engine_version: redis.engine_version().to_string(),
+                    node_type: redis.node_type().to_string(),
+                    port: redis.engine_port(),
+                    auth_token: redis.resolved_auth_token().map(str::to_string),
+                    local_dummy_credentials: redis.local_dummy_credentials(),
+                    transit_encryption_enabled: redis.transit_encryption_enabled(),
+                    cluster_mode: redis.cluster_mode(),
+                    num_node_groups: redis.num_node_groups(),
+                    replicas_per_node_group: redis.replicas_per_node_group(),
+                    num_cache_nodes: 1,
+                    elasticache_base_port: nested.elasticache_base_port(),
+                    fallback_host_port,
+                    timeout_ms: manifest.sandbox().startup_timeout_ms(),
+                })
+            }
+            _ => None,
+        };
+        let memcached_request = match manifest.services().memcached() {
+            Some(memcached) if memcached.enabled() => {
+                if !nested.nested_containers() {
+                    return Err(EtherError::InvalidManifest(
+                        "[services.memcached] requires [cloud.ministack].nested_containers = true"
+                            .to_string(),
+                    ));
+                }
+                let instance_identifier =
+                    memcached_instance_identifier(&id, memcached.instance_identifier())?;
+                let slot = if redis_request.is_some() { 1 } else { 0 };
+                let fallback_host_port = cache_fallback_port(nested.elasticache_base_port(), slot)?;
+                Some(CacheProvisionRequest {
+                    service: "memcached".to_string(),
+                    instance_identifier,
+                    engine: CacheEngine::Memcached,
+                    engine_version: memcached.engine_version().to_string(),
+                    node_type: memcached.node_type().to_string(),
+                    port: memcached.engine_port(),
+                    auth_token: None,
+                    local_dummy_credentials: true,
+                    transit_encryption_enabled: false,
+                    cluster_mode: false,
+                    num_node_groups: 1,
+                    replicas_per_node_group: 0,
+                    num_cache_nodes: memcached.num_cache_nodes(),
+                    elasticache_base_port: nested.elasticache_base_port(),
+                    fallback_host_port,
+                    timeout_ms: manifest.sandbox().startup_timeout_ms(),
+                })
+            }
+            _ => None,
+        };
         let container_name = ministack_container_name(&id);
         let network_name = sandbox_network_name(&id);
         let port = manifest.ministack().port();
@@ -107,6 +180,13 @@ impl<'a> UpUseCase<'a> {
                     enabled_services.push(required.to_string());
                 }
             }
+        }
+        if (redis_request.is_some() || memcached_request.is_some())
+            && !enabled_services
+                .iter()
+                .any(|service| service == "elasticache")
+        {
+            enabled_services.push("elasticache".to_string());
         }
         let mut env = BTreeMap::new();
         if !enabled_services.is_empty() {
@@ -167,7 +247,7 @@ impl<'a> UpUseCase<'a> {
                     );
                     env.insert(
                         "ELASTICACHE_CLUSTER_MODE_REAL".to_string(),
-                        flag_str(nested.elasticache_cluster_mode_real()),
+                        flag_str(manifest.effective_elasticache_cluster_mode_real()),
                     );
                     env.insert(
                         "MINISTACK_RDS_PUBLIC_ENDPOINT".to_string(),
@@ -175,6 +255,29 @@ impl<'a> UpUseCase<'a> {
                     );
                 }
                 Ok(NestedContainerSupport::Unsupported { warning }) => {
+                    if redis_request.is_some() || memcached_request.is_some() {
+                        let mut services = Vec::new();
+                        if let Some(redis) = &redis_request {
+                            services.push(format!("[services.redis] ({})", redis.engine.as_str()));
+                        }
+                        if memcached_request.is_some() {
+                            services.push("[services.memcached]".to_string());
+                        }
+                        let cluster = redis_request
+                            .as_ref()
+                            .is_some_and(|request| request.cluster_mode);
+                        let requirement = if cluster {
+                            "cluster_mode"
+                        } else {
+                            "cache services"
+                        };
+                        let error = EtherError::Runtime(format!(
+                            "ElastiCache {} require nested container support with DOCKER_NETWORK for {}; runtime reported: {warning}",
+                            services.join(", "),
+                            requirement
+                        ));
+                        return Err(self.fail_event(&id, start_ms, error));
+                    }
                     warnings.push(warning);
                 }
             }
@@ -365,6 +468,26 @@ impl<'a> UpUseCase<'a> {
             }
         }
         if phase_error.is_none() {
+            if let Some(request) = redis_request.as_ref() {
+                if let Err(error) = self
+                    .provision_cache_instance(&endpoint, request, &mut record, true)
+                    .await
+                {
+                    phase_error = Some(error);
+                }
+            }
+        }
+        if phase_error.is_none() {
+            if let Some(request) = memcached_request.as_ref() {
+                if let Err(error) = self
+                    .provision_cache_instance(&endpoint, request, &mut record, false)
+                    .await
+                {
+                    phase_error = Some(error);
+                }
+            }
+        }
+        if phase_error.is_none() {
             if let Err(error) = self.emit_event(
                 &id,
                 LifecycleEventKind::SeedCompleted,
@@ -386,6 +509,8 @@ impl<'a> UpUseCase<'a> {
                     start_ms,
                     error,
                     database_request.as_ref(),
+                    redis_request.as_ref(),
+                    memcached_request.as_ref(),
                     &endpoint,
                 )
                 .await);
@@ -402,6 +527,47 @@ impl<'a> UpUseCase<'a> {
         Ok(final_record)
     }
 
+    async fn provision_cache_instance(
+        &mut self,
+        endpoint: &str,
+        request: &CacheProvisionRequest,
+        record: &mut SandboxRecord,
+        redis: bool,
+    ) -> Result<(), EtherError> {
+        let _ = self.cloud.ensure_cache_instance(endpoint, request)?;
+        let instance = self.cloud.wait_until_cache_available(endpoint, request)?;
+        let mut published_ports = Vec::new();
+        let mut nested_container_name = None;
+        if let Ok(statuses) = self.runtime.list_containers().await {
+            for status in statuses {
+                if status.name.contains(&request.instance_identifier) {
+                    if nested_container_name.is_none() {
+                        nested_container_name =
+                            Some(status.name.trim_start_matches('/').to_string());
+                    }
+                    if let Ok(Some(inspected)) = self.runtime.inspect_container(&status.name).await
+                    {
+                        published_ports.extend(inspected.ports);
+                    }
+                }
+            }
+        }
+        let resolved = instance.resolve_endpoints(request, &published_ports)?;
+        let cache_record = CacheInstanceRecord::from_instance(
+            request,
+            &instance,
+            &resolved,
+            nested_container_name,
+        );
+        if redis {
+            record.redis = Some(cache_record);
+        } else {
+            record.memcached = Some(cache_record);
+        }
+        self.repository.save(record)?;
+        Ok(())
+    }
+
     fn emit_event(
         &mut self,
         id: &SandboxId,
@@ -414,7 +580,7 @@ impl<'a> UpUseCase<'a> {
     }
 
     fn fail_event(&mut self, id: &SandboxId, start_ms: u64, error: EtherError) -> EtherError {
-        self.fail_event_redacted(id, start_ms, error, None)
+        self.fail_event_redacted(id, start_ms, error, &[])
     }
 
     fn fail_event_redacted(
@@ -422,9 +588,9 @@ impl<'a> UpUseCase<'a> {
         id: &SandboxId,
         start_ms: u64,
         error: EtherError,
-        secret: Option<&str>,
+        secrets: &[&str],
     ) -> EtherError {
-        let sanitized = redact_error(&error, secret);
+        let sanitized = redact_error(&error, secrets);
         let _ = lifecycle::emit_error(self.events, self.clock, id, start_ms, &sanitized);
         sanitized
     }
@@ -439,14 +605,56 @@ impl<'a> UpUseCase<'a> {
         start_ms: u64,
         error: EtherError,
         database_request: Option<&RdsProvisionRequest>,
+        redis_request: Option<&CacheProvisionRequest>,
+        memcached_request: Option<&CacheProvisionRequest>,
         endpoint: &str,
     ) -> EtherError {
-        let secret = database_request.map(|request| request.password.as_str());
-        let failure = self.fail_event_redacted(id, start_ms, error, secret);
+        let mut secrets: Vec<&str> = Vec::new();
+        if let Some(request) = database_request {
+            secrets.push(request.password.as_str());
+        }
+        for request in [redis_request, memcached_request].into_iter().flatten() {
+            if let Some(token) = request.auth_token.as_deref() {
+                secrets.push(token);
+            }
+        }
+        let failure = self.fail_event_redacted(id, start_ms, error, &secrets);
         if let Some(request) = database_request {
             let _ = self
                 .cloud
                 .delete_db_instance(endpoint, &request.instance_identifier);
+        }
+        for request in [redis_request, memcached_request].into_iter().flatten() {
+            let _ = self
+                .cloud
+                .delete_cache_instance(endpoint, &request.instance_identifier);
+        }
+        if redis_request.is_some() || memcached_request.is_some() {
+            if let Ok(statuses) = self.runtime.list_containers().await {
+                for request in [redis_request, memcached_request].into_iter().flatten() {
+                    for status in &statuses {
+                        if status.name.contains(&request.instance_identifier) {
+                            let _ = self.runtime.stop_and_remove_container(&status.name).await;
+                        }
+                    }
+                }
+            }
+            if let Some(request) = redis_request {
+                if record.redis.is_none() {
+                    record.redis = Some(failed_cache_record(request));
+                }
+                if let Some(redis) = record.redis.as_mut() {
+                    redis.mark_failed();
+                }
+            }
+            if let Some(request) = memcached_request {
+                if record.memcached.is_none() {
+                    record.memcached = Some(failed_cache_record(request));
+                }
+                if let Some(memcached) = record.memcached.as_mut() {
+                    memcached.mark_failed();
+                }
+            }
         }
         let _ = self.runtime.stop_and_remove_container(container_name).await;
         let _ = self.runtime.remove_network(network_name).await;
@@ -460,37 +668,102 @@ impl<'a> UpUseCase<'a> {
     }
 }
 
-fn redact_text(text: &str, secret: Option<&str>) -> String {
-    match secret {
-        Some(secret) if !secret.is_empty() => text.replace(secret, "<redacted>"),
-        _ => text.to_string(),
+fn cache_fallback_port(base_port: u16, slot: u16) -> Result<u16, EtherError> {
+    let port = u32::from(base_port) + u32::from(slot);
+    if port > u32::from(u16::MAX) {
+        return Err(EtherError::InvalidManifest(format!(
+            "[cloud.ministack].elasticache_base_port + {slot} exceeds 65535 (got {base_port})"
+        )));
+    }
+    Ok(port as u16)
+}
+
+fn failed_cache_record(request: &CacheProvisionRequest) -> CacheInstanceRecord {
+    let endpoint = CacheEndpoint::new("127.0.0.1", request.fallback_host_port);
+    CacheInstanceRecord {
+        service: request.service.clone(),
+        engine: request.engine,
+        engine_version: request.engine_version.clone(),
+        node_type: request.node_type.clone(),
+        instance_identifier: request.instance_identifier.clone(),
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+        endpoints: vec![endpoint],
+        cluster_mode: request.cluster_mode,
+        cluster_endpoints: Vec::new(),
+        num_node_groups: if request.cluster_mode {
+            request.num_node_groups
+        } else {
+            1
+        },
+        replicas_per_node_group: if request.cluster_mode {
+            request.replicas_per_node_group
+        } else {
+            0
+        },
+        num_cache_nodes: request.num_cache_nodes,
+        auth_token_enabled: request.auth_token.is_some(),
+        transit_encryption_enabled: request.transit_encryption_enabled,
+        status: "failed".to_string(),
+        nested_container_name: None,
     }
 }
 
-fn redact_error(error: &EtherError, secret: Option<&str>) -> EtherError {
+fn redact_text(text: &str, secrets: &[&str]) -> String {
+    let mut redacted = text.to_string();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        redacted = redacted.replace(secret, "<redacted>");
+        let encoded = form_encode_component(secret);
+        if encoded != *secret {
+            redacted = redacted.replace(&encoded, "<redacted>");
+        }
+    }
+    redacted
+}
+
+fn form_encode_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn redact_error(error: &EtherError, secrets: &[&str]) -> EtherError {
     match error {
         EtherError::InvalidSandboxId(message) => {
-            EtherError::InvalidSandboxId(redact_text(message, secret))
+            EtherError::InvalidSandboxId(redact_text(message, secrets))
         }
         EtherError::InvalidManifest(message) => {
-            EtherError::InvalidManifest(redact_text(message, secret))
+            EtherError::InvalidManifest(redact_text(message, secrets))
         }
-        EtherError::ManifestRead(message) => EtherError::ManifestRead(redact_text(message, secret)),
+        EtherError::ManifestRead(message) => {
+            EtherError::ManifestRead(redact_text(message, secrets))
+        }
         EtherError::ManifestParse(message) => {
-            EtherError::ManifestParse(redact_text(message, secret))
+            EtherError::ManifestParse(redact_text(message, secrets))
         }
-        EtherError::Runtime(message) => EtherError::Runtime(redact_text(message, secret)),
-        EtherError::State(message) => EtherError::State(redact_text(message, secret)),
-        EtherError::Event(message) => EtherError::Event(redact_text(message, secret)),
-        EtherError::Socket(message) => EtherError::Socket(redact_text(message, secret)),
-        EtherError::PortConflict(message) => EtherError::PortConflict(redact_text(message, secret)),
+        EtherError::Runtime(message) => EtherError::Runtime(redact_text(message, secrets)),
+        EtherError::State(message) => EtherError::State(redact_text(message, secrets)),
+        EtherError::Event(message) => EtherError::Event(redact_text(message, secrets)),
+        EtherError::Socket(message) => EtherError::Socket(redact_text(message, secrets)),
+        EtherError::PortConflict(message) => {
+            EtherError::PortConflict(redact_text(message, secrets))
+        }
         EtherError::SocketPermissionDenied(message) => {
-            EtherError::SocketPermissionDenied(redact_text(message, secret))
+            EtherError::SocketPermissionDenied(redact_text(message, secrets))
         }
         EtherError::NotImplemented(message) => {
-            EtherError::NotImplemented(redact_text(message, secret))
+            EtherError::NotImplemented(redact_text(message, secrets))
         }
-        EtherError::Workspace(message) => EtherError::Workspace(redact_text(message, secret)),
+        EtherError::Workspace(message) => EtherError::Workspace(redact_text(message, secrets)),
     }
 }
 
@@ -1310,5 +1583,470 @@ mod tests {
         assert_eq!(saved.state, SandboxState::Failed);
         let database = saved.database.expect("database record retained");
         assert_eq!(database.status, "failed");
+    }
+
+    use crate::domain::{ContainerStatus, MemcachedConfig, RedisConfig};
+
+    fn services_redis(redis: RedisConfig) -> ServicesConfig {
+        ServicesConfig::new(None, Some(redis))
+    }
+
+    fn services_both() -> ServicesConfig {
+        ServicesConfig::new(
+            None,
+            Some(RedisConfig::new(true, None, None).expect("redis")),
+        )
+        .with_memcached(Some(MemcachedConfig::new(true, None).expect("memcached")))
+    }
+
+    fn manifest_with_cache_services(
+        init_buckets: Vec<String>,
+        init_tables: Vec<String>,
+        services: ServicesConfig,
+    ) -> EtherManifest {
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox config"),
+            CloudConfig::new(
+                MiniStackConfig::new(
+                    true,
+                    "ministackorg/ministack:latest",
+                    i64::from(MINISTACK_CONTAINER_PORT),
+                    vec!["s3".to_string(), "dynamodb".to_string()],
+                    init_buckets,
+                    init_tables,
+                )
+                .expect("ministack config")
+                .with_nested(NestedContainerConfig::default()),
+            ),
+            services,
+            None,
+        )
+    }
+
+    #[test]
+    fn up_provisions_redis_and_memcached_in_order_and_persists_cache_records() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = manifest_with_cache_services(
+            vec!["sbx-bucket".to_string()],
+            vec!["sbx-table".to_string()],
+            services_both(),
+        );
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+
+        let recorded = calls.snapshot();
+        let table_position = recorded
+            .iter()
+            .position(|call| call == "cloud.ensure_table:sbx-table")
+            .expect("table call");
+        assert_eq!(
+            &recorded[table_position + 1..],
+            &[
+                "cloud.ensure_cache_instance:ether-sbx-1-redis".to_string(),
+                "cloud.wait_until_cache_available:ether-sbx-1-redis".to_string(),
+                "runtime.list_containers".to_string(),
+                "repo.save".to_string(),
+                "cloud.ensure_cache_instance:ether-sbx-1-memcached".to_string(),
+                "cloud.wait_until_cache_available:ether-sbx-1-memcached".to_string(),
+                "runtime.list_containers".to_string(),
+                "repo.save".to_string(),
+                "events.emit:SEED_COMPLETED".to_string(),
+                "repo.save".to_string(),
+            ]
+        );
+
+        let requests = cloud.captured_cache_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].engine, CacheEngine::Redis);
+        assert_eq!(requests[0].port, 6379);
+        assert_eq!(requests[0].fallback_host_port, 16379);
+        assert_eq!(requests[0].num_cache_nodes, 1);
+        assert!(!requests[0].cluster_mode);
+        assert_eq!(requests[1].engine, CacheEngine::Memcached);
+        assert_eq!(requests[1].port, 11211);
+        assert_eq!(requests[1].fallback_host_port, 16380);
+        assert_eq!(requests[1].num_cache_nodes, 1);
+        assert!(!requests[1].cluster_mode);
+
+        let redis = record.redis.expect("redis record");
+        assert_eq!(redis.host, "127.0.0.1");
+        assert_eq!(redis.port, 16379);
+        assert_eq!(redis.status, "available");
+        let memcached = record.memcached.expect("memcached record");
+        assert_eq!(memcached.host, "127.0.0.1");
+        assert_eq!(memcached.port, 16380);
+        assert_eq!(memcached.status, "available");
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        assert_eq!(
+            spec.env.get("ELASTICACHE_BASE_PORT").map(String::as_str),
+            Some("16379")
+        );
+        assert!(spec
+            .env
+            .get("SERVICES")
+            .is_some_and(|services| services.contains("elasticache")));
+    }
+
+    #[test]
+    fn up_uses_published_host_port_from_nested_cache_container() {
+        let calls = CallLog::new();
+        let nested_name = "ministack-elasticache-ether-sbx-1-redis";
+        let inspected = ContainerStatus::new("nested-1", nested_name, true, "running", None)
+            .with_details(None, vec![PortBinding::new(6379, 16400)]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_list_containers(vec![ContainerStatus::new(
+                "nested-1",
+                nested_name,
+                true,
+                "running",
+                None,
+            )])
+            .with_inspect(Some(inspected));
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = manifest_with_cache_services(
+            Vec::new(),
+            Vec::new(),
+            services_redis(RedisConfig::new(true, None, None).expect("redis")),
+        );
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+        let redis = record.redis.expect("redis record");
+        assert_eq!(redis.host, "127.0.0.1");
+        assert_eq!(redis.port, 16400);
+        assert_eq!(redis.nested_container_name.as_deref(), Some(nested_name));
+        let recorded = calls.snapshot();
+        assert!(recorded.contains(&"runtime.list_containers".to_string()));
+        assert!(recorded.contains(&format!("runtime.inspect_container:{nested_name}")));
+
+        let fallback_calls = CallLog::new();
+        let fallback_runtime = RecordingRuntime::new(fallback_calls.clone());
+        let mut fallback_repository = RecordingRepository::new(fallback_calls.clone());
+        let mut fallback_events = RecordingEventSink::new(fallback_calls.clone());
+        let fallback_cloud = RecordingCloudProvisioner::new(fallback_calls.clone());
+        let record = block_on(
+            UpUseCase::new(
+                &fallback_runtime,
+                &mut fallback_repository,
+                &mut fallback_events,
+                &clock,
+                &fallback_cloud,
+            )
+            .execute(&manifest),
+        )
+        .expect("fallback up succeeds");
+        assert_eq!(record.redis.expect("redis").port, 16379);
+        assert!(!fallback_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.starts_with("runtime.inspect_container")));
+    }
+
+    #[test]
+    fn up_provisions_cluster_mode_redis_and_sets_cluster_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            Some(3),
+            Some(1),
+        )
+        .expect("cluster redis");
+        let manifest = manifest_with_cache_services(Vec::new(), Vec::new(), services_redis(redis));
+
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("cluster up succeeds");
+        let requests = cloud.captured_cache_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].cluster_mode);
+        assert_eq!(requests[0].num_node_groups, 3);
+        assert_eq!(requests[0].replicas_per_node_group, 1);
+        assert_eq!(requests[0].engine, CacheEngine::Redis);
+
+        let spec = runtime.captured_spec().expect("captured spec");
+        for (key, value) in [
+            ("DOCKER_NETWORK", "ether-net-sbx-1"),
+            ("ELASTICACHE_CLUSTER_MODE_REAL", "1"),
+            ("ELASTICACHE_BASE_PORT", "16379"),
+        ] {
+            assert_eq!(spec.env.get(key).map(String::as_str), Some(value));
+        }
+        assert!(spec
+            .env
+            .get("SERVICES")
+            .is_some_and(|services| services.contains("elasticache")));
+        let redis = record.redis.expect("redis record");
+        assert!(redis.cluster_mode);
+        assert_eq!(redis.cluster_endpoints.len(), 3);
+        assert_eq!(redis.host, "172.18.0.10");
+        assert_eq!(redis.port, 6379);
+    }
+
+    #[test]
+    fn up_rejects_cache_configuration_without_nested_containers_and_cluster_fallback() {
+        let nested = NestedContainerConfig::new(
+            false, 15432, 16379, 14571, false, false, "local", false, false, false,
+        )
+        .expect("non-nested config");
+        let cluster_redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            Some(3),
+            None,
+        )
+        .expect("cluster redis");
+        let manifest = manifest_with_ministack(ministack_config(false, &["s3"], nested.clone()))
+            .with_services_for_test(Some(cluster_redis));
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(matches!(result, Err(EtherError::InvalidManifest(_))));
+        let message = result.expect_err("invalid").to_string();
+        assert!(message.contains("cluster_mode"), "{message}");
+        assert!(message.contains("nested_containers"), "{message}");
+        assert!(events.events().is_empty());
+        assert!(calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("cache_instance")));
+
+        let memcached_manifest = manifest_with_cache_services(
+            Vec::new(),
+            Vec::new(),
+            ServicesConfig::new(None, None)
+                .with_memcached(Some(MemcachedConfig::new(true, None).expect("memcached"))),
+        );
+        let memcached_manifest = EtherManifest::new(
+            memcached_manifest.sandbox().clone(),
+            CloudConfig::new(ministack_config(false, &["s3"], nested)),
+            memcached_manifest.services().clone(),
+            None,
+        );
+        let memcached_calls = CallLog::new();
+        let memcached_runtime = RecordingRuntime::new(memcached_calls.clone());
+        let mut memcached_repository = RecordingRepository::new(memcached_calls.clone());
+        let mut memcached_events = RecordingEventSink::new(memcached_calls.clone());
+        let memcached_cloud = RecordingCloudProvisioner::new(memcached_calls.clone());
+        let result = block_on(
+            UpUseCase::new(
+                &memcached_runtime,
+                &mut memcached_repository,
+                &mut memcached_events,
+                &clock,
+                &memcached_cloud,
+            )
+            .execute(&memcached_manifest),
+        );
+        assert!(matches!(result, Err(EtherError::InvalidManifest(_))));
+        let message = result.expect_err("invalid").to_string();
+        assert!(message.contains("nested_containers"), "{message}");
+        assert!(memcached_events.events().is_empty());
+        assert!(memcached_calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("cache_instance")));
+
+        let unsupported_calls = CallLog::new();
+        let unsupported_runtime = RecordingRuntime::new(unsupported_calls.clone())
+            .with_unsupported_nested("unsupported nested runtime");
+        let mut unsupported_repository = RecordingRepository::new(unsupported_calls.clone());
+        let mut unsupported_events = RecordingEventSink::new(unsupported_calls.clone());
+        let unsupported_cloud = RecordingCloudProvisioner::new(unsupported_calls.clone());
+        let cluster_redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            Some(3),
+            None,
+        )
+        .expect("cluster redis");
+        let manifest =
+            manifest_with_cache_services(Vec::new(), Vec::new(), services_redis(cluster_redis));
+        let result = block_on(
+            UpUseCase::new(
+                &unsupported_runtime,
+                &mut unsupported_repository,
+                &mut unsupported_events,
+                &clock,
+                &unsupported_cloud,
+            )
+            .execute(&manifest),
+        );
+        assert!(result.is_err());
+        let message = result.expect_err("unsupported nested").to_string();
+        assert!(message.contains("DOCKER_NETWORK"), "{message}");
+        assert!(message.contains("cluster_mode"), "{message}");
+        assert!(unsupported_calls
+            .snapshot()
+            .iter()
+            .all(|call| !call.contains("start_container") && !call.contains("cache_instance")));
+    }
+
+    trait WithServicesForTest {
+        fn with_services_for_test(self, redis: Option<RedisConfig>) -> Self;
+    }
+
+    impl WithServicesForTest for EtherManifest {
+        fn with_services_for_test(self, redis: Option<RedisConfig>) -> Self {
+            let sandbox = self.sandbox().clone();
+            let cloud = self.cloud().clone();
+            EtherManifest::new(sandbox, cloud, ServicesConfig::new(None, redis), None)
+        }
+    }
+
+    #[test]
+    fn up_cleans_up_cache_instances_and_redacts_auth_token_on_failure() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_cache_ready_error("wait failed for super-secret-token");
+        let redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            Some("super-secret-token".to_string()),
+            true,
+            false,
+            None,
+            None,
+        )
+        .expect("redis auth");
+        let manifest = manifest_with_cache_services(Vec::new(), Vec::new(), services_redis(redis));
+        let id = SandboxId::new("sbx-1").expect("id");
+
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(result.is_err());
+        let error = result.expect_err("wait failure");
+        assert!(!error.to_string().contains("super-secret-token"));
+        let recorded_events = events.events();
+        let last = recorded_events.last().expect("last event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(!detail.is_empty());
+        assert!(!detail.contains("super-secret-token"), "{detail}");
+        assert!(!detail.contains("REDIS_URL"), "{detail}");
+        let recorded_calls = calls.snapshot();
+        for expected in [
+            "cloud.delete_cache_instance:ether-sbx-1-redis",
+            "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack",
+            "runtime.remove_network:ether-net-sbx-1",
+            "repo.save",
+        ] {
+            assert!(
+                recorded_calls.iter().any(|call| call == expected),
+                "missing {expected}: {recorded_calls:?}"
+            );
+        }
+        assert!(!recorded_calls
+            .iter()
+            .any(|call| call == "events.emit:SEED_COMPLETED"));
+        let saved = repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        let redis = saved.redis.expect("failed redis record");
+        assert_eq!(redis.status, "failed");
+
+        let memcached_calls = CallLog::new();
+        let memcached_runtime = RecordingRuntime::new(memcached_calls.clone());
+        let mut memcached_repository = RecordingRepository::new(memcached_calls.clone());
+        let mut memcached_events = RecordingEventSink::new(memcached_calls.clone());
+        let memcached_cloud = RecordingCloudProvisioner::new(memcached_calls.clone())
+            .with_cache_ready_error("wait failed for memcached");
+        let manifest = manifest_with_cache_services(
+            Vec::new(),
+            Vec::new(),
+            ServicesConfig::new(None, None)
+                .with_memcached(Some(MemcachedConfig::new(true, None).expect("memcached"))),
+        );
+        let result = block_on(
+            UpUseCase::new(
+                &memcached_runtime,
+                &mut memcached_repository,
+                &mut memcached_events,
+                &clock,
+                &memcached_cloud,
+            )
+            .execute(&manifest),
+        );
+        assert!(result.is_err());
+        let recorded_calls = memcached_calls.snapshot();
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "cloud.delete_cache_instance:ether-sbx-1-memcached"));
+        assert!(recorded_calls
+            .iter()
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
+        let saved = memcached_repository
+            .load(&id)
+            .expect("load")
+            .expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        assert_eq!(
+            saved.memcached.expect("failed memcached record").status,
+            "failed"
+        );
     }
 }

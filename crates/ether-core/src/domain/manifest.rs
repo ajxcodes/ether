@@ -1,4 +1,7 @@
-use super::database::{validate_instance_identifier, DatabaseEngine};
+use super::cache::CacheEngine;
+use super::database::{
+    validate_instance_identifier, validate_instance_identifier_for, DatabaseEngine,
+};
 use super::{EtherError, SandboxId};
 
 pub const DEFAULT_SANDBOX_NAME: &str = "ether";
@@ -20,6 +23,16 @@ pub const DEFAULT_DATABASE_INSTANCE_CLASS: &str = "db.t3.micro";
 pub const DEFAULT_DATABASE_ALLOCATED_STORAGE: u16 = 20;
 pub const DEFAULT_POSTGRES_DATABASE_PORT: u16 = 5432;
 pub const DEFAULT_MYSQL_DATABASE_PORT: u16 = 3306;
+pub const DEFAULT_REDIS_ENGINE: &str = "redis";
+pub const DEFAULT_REDIS_ENGINE_VERSION: &str = "7.0.12";
+pub const DEFAULT_VALKEY_ENGINE_VERSION: &str = "8.0";
+pub const DEFAULT_MEMCACHED_ENGINE_VERSION: &str = "1.6.17";
+pub const DEFAULT_CACHE_NODE_TYPE: &str = "cache.t3.micro";
+pub const DEFAULT_CACHE_AUTH_TOKEN: &str = "ether-local";
+pub const DEFAULT_REDIS_PORT: u16 = 6379;
+pub const DEFAULT_MEMCACHED_PORT: u16 = 11211;
+pub const DEFAULT_REDIS_NUM_NODE_GROUPS: u16 = 3;
+pub const DEFAULT_MEMCACHED_NUM_CACHE_NODES: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -129,9 +142,21 @@ impl EtherManifest {
             services: ServicesConfig {
                 postgres: None,
                 redis: None,
+                memcached: None,
             },
             sink: None,
         }
+    }
+
+    pub fn effective_elasticache_cluster_mode_real(&self) -> bool {
+        self.cloud
+            .ministack()
+            .nested()
+            .elasticache_cluster_mode_real()
+            || self
+                .services
+                .redis()
+                .is_some_and(|redis| redis.enabled() && redis.cluster_mode())
     }
 
     pub fn sandbox(&self) -> &SandboxConfig {
@@ -474,11 +499,21 @@ impl MiniStackConfig {
 pub struct ServicesConfig {
     postgres: Option<PostgresConfig>,
     redis: Option<RedisConfig>,
+    memcached: Option<MemcachedConfig>,
 }
 
 impl ServicesConfig {
     pub fn new(postgres: Option<PostgresConfig>, redis: Option<RedisConfig>) -> Self {
-        Self { postgres, redis }
+        Self {
+            postgres,
+            redis,
+            memcached: None,
+        }
+    }
+
+    pub fn with_memcached(mut self, memcached: Option<MemcachedConfig>) -> Self {
+        self.memcached = memcached;
+        self
     }
 
     pub fn postgres(&self) -> Option<&PostgresConfig> {
@@ -487,6 +522,10 @@ impl ServicesConfig {
 
     pub fn redis(&self) -> Option<&RedisConfig> {
         self.redis.as_ref()
+    }
+
+    pub fn memcached(&self) -> Option<&MemcachedConfig> {
+        self.memcached.as_ref()
     }
 }
 
@@ -695,6 +734,15 @@ pub struct RedisConfig {
     enabled: bool,
     image: Option<String>,
     port: Option<u16>,
+    engine: CacheEngine,
+    engine_version: String,
+    node_type: String,
+    instance_identifier: Option<String>,
+    auth_token: Option<String>,
+    transit_encryption_enabled: bool,
+    cluster_mode: bool,
+    num_node_groups: Option<u16>,
+    replicas_per_node_group: Option<u16>,
 }
 
 impl RedisConfig {
@@ -703,10 +751,124 @@ impl RedisConfig {
         image: Option<String>,
         port: Option<i64>,
     ) -> Result<Self, EtherError> {
+        Self::from_parts(
+            enabled,
+            image,
+            port,
+            DEFAULT_REDIS_ENGINE,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        enabled: bool,
+        image: Option<String>,
+        port: Option<i64>,
+        engine: impl Into<String>,
+        engine_version: Option<String>,
+        node_type: Option<String>,
+        instance_identifier: Option<String>,
+        auth_token: Option<String>,
+        transit_encryption_enabled: bool,
+        cluster_mode: bool,
+        num_node_groups: Option<i64>,
+        replicas_per_node_group: Option<i64>,
+    ) -> Result<Self, EtherError> {
+        let image = validate_optional_string("[services.redis].image", image)?;
+        let port = validate_optional_port("[services.redis].port", port)?;
+        let engine_raw = engine.into();
+        let engine_text = engine_raw.trim();
+        let engine = match CacheEngine::parse(engine_text) {
+            Ok(CacheEngine::Redis) => CacheEngine::Redis,
+            Ok(CacheEngine::Valkey) => CacheEngine::Valkey,
+            _ => {
+                return Err(EtherError::InvalidManifest(format!(
+                    "[services.redis].engine must be one of redis or valkey (got {engine_text:?})"
+                )))
+            }
+        };
+        let engine_version =
+            match validate_optional_string("[services.redis].engine_version", engine_version)? {
+                Some(value) => value,
+                None => engine.default_engine_version().to_string(),
+            };
+        let node_type = match validate_optional_string("[services.redis].node_type", node_type)? {
+            Some(value) => value,
+            None => DEFAULT_CACHE_NODE_TYPE.to_string(),
+        };
+        let instance_identifier = match instance_identifier {
+            Some(raw) => Some(validate_instance_identifier_for(
+                "[services.redis].instance_identifier",
+                raw.trim(),
+            )?),
+            None => None,
+        };
+        let auth_token = match auth_token {
+            Some(raw) => {
+                validate_auth_token("[services.redis].auth_token", &raw)?;
+                Some(raw)
+            }
+            None => None,
+        };
+        if auth_token.is_some() && !transit_encryption_enabled {
+            return Err(EtherError::InvalidManifest(
+                "[services.redis].auth_token requires [services.redis].transit_encryption_enabled = true"
+                    .to_string(),
+            ));
+        }
+        let num_node_groups = match (cluster_mode, num_node_groups) {
+            (false, Some(_)) => {
+                return Err(EtherError::InvalidManifest(
+                    "[services.redis].num_node_groups is only valid when cluster_mode = true"
+                        .to_string(),
+                ))
+            }
+            (true, Some(value)) => {
+                if !(3..=500).contains(&value) {
+                    return Err(EtherError::InvalidManifest(format!(
+                        "[services.redis].num_node_groups must be in range 3..=500 (got {value})"
+                    )));
+                }
+                Some(value as u16)
+            }
+            _ => None,
+        };
+        let replicas_per_node_group = match (cluster_mode, replicas_per_node_group) {
+            (false, Some(_)) => return Err(EtherError::InvalidManifest(
+                "[services.redis].replicas_per_node_group is only valid when cluster_mode = true"
+                    .to_string(),
+            )),
+            (true, Some(value)) => {
+                if !(0..=5).contains(&value) {
+                    return Err(EtherError::InvalidManifest(format!(
+                        "[services.redis].replicas_per_node_group must be in range 0..=5 (got {value})"
+                    )));
+                }
+                Some(value as u16)
+            }
+            _ => None,
+        };
         Ok(Self {
             enabled,
-            image: validate_optional_string("[services.redis].image", image)?,
-            port: validate_optional_port("[services.redis].port", port)?,
+            image,
+            port,
+            engine,
+            engine_version,
+            node_type,
+            instance_identifier,
+            auth_token,
+            transit_encryption_enabled,
+            cluster_mode,
+            num_node_groups,
+            replicas_per_node_group,
         })
     }
 
@@ -721,6 +883,174 @@ impl RedisConfig {
     pub fn port(&self) -> Option<u16> {
         self.port
     }
+
+    pub fn engine(&self) -> CacheEngine {
+        self.engine
+    }
+
+    pub fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    pub fn node_type(&self) -> &str {
+        &self.node_type
+    }
+
+    pub fn instance_identifier(&self) -> Option<&str> {
+        self.instance_identifier.as_deref()
+    }
+
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
+    pub fn auth_enabled(&self) -> bool {
+        self.auth_token.is_some() || self.transit_encryption_enabled
+    }
+
+    pub fn resolved_auth_token(&self) -> Option<&str> {
+        match self.auth_token.as_deref() {
+            Some(token) => Some(token),
+            None if self.transit_encryption_enabled => Some(DEFAULT_CACHE_AUTH_TOKEN),
+            None => None,
+        }
+    }
+
+    pub fn local_dummy_credentials(&self) -> bool {
+        match self.auth_token.as_deref() {
+            None => true,
+            Some(token) => token == DEFAULT_CACHE_AUTH_TOKEN,
+        }
+    }
+
+    pub fn transit_encryption_enabled(&self) -> bool {
+        self.transit_encryption_enabled
+    }
+
+    pub fn cluster_mode(&self) -> bool {
+        self.cluster_mode
+    }
+
+    pub fn num_node_groups(&self) -> u16 {
+        if !self.cluster_mode {
+            return 1;
+        }
+        self.num_node_groups
+            .unwrap_or(DEFAULT_REDIS_NUM_NODE_GROUPS)
+    }
+
+    pub fn replicas_per_node_group(&self) -> u16 {
+        if !self.cluster_mode {
+            return 0;
+        }
+        self.replicas_per_node_group.unwrap_or(0)
+    }
+
+    pub fn engine_port(&self) -> u16 {
+        self.port.unwrap_or_else(|| self.engine.default_port())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemcachedConfig {
+    enabled: bool,
+    port: Option<u16>,
+    engine_version: String,
+    node_type: String,
+    num_cache_nodes: u16,
+    instance_identifier: Option<String>,
+}
+
+impl MemcachedConfig {
+    pub fn new(enabled: bool, port: Option<i64>) -> Result<Self, EtherError> {
+        Self::from_parts(enabled, port, None, None, None, None)
+    }
+
+    pub fn from_parts(
+        enabled: bool,
+        port: Option<i64>,
+        engine_version: Option<String>,
+        node_type: Option<String>,
+        num_cache_nodes: Option<i64>,
+        instance_identifier: Option<String>,
+    ) -> Result<Self, EtherError> {
+        let port = validate_optional_port("[services.memcached].port", port)?;
+        let engine_version = match validate_optional_string(
+            "[services.memcached].engine_version",
+            engine_version,
+        )? {
+            Some(value) => value,
+            None => DEFAULT_MEMCACHED_ENGINE_VERSION.to_string(),
+        };
+        let node_type = match validate_optional_string("[services.memcached].node_type", node_type)?
+        {
+            Some(value) => value,
+            None => DEFAULT_CACHE_NODE_TYPE.to_string(),
+        };
+        let num_cache_nodes = match num_cache_nodes {
+            Some(value) => {
+                if !(1..=40).contains(&value) {
+                    return Err(EtherError::InvalidManifest(format!(
+                        "[services.memcached].num_cache_nodes must be in range 1..=40 (got {value})"
+                    )));
+                }
+                value as u16
+            }
+            None => DEFAULT_MEMCACHED_NUM_CACHE_NODES,
+        };
+        let instance_identifier = match instance_identifier {
+            Some(raw) => Some(validate_instance_identifier_for(
+                "[services.memcached].instance_identifier",
+                raw.trim(),
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            enabled,
+            port,
+            engine_version,
+            node_type,
+            num_cache_nodes,
+            instance_identifier,
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    pub fn engine_port(&self) -> u16 {
+        self.port.unwrap_or(DEFAULT_MEMCACHED_PORT)
+    }
+
+    pub fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    pub fn node_type(&self) -> &str {
+        &self.node_type
+    }
+
+    pub fn num_cache_nodes(&self) -> u16 {
+        self.num_cache_nodes
+    }
+
+    pub fn instance_identifier(&self) -> Option<&str> {
+        self.instance_identifier.as_deref()
+    }
+}
+
+fn validate_auth_token(field: &str, raw: &str) -> Result<(), EtherError> {
+    if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err(EtherError::InvalidManifest(format!(
+            "{field} must be 1..=128 printable ASCII non-whitespace characters"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1361,5 +1691,344 @@ mod tests {
         .expect("whitespace sql");
         assert!(whitespace.seed_statements().is_empty());
         assert!(!whitespace.has_seed_statements());
+    }
+
+    #[test]
+    fn redis_service_defaults_engine_validation_and_tls_auth_rules() {
+        let defaults = RedisConfig::new(true, None, None).expect("default redis");
+        assert!(defaults.enabled());
+        assert_eq!(defaults.engine(), CacheEngine::Redis);
+        assert_eq!(defaults.engine_version(), "7.0.12");
+        assert_eq!(defaults.node_type(), "cache.t3.micro");
+        assert_eq!(defaults.port(), None);
+        assert_eq!(defaults.engine_port(), 6379);
+        assert!(!defaults.transit_encryption_enabled());
+        assert!(!defaults.cluster_mode());
+        assert_eq!(defaults.num_node_groups(), 1);
+        assert_eq!(defaults.replicas_per_node_group(), 0);
+        assert_eq!(defaults.resolved_auth_token(), None);
+        assert!(!defaults.auth_enabled());
+        assert!(defaults.local_dummy_credentials());
+        assert_eq!(defaults.image(), None);
+        assert_eq!(defaults.instance_identifier(), None);
+
+        let valkey = RedisConfig::from_parts(
+            true, None, None, "valkey", None, None, None, None, false, false, None, None,
+        )
+        .expect("valkey defaults");
+        assert_eq!(valkey.engine(), CacheEngine::Valkey);
+        assert_eq!(valkey.engine_version(), "8.0");
+
+        let bad_engine = RedisConfig::from_parts(
+            true, None, None, "bogus", None, None, None, None, false, false, None, None,
+        )
+        .expect_err("bad engine");
+        assert!(matches!(bad_engine, EtherError::InvalidManifest(_)));
+        let message = bad_engine.to_string();
+        assert!(message.contains("[services.redis].engine"), "{message}");
+        assert!(message.contains("bogus"), "{message}");
+
+        let memcached_engine = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "memcached",
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect_err("memcached engine");
+        assert!(memcached_engine
+            .to_string()
+            .contains("[services.redis].engine"));
+
+        for port in [0, 70000] {
+            let error = RedisConfig::from_parts(
+                true,
+                None,
+                Some(port),
+                "redis",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+            )
+            .expect_err("invalid port");
+            assert!(matches!(error, EtherError::InvalidManifest(_)));
+            assert!(error.to_string().contains("[services.redis].port"));
+        }
+
+        for (version, node_type, field) in [
+            (Some(String::new()), None, "engine_version"),
+            (None, Some("   ".to_string()), "node_type"),
+        ] {
+            let error = RedisConfig::from_parts(
+                true, None, None, "redis", version, node_type, None, None, false, false, None, None,
+            )
+            .expect_err("empty fields");
+            assert!(error
+                .to_string()
+                .contains(&format!("[services.redis].{field}")));
+        }
+
+        let invalid_identifier = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            Some("INVALID".to_string()),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect_err("invalid identifier");
+        assert!(invalid_identifier
+            .to_string()
+            .contains("[services.redis].instance_identifier"));
+
+        let token_without_tls = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            Some("token".to_string()),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect_err("token without tls");
+        assert!(matches!(token_without_tls, EtherError::InvalidManifest(_)));
+        let message = token_without_tls.to_string();
+        assert!(
+            message.contains("transit_encryption_enabled") && message.contains("auth_token"),
+            "{message}"
+        );
+
+        for empty in ["", "   "] {
+            let error = RedisConfig::from_parts(
+                true,
+                None,
+                None,
+                "redis",
+                None,
+                None,
+                None,
+                Some(empty.to_string()),
+                true,
+                false,
+                None,
+                None,
+            )
+            .expect_err("invalid token");
+            assert!(error.to_string().contains("[services.redis].auth_token"));
+        }
+
+        let tls_dummy = RedisConfig::from_parts(
+            true, None, None, "redis", None, None, None, None, true, false, None, None,
+        )
+        .expect("tls dummy");
+        assert_eq!(tls_dummy.resolved_auth_token(), Some("ether-local"));
+        assert!(tls_dummy.auth_enabled());
+        assert!(tls_dummy.local_dummy_credentials());
+
+        let tls_custom = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            Some("custom-token".to_string()),
+            true,
+            false,
+            None,
+            None,
+        )
+        .expect("tls custom");
+        assert_eq!(tls_custom.resolved_auth_token(), Some("custom-token"));
+        assert!(tls_custom.auth_enabled());
+        assert!(!tls_custom.local_dummy_credentials());
+        assert_eq!(tls_custom.auth_token(), Some("custom-token"));
+
+        let cluster = RedisConfig::from_parts(
+            true, None, None, "redis", None, None, None, None, false, true, None, None,
+        )
+        .expect("cluster defaults");
+        assert!(cluster.cluster_mode());
+        assert_eq!(cluster.num_node_groups(), 3);
+        assert_eq!(cluster.replicas_per_node_group(), 0);
+
+        let cluster_explicit = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            Some(3),
+            Some(1),
+        )
+        .expect("cluster explicit");
+        assert_eq!(cluster_explicit.num_node_groups(), 3);
+        assert_eq!(cluster_explicit.replicas_per_node_group(), 1);
+
+        for invalid_groups in [1, 2, 501] {
+            let error = RedisConfig::from_parts(
+                true,
+                None,
+                None,
+                "redis",
+                None,
+                None,
+                None,
+                None,
+                false,
+                true,
+                Some(invalid_groups),
+                None,
+            )
+            .expect_err("invalid node groups");
+            assert!(matches!(error, EtherError::InvalidManifest(_)));
+            assert!(error
+                .to_string()
+                .contains("[services.redis].num_node_groups"));
+        }
+        let invalid_replicas = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            Some(3),
+            Some(6),
+        )
+        .expect_err("invalid replicas");
+        assert!(invalid_replicas
+            .to_string()
+            .contains("[services.redis].replicas_per_node_group"));
+
+        let groups_without_cluster = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(3),
+            None,
+        )
+        .expect_err("groups without cluster");
+        assert!(groups_without_cluster
+            .to_string()
+            .contains("[services.redis].num_node_groups"));
+
+        let replicas_without_cluster = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            Some(0),
+        )
+        .expect_err("replicas without cluster");
+        assert!(replicas_without_cluster
+            .to_string()
+            .contains("[services.redis].replicas_per_node_group"));
+    }
+
+    #[test]
+    fn memcached_service_defaults_validation_and_services_configuration() {
+        let defaults = MemcachedConfig::new(true, None).expect("default memcached");
+        assert!(defaults.enabled());
+        assert_eq!(defaults.port(), None);
+        assert_eq!(defaults.engine_port(), 11211);
+        assert_eq!(defaults.engine_version(), "1.6.17");
+        assert_eq!(defaults.node_type(), "cache.t3.micro");
+        assert_eq!(defaults.num_cache_nodes(), 1);
+        assert_eq!(defaults.instance_identifier(), None);
+
+        let configured = MemcachedConfig::from_parts(
+            true,
+            Some(11212),
+            None,
+            None,
+            Some(3),
+            Some("custom-memcached".to_string()),
+        )
+        .expect("configured memcached");
+        assert_eq!(configured.port(), Some(11212));
+        assert_eq!(configured.engine_port(), 11212);
+        assert_eq!(configured.num_cache_nodes(), 3);
+        assert_eq!(configured.instance_identifier(), Some("custom-memcached"));
+
+        for port in [0, 70000] {
+            let error = MemcachedConfig::new(true, Some(port)).expect_err("bad port");
+            assert!(error.to_string().contains("[services.memcached].port"));
+        }
+        for (version, node_type, field) in [
+            (Some(String::new()), None, "engine_version"),
+            (None, Some(" ".to_string()), "node_type"),
+        ] {
+            let error = MemcachedConfig::from_parts(true, None, version, node_type, None, None)
+                .expect_err("empty strings");
+            assert!(error
+                .to_string()
+                .contains(&format!("[services.memcached].{field}")));
+        }
+        for nodes in [0, 41] {
+            let error = MemcachedConfig::from_parts(true, None, None, None, Some(nodes), None)
+                .expect_err("bad node count");
+            assert!(error
+                .to_string()
+                .contains("[services.memcached].num_cache_nodes"));
+        }
+        let error =
+            MemcachedConfig::from_parts(true, None, None, None, None, Some("BAD".to_string()))
+                .expect_err("bad identifier");
+        assert!(error
+            .to_string()
+            .contains("[services.memcached].instance_identifier"));
+
+        let services = ServicesConfig::new(None, None).with_memcached(Some(defaults.clone()));
+        assert_eq!(services.memcached(), Some(&defaults));
+        let two_arg = ServicesConfig::new(None, None);
+        assert!(two_arg.memcached().is_none());
     }
 }

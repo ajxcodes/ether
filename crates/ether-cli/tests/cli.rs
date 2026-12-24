@@ -720,6 +720,24 @@ mod mock_support {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    #[derive(Clone)]
+    pub struct MockCacheCluster {
+        pub engine: String,
+        pub port: u16,
+        pub num_cache_nodes: u16,
+        pub auth_token_enabled: bool,
+        pub transit_encryption_enabled: bool,
+    }
+
+    #[derive(Clone)]
+    pub struct MockReplicationGroup {
+        pub engine: String,
+        pub num_node_groups: u16,
+        pub replicas_per_node_group: u16,
+        pub auth_token_enabled: bool,
+        pub transit_encryption_enabled: bool,
+    }
+
     pub struct MockState {
         pub alive: bool,
         pub port: u16,
@@ -732,6 +750,8 @@ mod mock_support {
         pub rds_port: u16,
         pub rds_actions: Vec<String>,
         pub rds_post_bodies: Vec<String>,
+        pub cache_clusters: BTreeMap<String, MockCacheCluster>,
+        pub replication_groups: BTreeMap<String, MockReplicationGroup>,
     }
 
     fn percent_decode(value: &str) -> String {
@@ -772,6 +792,63 @@ mod mock_support {
     fn rds_mock_instance_xml(identifier: &str, engine: &str, port: u16, status: &str) -> String {
         format!(
             "<DBInstance><DBInstanceIdentifier>{identifier}</DBInstanceIdentifier><DBInstanceStatus>{status}</DBInstanceStatus><Engine>{engine}</Engine><EngineVersion>16</EngineVersion><DBInstanceClass>db.t3.micro</DBInstanceClass><AllocatedStorage>20</AllocatedStorage><MasterUsername>ether</MasterUsername><DBName>ether</DBName><DBInstanceArn>arn:aws:rds:us-east-1:000000000000:db:{identifier}</DBInstanceArn><Endpoint><Address>rds-internal</Address><Port>{port}</Port></Endpoint></DBInstance>"
+        )
+    }
+
+    fn rds_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>"
+        )
+    }
+
+    fn cache_cluster_mock_xml(
+        identifier: &str,
+        cluster: &MockCacheCluster,
+        status: &str,
+    ) -> String {
+        format!(
+            "<CacheCluster><CacheClusterId>{identifier}</CacheClusterId><CacheClusterStatus>{status}</CacheClusterStatus><Engine>{}</Engine><EngineVersion>{}</EngineVersion><CacheNodeType>cache.t3.micro</CacheNodeType><NumCacheNodes>{}</NumCacheNodes><ARN>arn:aws:elasticache:us-east-1:000000000000:cluster:{identifier}</ARN><AuthTokenEnabled>{}</AuthTokenEnabled><TransitEncryptionEnabled>{}</TransitEncryptionEnabled><CacheNodes><CacheNode><Endpoint><Address>cache-internal</Address><Port>{}</Port></Endpoint></CacheNode></CacheNodes></CacheCluster>",
+            cluster.engine,
+            if cluster.engine == "memcached" { "1.6.17" } else { "7.0.12" },
+            cluster.num_cache_nodes,
+            cluster.auth_token_enabled,
+            cluster.transit_encryption_enabled,
+            cluster.port,
+        )
+    }
+
+    fn describe_cache_clusters_mock_response(cluster_xml: &str) -> String {
+        format!(
+            "<DescribeCacheClustersResponse><DescribeCacheClustersResult><CacheClusters>{cluster_xml}</CacheClusters></DescribeCacheClustersResult></DescribeCacheClustersResponse>"
+        )
+    }
+
+    fn replication_group_mock_xml(
+        identifier: &str,
+        group: &MockReplicationGroup,
+        status: &str,
+    ) -> String {
+        let mut node_groups = String::new();
+        for index in 0..group.num_node_groups {
+            node_groups.push_str(&format!(
+                "<NodeGroup><PrimaryEndpoint><Address>172.18.0.{}</Address><Port>6379</Port></PrimaryEndpoint></NodeGroup>",
+                11 + index
+            ));
+        }
+        format!(
+            "<ReplicationGroup><ReplicationGroupId>{identifier}</ReplicationGroupId><Status>{status}</Status><Engine>{}</Engine><EngineVersion>{}</EngineVersion><CacheNodeType>cache.t3.micro</CacheNodeType><ClusterEnabled>true</ClusterEnabled><ClusterMode>enabled</ClusterMode><NumNodeGroups>{}</NumNodeGroups><ReplicasPerNodeGroup>{}</ReplicasPerNodeGroup><AuthTokenEnabled>{}</AuthTokenEnabled><TransitEncryptionEnabled>{}</TransitEncryptionEnabled><ARN>arn:aws:elasticache:us-east-1:000000000000:replicationgroup:{identifier}</ARN><ConfigurationEndpoint><Address>172.18.0.10</Address><Port>6379</Port></ConfigurationEndpoint><NodeGroups>{node_groups}</NodeGroups></ReplicationGroup>",
+            group.engine,
+            if group.engine == "valkey" { "8.0" } else { "7.0.12" },
+            group.num_node_groups,
+            group.replicas_per_node_group,
+            group.auth_token_enabled,
+            group.transit_encryption_enabled,
+        )
+    }
+
+    fn describe_replication_groups_mock_response(group_xml: &str) -> String {
+        format!(
+            "<DescribeReplicationGroupsResponse><DescribeReplicationGroupsResult><ReplicationGroups>{group_xml}</ReplicationGroups></DescribeReplicationGroupsResult></DescribeReplicationGroupsResponse>"
         )
     }
 
@@ -850,6 +927,170 @@ mod mock_support {
                 "application/xml",
                 b"<ExecuteStatementResponse><ExecuteStatementResult><records>[]</records></ExecuteStatementResult></ExecuteStatementResponse>".to_vec(),
             ),
+            "DescribeCacheClusters" => {
+                let identifier = params
+                    .get("CacheClusterId")
+                    .cloned()
+                    .unwrap_or_default();
+                let Some(cluster) = guard.cache_clusters.get(&identifier).cloned() else {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("CacheClusterNotFound", "not found").into_bytes(),
+                    );
+                };
+                let cluster_xml = cache_cluster_mock_xml(&identifier, &cluster, "available");
+                (
+                    200,
+                    "application/xml",
+                    describe_cache_clusters_mock_response(&cluster_xml).into_bytes(),
+                )
+            }
+            "CreateCacheCluster" => {
+                let identifier = params
+                    .get("CacheClusterId")
+                    .cloned()
+                    .unwrap_or_default();
+                if guard.cache_clusters.contains_key(&identifier) {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("CacheClusterAlreadyExists", "already exists")
+                            .into_bytes(),
+                    );
+                }
+                let cluster = MockCacheCluster {
+                    engine: params
+                        .get("Engine")
+                        .cloned()
+                        .unwrap_or_else(|| "redis".to_string()),
+                    port: params
+                        .get("Port")
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or(6379),
+                    num_cache_nodes: params
+                        .get("NumCacheNodes")
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or(1),
+                    auth_token_enabled: params.contains_key("AuthToken"),
+                    transit_encryption_enabled: params
+                        .get("TransitEncryptionEnabled")
+                        .is_some_and(|value| value == "true"),
+                };
+                guard
+                    .cache_clusters
+                    .insert(identifier.clone(), cluster.clone());
+                let cluster_xml = cache_cluster_mock_xml(&identifier, &cluster, "creating");
+                (
+                    200,
+                    "application/xml",
+                    format!(
+                        "<CreateCacheClusterResponse><CreateCacheClusterResult>{cluster_xml}</CreateCacheClusterResult></CreateCacheClusterResponse>"
+                    )
+                    .into_bytes(),
+                )
+            }
+            "DeleteCacheCluster" => {
+                let identifier = params
+                    .get("CacheClusterId")
+                    .cloned()
+                    .unwrap_or_default();
+                if guard.cache_clusters.remove(&identifier).is_none() {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("CacheClusterNotFound", "not found").into_bytes(),
+                    );
+                }
+                (
+                    200,
+                    "application/xml",
+                    b"<DeleteCacheClusterResponse><DeleteCacheClusterResult/></DeleteCacheClusterResponse>".to_vec(),
+                )
+            }
+            "DescribeReplicationGroups" => {
+                let identifier = params
+                    .get("ReplicationGroupId")
+                    .cloned()
+                    .unwrap_or_default();
+                let Some(group) = guard.replication_groups.get(&identifier).cloned() else {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("ReplicationGroupNotFoundFault", "not found")
+                            .into_bytes(),
+                    );
+                };
+                let group_xml = replication_group_mock_xml(&identifier, &group, "available");
+                (
+                    200,
+                    "application/xml",
+                    describe_replication_groups_mock_response(&group_xml).into_bytes(),
+                )
+            }
+            "CreateReplicationGroup" => {
+                let identifier = params
+                    .get("ReplicationGroupId")
+                    .cloned()
+                    .unwrap_or_default();
+                if guard.replication_groups.contains_key(&identifier) {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("ReplicationGroupAlreadyExists", "already exists")
+                            .into_bytes(),
+                    );
+                }
+                let group = MockReplicationGroup {
+                    engine: params
+                        .get("Engine")
+                        .cloned()
+                        .unwrap_or_else(|| "redis".to_string()),
+                    num_node_groups: params
+                        .get("NumNodeGroups")
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or(1),
+                    replicas_per_node_group: params
+                        .get("ReplicasPerNodeGroup")
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or(0),
+                    auth_token_enabled: params.contains_key("AuthToken"),
+                    transit_encryption_enabled: params
+                        .get("TransitEncryptionEnabled")
+                        .is_some_and(|value| value == "true"),
+                };
+                guard
+                    .replication_groups
+                    .insert(identifier.clone(), group.clone());
+                let group_xml = replication_group_mock_xml(&identifier, &group, "creating");
+                (
+                    200,
+                    "application/xml",
+                    format!(
+                        "<CreateReplicationGroupResponse><CreateReplicationGroupResult>{group_xml}</CreateReplicationGroupResult></CreateReplicationGroupResponse>"
+                    )
+                    .into_bytes(),
+                )
+            }
+            "DeleteReplicationGroup" => {
+                let identifier = params
+                    .get("ReplicationGroupId")
+                    .cloned()
+                    .unwrap_or_default();
+                if guard.replication_groups.remove(&identifier).is_none() {
+                    return (
+                        400,
+                        "application/xml",
+                        cache_error_xml("ReplicationGroupNotFoundFault", "not found")
+                            .into_bytes(),
+                    );
+                }
+                (
+                    200,
+                    "application/xml",
+                    b"<DeleteReplicationGroupResponse><DeleteReplicationGroupResult/></DeleteReplicationGroupResponse>".to_vec(),
+                )
+            }
             _ => (
                 400,
                 "application/xml",
@@ -859,6 +1100,10 @@ mod mock_support {
                 .into_bytes(),
             ),
         }
+    }
+
+    fn cache_error_xml(code: &str, message: &str) -> String {
+        rds_error_xml(code, message)
     }
 
     fn reason_phrase(status: u16) -> &'static str {
@@ -1124,6 +1369,8 @@ mod mock_support {
             rds_port: 0,
             rds_actions: Vec::new(),
             rds_post_bodies: Vec::new(),
+            cache_clusters: BTreeMap::new(),
+            replication_groups: BTreeMap::new(),
         }));
 
         let unix = UnixListener::bind(socket_path).expect("bind mock unix socket");
@@ -2364,6 +2611,450 @@ fn status_down_prune_json_report_rds_cleanup_without_changing_no_database_shape(
     );
     assert_json_fields_in_order(
         &prune_raw,
+        "\"data\":{",
+        &[
+            "worktree",
+            "edition",
+            "removed_sandboxes",
+            "removed_networks",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_reports_redis_memcached_metadata_env_order_and_bindings() {
+    let workspace = TempWorkspace::new("ether-cli-up-cache");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nelasticache_base_port = 16500\nservices = [\"s3\", \"dynamodb\"]\n\n[services.redis]\nenabled = true\n\n[services.memcached]\nenabled = true\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&raw);
+    assert!(raw.contains("\"services\":{\"redis\":{"), "{raw}");
+    assert!(
+        raw.find("\"redis\":{").expect("redis") < raw.find("\"memcached\":{").expect("memcached"),
+        "{raw}"
+    );
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    let redis = &data["services"]["redis"];
+    assert_json_fields_in_order(
+        &raw,
+        "\"services\":{\"redis\":{",
+        &[
+            "engine",
+            "engine_version",
+            "node_type",
+            "instance_identifier",
+            "host",
+            "port",
+            "cluster_mode",
+            "cluster_endpoints",
+            "num_node_groups",
+            "replicas_per_node_group",
+            "auth_token_enabled",
+            "local_dummy_credentials",
+            "transit_encryption_enabled",
+            "status",
+            "available",
+        ],
+    );
+    assert_eq!(redis["engine"], "redis");
+    assert_eq!(redis["engine_version"], "7.0.12");
+    assert_eq!(redis["node_type"], "cache.t3.micro");
+    assert_eq!(redis["instance_identifier"], "ether-ether-redis");
+    assert_eq!(redis["host"], "127.0.0.1");
+    assert_eq!(redis["port"], 16500);
+    assert_eq!(redis["cluster_mode"], false);
+    assert_eq!(redis["cluster_endpoints"], serde_json::json!([]));
+    assert_eq!(redis["num_node_groups"], 1);
+    assert_eq!(redis["replicas_per_node_group"], 0);
+    assert_eq!(redis["auth_token_enabled"], false);
+    assert_eq!(redis["transit_encryption_enabled"], false);
+    assert_eq!(redis["status"], "available");
+    assert_eq!(redis["available"], true);
+    assert!(redis.get("auth_token").is_none(), "{redis}");
+
+    let memcached = &data["services"]["memcached"];
+    assert_json_fields_in_order(
+        &raw,
+        "\"memcached\":{",
+        &[
+            "engine",
+            "engine_version",
+            "node_type",
+            "instance_identifier",
+            "host",
+            "port",
+            "num_cache_nodes",
+            "endpoints",
+            "status",
+            "available",
+        ],
+    );
+    assert_eq!(memcached["engine"], "memcached");
+    assert_eq!(memcached["engine_version"], "1.6.17");
+    assert_eq!(memcached["node_type"], "cache.t3.micro");
+    assert_eq!(memcached["instance_identifier"], "ether-ether-memcached");
+    assert_eq!(memcached["host"], "127.0.0.1");
+    assert_eq!(memcached["port"], 16501);
+    assert_eq!(memcached["num_cache_nodes"], 1);
+    assert_eq!(
+        memcached["endpoints"],
+        serde_json::json!(["127.0.0.1:16501"])
+    );
+    assert_eq!(memcached["status"], "available");
+    assert_eq!(memcached["available"], true);
+
+    assert_json_fields_in_order(
+        &raw,
+        "\"env\":{",
+        &[
+            "AWS_ENDPOINT_URL",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "ETHER_SANDBOX_ID",
+            "REDIS_URL",
+            "REDIS_HOST",
+            "REDIS_PORT",
+            "MEMCACHED_SERVERS",
+            "MEMCACHED_HOST",
+            "MEMCACHED_PORT",
+        ],
+    );
+    assert_eq!(data["env"]["REDIS_URL"], "redis://127.0.0.1:16500/0");
+    assert_eq!(data["env"]["REDIS_HOST"], "127.0.0.1");
+    assert_eq!(data["env"]["REDIS_PORT"], "16500");
+    assert_eq!(data["env"]["MEMCACHED_SERVERS"], "127.0.0.1:16501");
+    assert_eq!(data["env"]["MEMCACHED_HOST"], "127.0.0.1");
+    assert_eq!(data["env"]["MEMCACHED_PORT"], "16501");
+
+    let checkpoint_raw = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(checkpoint_raw.contains("\"redis\":{"), "{checkpoint_raw}");
+    assert!(
+        checkpoint_raw.contains("\"memcached\":{"),
+        "{checkpoint_raw}"
+    );
+    let checkpoint = parse_json(&checkpoint_raw);
+    assert_eq!(
+        checkpoint["redis"]["instance_identifier"],
+        "ether-ether-redis"
+    );
+    assert_eq!(
+        checkpoint["memcached"]["instance_identifier"],
+        "ether-ether-memcached"
+    );
+
+    let creates = state
+        .lock()
+        .expect("state mutex")
+        .rds_actions
+        .iter()
+        .filter(|action| action.as_str() == "CreateCacheCluster")
+        .count();
+    assert_eq!(creates, 2, "one cluster per cache service");
+    let bodies = state.lock().expect("state mutex").rds_post_bodies.clone();
+    assert!(bodies.iter().any(|body| {
+        body.contains("Action=CreateCacheCluster")
+            && body.contains("CacheClusterId=ether-ether-redis")
+            && body.contains("Engine=redis")
+    }));
+    assert!(bodies.iter().any(|body| {
+        body.contains("Action=CreateCacheCluster")
+            && body.contains("CacheClusterId=ether-ether-memcached")
+            && body.contains("Engine=memcached")
+    }));
+
+    let second = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_eq!(parse_json(&second)["ok"], true);
+    let creates_after = state
+        .lock()
+        .expect("state mutex")
+        .rds_actions
+        .iter()
+        .filter(|action| action.as_str() == "CreateCacheCluster")
+        .count();
+    assert_eq!(creates_after, 2, "second up must not create again");
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_uses_valkey_tls_redacts_custom_auth_token_and_cluster_metadata() {
+    let workspace = TempWorkspace::new("ether-cli-up-valkey");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nelasticache_base_port = 16500\nservices = [\"s3\", \"dynamodb\"]\n\n[services.redis]\nenabled = true\nengine = \"valkey\"\ntransit_encryption_enabled = true\nauth_token = \"super-secret-token\"\ncluster_mode = true\nnum_node_groups = 3\nreplicas_per_node_group = 1\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert_envelope_key_order(&raw);
+    assert!(!raw.contains("super-secret-token"), "{raw}");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let redis = &value["data"]["services"]["redis"];
+    assert_eq!(redis["engine"], "valkey");
+    assert_eq!(redis["cluster_mode"], true);
+    assert_eq!(
+        redis["cluster_endpoints"].as_array().expect("array").len(),
+        3
+    );
+    assert_eq!(redis["auth_token"], "<redacted>");
+    assert_eq!(redis["local_dummy_credentials"], false);
+    assert_eq!(redis["transit_encryption_enabled"], true);
+    assert_eq!(redis["auth_token_enabled"], true);
+    assert_eq!(redis["num_node_groups"], 3);
+    assert_eq!(redis["replicas_per_node_group"], 1);
+    assert_eq!(redis["status"], "available");
+    assert_eq!(redis["available"], true);
+    let env_data = &value["data"]["env"];
+    let redis_url = env_data["REDIS_URL"].as_str().expect("redis url");
+    assert!(redis_url.starts_with("rediss://"), "{redis_url}");
+    assert!(redis_url.contains("%3Credacted%3E"), "{redis_url}");
+    assert!(!redis_url.contains("super-secret-token"), "{redis_url}");
+    assert_eq!(env_data["REDIS_PASSWORD"], "<redacted>");
+    assert_eq!(env_data["REDIS_TLS"], "true");
+
+    let events = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+        .expect("events");
+    assert!(!events.contains("super-secret-token"), "{events}");
+    let checkpoint = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(!checkpoint.contains("super-secret-token"), "{checkpoint}");
+    let bodies = state.lock().expect("state mutex").rds_post_bodies.clone();
+    assert!(bodies.iter().any(|body| {
+        body.contains("Action=CreateReplicationGroup")
+            && body.contains("NumNodeGroups=3")
+            && body.contains("ReplicasPerNodeGroup=1")
+            && body.contains("AuthToken=super-secret-token")
+    }));
+
+    let tls_workspace = TempWorkspace::new("ether-cli-up-tls-dummy");
+    let tls_socket = tls_workspace.path().join("runtime.sock");
+    let (tls_port, _tls_state) = mock_support::spawn_mock_server(&tls_socket);
+    fs::write(
+        tls_workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {tls_port}\nelasticache_base_port = 16500\nservices = [\"s3\", \"dynamodb\"]\n\n[services.redis]\nenabled = true\ntransit_encryption_enabled = true\n"
+        ),
+    )
+    .expect("write tls manifest");
+    let tls_socket_string = tls_socket.to_string_lossy().into_owned();
+    let tls_env = [("ETHER_CONTAINER_SOCKET", tls_socket_string.as_str())];
+    let tls_raw = stdout(ether_in_with_env(
+        tls_workspace.path(),
+        &["up", "--json"],
+        &tls_env,
+        &["DOCKER_HOST"],
+    ));
+    let tls_value = parse_json(&tls_raw);
+    assert_eq!(tls_value["ok"], true);
+    assert_eq!(tls_value["data"]["env"]["REDIS_PASSWORD"], "ether-local");
+    assert_eq!(
+        tls_value["data"]["services"]["redis"]["local_dummy_credentials"],
+        true
+    );
+    assert_eq!(
+        tls_value["data"]["services"]["redis"]["auth_token"],
+        "ether-local"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_down_prune_json_report_cache_cleanup_without_changing_no_cache_shape() {
+    let workspace = TempWorkspace::new("ether-cli-cache-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"ether\"\nstartup_timeout_ms = 5000\n\n[cloud.ministack]\nport = {port}\nelasticache_base_port = 16500\nservices = [\"s3\", \"dynamodb\"]\n\n[services.redis]\nenabled = true\n\n[services.memcached]\nenabled = true\n"
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let remove = ["DOCKER_HOST"];
+
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_eq!(parse_json(&up_raw)["ok"], true);
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&status_raw);
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["redis"]["engine"], "redis");
+    assert_eq!(
+        status["data"]["redis"]["instance_identifier"],
+        "ether-ether-redis"
+    );
+    assert_eq!(status["data"]["redis"]["host"], "127.0.0.1");
+    assert_eq!(status["data"]["redis"]["port"], 16500);
+    assert_eq!(status["data"]["redis"]["cluster_mode"], false);
+    assert_eq!(
+        status["data"]["redis"]["cluster_endpoints"],
+        serde_json::json!([])
+    );
+    assert_eq!(status["data"]["redis"]["status"], "available");
+    assert_eq!(status["data"]["redis"]["available"], true);
+    assert_eq!(status["data"]["memcached"]["engine"], "memcached");
+    assert_eq!(
+        status["data"]["memcached"]["instance_identifier"],
+        "ether-ether-memcached"
+    );
+    assert_eq!(status["data"]["memcached"]["port"], 16501);
+    assert_eq!(
+        status["data"]["memcached"]["endpoints"],
+        serde_json::json!(["127.0.0.1:16501"])
+    );
+    assert_eq!(status["data"]["memcached"]["status"], "available");
+    assert_eq!(status["data"]["memcached"]["available"], true);
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&down_raw);
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    assert_eq!(down["data"]["redis_instance"], "ether-ether-redis");
+    assert_eq!(down["data"]["memcached_instance"], "ether-ether-memcached");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &remove,
+    ));
+    assert_envelope_key_order(&prune_raw);
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(
+        prune["data"]["removed_cache_instances"],
+        serde_json::json!(["ether-ether-memcached", "ether-ether-redis"])
+    );
+    assert_eq!(
+        prune["data"]["removed_sandboxes"],
+        serde_json::json!(["ether"])
+    );
+    let guard = state.lock().expect("state mutex");
+    assert!(guard.cache_clusters.is_empty());
+    drop(guard);
+
+    let plain = TempWorkspace::new("ether-cli-no-cache-shape");
+    let missing = plain.path().join("missing.sock");
+    let missing_string = missing.to_string_lossy().into_owned();
+    let plain_env = [("ETHER_CONTAINER_SOCKET", missing_string.as_str())];
+    let plain_status = stdout(ether_in_with_env(
+        plain.path(),
+        &["status", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    let plain_down = stdout(ether_in_with_env(
+        plain.path(),
+        &["down", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    let plain_prune = stdout(ether_in_with_env(
+        plain.path(),
+        &["prune", "--all", "--json"],
+        &plain_env,
+        &remove,
+    ));
+    for raw in [&plain_status, &plain_down, &plain_prune] {
+        for forbidden in [
+            "\"redis\"",
+            "\"memcached\"",
+            "\"redis_instance\"",
+            "\"memcached_instance\"",
+            "\"removed_cache_instances\"",
+            "\"services\"",
+        ] {
+            assert!(!raw.contains(forbidden), "unexpected {forbidden} in {raw}");
+        }
+    }
+    assert_json_fields_in_order(
+        &plain_status,
+        "\"data\":{",
+        &[
+            "status",
+            "worktree",
+            "edition",
+            "sandbox_id",
+            "container_id",
+            "container_name",
+            "container_running",
+            "container_state",
+            "health",
+            "uptime_seconds",
+            "ports",
+            "endpoint_url",
+        ],
+    );
+    assert_json_fields_in_order(
+        &plain_down,
+        "\"data\":{",
+        &[
+            "status",
+            "worktree",
+            "edition",
+            "sandbox_id",
+            "container_name",
+            "network_name",
+        ],
+    );
+    assert_json_fields_in_order(
+        &plain_prune,
         "\"data\":{",
         &[
             "worktree",

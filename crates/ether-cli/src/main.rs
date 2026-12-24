@@ -9,11 +9,12 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    build_edition, detect_container_runtime, ministack_endpoint_url, rds_instance_identifier,
-    DownUseCase, EtherCliError, EtherError, FileManifestLoader, FileSandboxStateRepository,
-    HttpMinistackClient, InitUseCase, JsonlSandboxEventSink, PruneScope, PruneUseCase,
-    RuntimeHealthReport, RuntimeStatus, SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock,
-    SystemWorkspaceFiles, UpUseCase, DEFAULT_MINISTACK_PORT,
+    build_edition, detect_container_runtime, memcached_instance_identifier, ministack_endpoint_url,
+    rds_instance_identifier, redis_instance_identifier, DownUseCase, EtherCliError, EtherError,
+    FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
+    JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
+    SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
+    DEFAULT_MINISTACK_PORT,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -199,6 +200,29 @@ async fn main() -> ExitCode {
                 }
                 _ => None,
             };
+            let mut cache_identifiers = Vec::new();
+            if let Some(redis) = manifest.services().redis() {
+                if redis.enabled() {
+                    match redis_instance_identifier(&id, redis.instance_identifier()) {
+                        Ok(identifier) => cache_identifiers.push(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+            }
+            if let Some(memcached) = manifest.services().memcached() {
+                if memcached.enabled() {
+                    match memcached_instance_identifier(&id, memcached.instance_identifier()) {
+                        Ok(identifier) => cache_identifiers.push(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+            }
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
@@ -206,6 +230,7 @@ async fn main() -> ExitCode {
             let result = DownUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
                 .with_cloud(&cloud)
                 .with_db_instance(database_identifier)
+                .with_cache_instances(cache_identifiers)
                 .execute(&id)
                 .await;
             match result {
@@ -310,6 +335,7 @@ async fn main() -> ExitCode {
             };
             let cloud = HttpMinistackClient::new();
             let mut db_instances = Vec::new();
+            let mut cache_instances = Vec::new();
             let endpoint_url = match FileManifestLoader::load_from_workspace(&cwd) {
                 Ok(manifest) => {
                     if let Some(postgres) = manifest.services().postgres() {
@@ -319,6 +345,27 @@ async fn main() -> ExitCode {
                                     rds_instance_identifier(&id, postgres.instance_identifier())
                                 {
                                     db_instances.push(identifier);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(id) = SandboxId::new(manifest.sandbox().name()) {
+                        if let Some(redis) = manifest.services().redis() {
+                            if redis.enabled() {
+                                if let Ok(identifier) =
+                                    redis_instance_identifier(&id, redis.instance_identifier())
+                                {
+                                    cache_instances.push(identifier);
+                                }
+                            }
+                        }
+                        if let Some(memcached) = manifest.services().memcached() {
+                            if memcached.enabled() {
+                                if let Ok(identifier) = memcached_instance_identifier(
+                                    &id,
+                                    memcached.instance_identifier(),
+                                ) {
+                                    cache_instances.push(identifier);
                                 }
                             }
                         }
@@ -335,6 +382,7 @@ async fn main() -> ExitCode {
                     .with_cloud(&cloud)
                     .with_endpoint_url(endpoint_url)
                     .with_db_instances(db_instances)
+                    .with_cache_instances(cache_instances)
                     .execute(scope)
                     .await;
             match result {
