@@ -1,17 +1,24 @@
 # Ether
 
-Ether is a declarative local cloud sandbox CLI and pure-Rust core crate. Phase 1
+Ether is a declarative local cloud sandbox CLI and pure-Rust core crate. Phase 1.5
 provides a deterministic six-command lifecycle (`doctor`, `init`, `up`, `down`,
 `status`, `prune`) for a single MiniStack sandbox with AWS-compatible S3,
-DynamoDB, SQS, EventBridge and Lambda endpoints, append-only JSONL lifecycle
-events, and a stable JSON envelope contract for `codeloop` (#100) and `codedeck`
-(#18).
+DynamoDB, SQS, SNS, EventBridge, Lambda, real RDS Postgres/MySQL (plus pgvector),
+ElastiCache Redis/Valkey/Memcached, ECS task containers, OpenSearch dataplane,
+and API Gateway v2 Lambda proxy routes, append-only JSONL lifecycle events with
+centralized redaction, and a stable JSON envelope contract for `codeloop` (#100)
+and `codedeck` (#18).
 
-Current version: **0.1.0**.
+Current version: **0.1.5**.
 
 ## Quickstart
 
-Build the workspace and run the full Phase 1 lifecycle from a project directory:
+Build the workspace and run the full Phase 1.5 lifecycle from a project directory.
+Docker (`/var/run/docker.sock`) or rootless Podman (`/run/user/$UID/podman/podman.sock`)
+is required for nested service containers; rootless Podman mounts the detected
+socket at `/var/run/docker.sock` with `:z` relabeling, and `DOCKER_HOST`
+selects an explicit socket. `ETHER_CONTAINER_SOCKET` and `DOCKER_HOST`
+participate in endpoint detection.
 
 ```bash
 cargo build --workspace
@@ -39,6 +46,14 @@ ether down --json
 ether prune --all --json
 ```
 
+The tracked fullstack smoke fixture uses the same `ether up --json` env bindings
+end-to-end (Postgres migrations, Redis/Memcached, Secrets Manager, S3, SQS/SNS/
+EventBridge, OpenSearch, API Gateway v2/Lambda, ECS) and is run by
+`scripts/smoke-fullstack.sh`; `scripts/smoke-cleanup-recovery.sh` covers failed
+`up`, externally killed nested containers, and MiniStack crashes while preserving
+unrelated user containers, networks, and volumes. Codeloop smoke-hook guidance is
+in `docs/codeloop-smoke-hooks.md`.
+
 The default sandbox id is `"ether"`. To exercise the issue-mandated
 `.ether/sandboxes/default.events.jsonl` path, set `name = "default"` in the
 `[sandbox]` section of `.ether.toml` before `ether up --json`; the live
@@ -59,9 +74,9 @@ Commands:
 | `doctor` | none (plus global flags) | Detect the container runtime endpoint and report health, engine, version, socket path, rootless mode, arch, OS, and remediation warnings. |
 | `init` | `--force` | Write a starter `.ether.toml` and add `.ether/` to `.gitignore`. Without `--force`, an existing `.ether.toml` is left unchanged. |
 | `up` | none (plus global flags) | Ensure the MiniStack image and network, start the sandbox container, wait for health, seed buckets/tables, record events, and print AWS environment bindings. |
-| `down` | none (plus global flags) | Stop and remove the sandbox container and bridge network, save a `STOPPED` checkpoint, and emit `SANDBOX_STOPPED`. |
+| `down` | none (plus global flags) | Delete cloud resources in reverse dependency order, sweep nested containers/networks/volumes, verify reaper cleanup, stop/remove the sandbox container and bridge network, save a `STOPPED` checkpoint, and emit `SANDBOX_STOPPED`. |
 | `status` | none (plus global flags) | Reconcile the checkpoint with runtime inspection and endpoint health, reporting state, container details, health, uptime, ports, and endpoint URL. |
-| `prune` | `--all`, `--sandbox <ID>` | Remove managed/orphaned sandbox containers, networks, and checkpoints, and emit `SANDBOX_PRUNED` for each removed sandbox. `--all` prunes every sandbox; `--sandbox <ID>` scopes removal to one sandbox id. |
+| `prune` | `--all`, `--sandbox <ID>` | Remove managed/orphaned sandbox containers, networks, volumes, cloud resources, and checkpoints, verify nested cleanup, and emit `SANDBOX_PRUNED` for each removed sandbox. `--all` prunes every sandbox; `--sandbox <ID>` scopes removal to one sandbox id without touching unrelated user resources. |
 
 ## Deterministic JSON Contract
 
@@ -185,12 +200,24 @@ When a database record is present, `down --json` appends optional
 `data.rds_instance` with the deleted RDS instance identifier; the checkpoint
 `database.status` becomes `deleted`. Cache records append optional
 `redis_instance` and `memcached_instance` after `rds_instance` and mark their
-checkpoint records `deleted`. Cleanup deletes the RDS instance through
-`DeleteDBInstance` and cache resources through `DeleteCacheCluster` or
-`DeleteReplicationGroup` while MiniStack is still running, verifies no nested
-RDS or ElastiCache (`ministack-elasticache`) container remains, then removes the
-sandbox container and network. Failures emit `SANDBOX_ERROR` and keep the
-resource retryable.
+checkpoint records `deleted`. Cleanup order is deterministic: cloud API deletes
+first (API Gateway, Lambda, OpenSearch, ECS, resources, cache, database), then a
+runtime sweep of nested containers, the sandbox container stop/remove, network
+removal, post-MiniStack-stop verification (including reaper leftovers and
+externally killed nested containers), and finally owned volume sweep/verification.
+Nested cleanup only touches resources owned by the sandbox (`ministack.instance=
+<id>:4566`, `ether.managed=true` + `ether.sandbox=<id>`, or exact sandbox ids/
+names), so another sandbox or unrelated user containers/networks/volumes are
+never deleted. If the MiniStack container is missing or stopped and the runtime
+sweep verifies no owned nested resources remain, unreachable cloud delete APIs
+are treated as already cleaned and `down` proceeds to `STOPPED`; if MiniStack is
+still reachable and a cloud delete fails, runtime cleanup still runs, events use
+`SANDBOX_ERROR`, the checkpoint stays retryable, and `SANDBOX_STOPPED` is
+skipped. Cleanup events are emitted in reverse service order
+(`API_GATEWAY_CLEANED`, `LAMBDA_CLEANED`, `OPENSEARCH_CLEANED`, `ECS_CLEANED`,
+`RESOURCES_CLEANED`, optional `CACHE_CLEANED`, `DATABASE_CLEANED`), then
+`NESTED_CLEANUP_VERIFIED`, then `SANDBOX_STOPPED`; no-service workspaces keep
+the plain `SANDBOX_STOPPED`-only sequence.
 
 ### `prune --json`
 
@@ -897,31 +924,52 @@ Gateway Lambda proxy route against the deterministic base URL.
   Each line is one compact object with fixed key order `schema_version`,
   `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
   `SANDBOX_INITIALIZED`, `IMAGE_VERIFIED`, `CONTAINER_STARTED`,
-  `HEALTHCHECK_PASSED`, `SEED_COMPLETED`, `RESOURCES_PROVISIONED`,
-  `RESOURCES_CLEANED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`, and
-  `SANDBOX_ERROR`. Resource events are emitted only when `.ether.toml`
-  declares resources, so no-resource workspaces keep the seven-event sequence.
-- Successful lifecycle order is five `up` events (`SANDBOX_INITIALIZED`,
-  `IMAGE_VERIFIED`, `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`,
-  `SEED_COMPLETED`), with `RESOURCES_PROVISIONED` inserted before
-  `SEED_COMPLETED` when resources are declared, then `RESOURCES_CLEANED` and
-  `SANDBOX_STOPPED` on `down`, then `SANDBOX_PRUNED` on `prune`. `status` emits
-  no events and `prune` keeps the append-only event file.
+  `HEALTHCHECK_PASSED`, `DATABASE_PROVISIONED`, `CACHE_PROVISIONED`,
+  `SEED_COMPLETED`, `RESOURCES_PROVISIONED`, `ECS_PROVISIONED`,
+  `OPENSEARCH_PROVISIONED`, `LAMBDA_PROVISIONED`, `API_GATEWAY_PROVISIONED`,
+  `API_GATEWAY_CLEANED`, `LAMBDA_CLEANED`, `OPENSEARCH_CLEANED`, `ECS_CLEANED`,
+  `RESOURCES_CLEANED`, `CACHE_CLEANED`, `DATABASE_CLEANED`,
+  `NESTED_CLEANUP_VERIFIED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`, and
+  `SANDBOX_ERROR`. Service events are emitted only for enabled/provisioned or
+  cleaned services, so no-service workspaces keep the seven-event sequence.
+- Successful lifecycle order is `SANDBOX_INITIALIZED`, `IMAGE_VERIFIED`,
+  `CONTAINER_STARTED`, `HEALTHCHECK_PASSED`, then optional
+  `DATABASE_PROVISIONED`, `CACHE_PROVISIONED`, `RESOURCES_PROVISIONED`,
+  `ECS_PROVISIONED`, `OPENSEARCH_PROVISIONED`, `LAMBDA_PROVISIONED`,
+  `API_GATEWAY_PROVISIONED`, then `SEED_COMPLETED`. `down` emits reverse
+  cleanup events, `NESTED_CLEANUP_VERIFIED`, then `SANDBOX_STOPPED`; `prune`
+  emits cleaned/verification events before `SANDBOX_PRUNED` and omits
+  `NESTED_CLEANUP_VERIFIED` when no nested cleanup or removal ran. `status`
+  emits no events and `prune` keeps the append-only event file.
+- Event details for database/cache/resources/ECS/Lambda/API Gateway/OpenSearch
+  contain only non-secret metadata (`engine`, `instance_identifier`, `port`,
+  `status`, `available`, sortable identifiers/names/ARNs). Centralized redaction
+  (`<redacted>`) removes custom database passwords, cache auth tokens, secret
+  `value`/`value_env` values, Lambda env values, and ECS container env values
+  from errors, event details, JSON output, and checkpoints; only the local
+  dummy secret `ether-local` is ever exposed.
 - RDS and ElastiCache provisioning failures emit `SANDBOX_ERROR` with redacted
   detail (including raw and form-encoded auth tokens), attempt best-effort
   `DeleteDBInstance` and `DeleteCacheCluster`/`DeleteReplicationGroup` plus
-  container/network cleanup, persist a `FAILED` checkpoint, and never emit
-  `SEED_COMPLETED`. `down` and `prune` failures emit `SANDBOX_ERROR` and keep
-  retryable checkpoints without emitting `SANDBOX_STOPPED` or `SANDBOX_PRUNED`.
-  `prune --all` and `down` also verify and remove nested
-  `ministack-elasticache` containers and report `removed_cache_instances`.
+  container/network/volume cleanup, persist a `FAILED` checkpoint, and never
+  emit `SEED_COMPLETED`, `DATABASE_PROVISIONED`, or `CACHE_PROVISIONED`.
+  `down` and `prune` failures emit `SANDBOX_ERROR` and keep retryable
+  checkpoints without emitting `SANDBOX_STOPPED` or `SANDBOX_PRUNED` while
+  MiniStack is reachable; MiniStack crashes and externally killed nested
+  containers fall back to the verified runtime sweep/volume cleanup so no
+  orphaned nested containers, networks, or volumes remain.
 - Environment overrides: `ETHER_CONTAINER_SOCKET` selects an explicit container
-  socket path; `DOCKER_HOST` participates in runtime endpoint detection.
+  socket path; `DOCKER_HOST` participates in runtime endpoint detection;
+  nested-service knobs `DOCKER_NETWORK`, `MINISTACK_HOSTNAME`, `RDS_BASE_PORT`,
+  `ELASTICACHE_BASE_PORT`, `OPENSEARCH_BASE_PORT`, and
+  `OPENSEARCH_DASHBOARDS_BASE_PORT` are forwarded to MiniStack.
 - Cargo features: `oss` is the default build edition; `pro` enables the
   open-core pro hook. Both feature sets expose the same lifecycle and JSON
   contract.
-- Versioning: the workspace version is `0.1.0`; `Cargo.toml` is the single source
-  of truth and both crates inherit it.
+- Versioning: the workspace version is `0.1.5`; `Cargo.toml`/`Cargo.lock` are the
+  release source of truth, both crates inherit it, `.codeloop/phases/phase-1-5.json`
+  targets `v0.1.5` (`tagPrefix = "v"`, `tagPolicy = "required"`), and
+  `.codeloop/phases/phase-1.json` remains the historical `0.1.0` Phase 1 contract.
 
 ## Consumer Contracts
 
@@ -940,7 +988,25 @@ read `data` on success, and branch on `error.code` on failure:
   as configuration or host-state errors.
 
 The exit code is non-zero whenever `ok` is `false`; the JSON envelope is still
-written to stdout so automation never has to parse human text.
+written to stdout so automation never has to parse human text. Smoke hooks
+should consume `data.env`/`data.services`/`data.resources` from `ether up --json`
+rather than hard-coding endpoints, and tear down with `ether down --json` plus
+`ether prune --all --json`; see `docs/codeloop-smoke-hooks.md` and
+`examples/fullstack-smoke/` for the canonical fullstack pattern and
+`--worktree`/sandbox scoping notes.
+
+### Fullstack smoke fixture and smoke scripts
+
+`examples/fullstack-smoke/` is the tracked fullstack E2E reference app with
+`migrations/001_init.sql`, `app/clients.py`, `app/api.py`, `app/worker.py`,
+`app/run_smoke.py`, and `web/index.html`. `scripts/smoke-fullstack.sh` copies it
+into a temporary sandbox, runs `ether up --json`, executes the full flow,
+tears down with `ether down --json` and `ether prune --all --json`, and asserts
+zero orphaned containers/networks/volumes. `scripts/smoke-cleanup-recovery.sh`
+covers failed/partial `up`, externally killed nested containers, MiniStack
+crashes, and cross-sandbox/user sentinel preservation. `scripts/smoke-container.sh`
+remains the per-service live Docker matrix for Postgres/pgvector, Redis/Memcached,
+messaging, ECS, OpenSearch, API Gateway v2, and Lambda Docker execution.
 
 ### `codedeck` (#18) CLI/JSON and `src-tauri` integration
 

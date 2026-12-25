@@ -12,9 +12,14 @@ if [ ! -S /var/run/docker.sock ]; then
   exit 0
 fi
 
+export ETHER_CONTAINER_SOCKET=/var/run/docker.sock
+unset DOCKER_HOST
+
 cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --workspace
 BIN="$REPO_ROOT/target/debug/ether"
 SANDBOX="$(mktemp -d)"
+VOLUMES_BEFORE="$(mktemp)"
+docker volume ls -q 2>/dev/null | sort > "$VOLUMES_BEFORE" || true
 PG_SANDBOX=""
 PGVECTOR_SANDBOX=""
 CACHE_SANDBOX=""
@@ -103,7 +108,47 @@ cleanup() {
       echo "orphaned ether-net networks remain" >&2
       status=1
     fi
+    if [ -n "$(docker ps -aq --filter label=ether.managed=true 2>/dev/null || true)" ]; then
+      echo "orphaned ether.managed=true containers remain" >&2
+      status=1
+    fi
+    if [ -n "$(docker ps -aq --filter label=ministack.instance 2>/dev/null || true)" ]; then
+      echo "orphaned ministack.instance containers remain" >&2
+      status=1
+    fi
+    if [ -n "$(docker network ls -q --filter label=ether.sandbox 2>/dev/null || true)" ]; then
+      echo "orphaned ether.sandbox networks remain" >&2
+      status=1
+    fi
+    if [ -n "$(docker network ls -q --filter label=ministack.instance 2>/dev/null || true)" ]; then
+      echo "orphaned ministack.instance networks remain" >&2
+      status=1
+    fi
+    local volume_names=""
+    volume_names="$(docker volume ls --format '{{.Name}}' 2>/dev/null || true)"
+    if grep -q '^ministack-' <<<"$volume_names"; then
+      echo "orphaned ministack volumes remain" >&2
+      status=1
+    fi
+    if [ -n "$(docker volume ls -q --filter label=ether.sandbox 2>/dev/null || true)" ]; then
+      echo "orphaned ether.sandbox volumes remain" >&2
+      status=1
+    fi
+    if [ -n "$(docker volume ls -q --filter label=ministack.instance 2>/dev/null || true)" ]; then
+      echo "orphaned ministack.instance volumes remain" >&2
+      status=1
+    fi
+    if [ -f "$VOLUMES_BEFORE" ]; then
+      local new_volumes=""
+      new_volumes="$(docker volume ls -q 2>/dev/null | sort | comm -13 "$VOLUMES_BEFORE" - || true)"
+      if [ -n "$new_volumes" ]; then
+        echo "orphaned container smoke volumes remain: $new_volumes" >&2
+        status=1
+      fi
+    fi
   fi
+  rm -f "$VOLUMES_BEFORE"
+  echo "unrelated user containers, networks, and volumes are preserved by scoped cleanup" >&2
   exit "$status"
 }
 trap cleanup EXIT

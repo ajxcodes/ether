@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use super::ecs::{ECS_TASK_ARN_LABEL_KEY, MINISTACK_INSTANCE_LABEL_KEY};
 use super::{
-    ApiGatewayRecord, CacheInstanceRecord, CacheStatusReport, EcsRecord, EtherError, LambdaRecord,
-    OpensearchDomainRecord, OpensearchStatusReport, PortBinding, RdsInstanceRecord,
-    ResourcesRecord,
+    ApiGatewayRecord, CacheInstanceRecord, CacheStatusReport, ContainerStatus, EcsRecord,
+    EtherError, LambdaRecord, NetworkStatus, OpensearchDomainRecord, OpensearchStatusReport,
+    PortBinding, RdsInstanceRecord, ResourcesRecord, VolumeStatus,
 };
 
 macro_rules! define_managed_label {
@@ -19,6 +20,7 @@ define_managed_label!("ether.managed", "true");
 
 pub const LABEL_ROLE_KEY: &str = "ether.role";
 pub const LABEL_SANDBOX_KEY: &str = "ether.sandbox";
+pub const MINISTACK_LABEL_KEY: &str = "ministack";
 
 pub const ROLE_MINISTACK: &str = "ministack";
 pub const ROLE_NETWORK: &str = "network";
@@ -107,6 +109,159 @@ pub fn managed_labels(id: &SandboxId, role: &str) -> BTreeMap<String, String> {
     labels.insert(LABEL_SANDBOX_KEY.to_string(), id.as_str().to_string());
     labels.insert(LABEL_ROLE_KEY.to_string(), role.to_string());
     labels
+}
+
+pub fn ministack_instance_label_value(id: &SandboxId) -> String {
+    format!("{}:{}", id.as_str(), MINISTACK_CONTAINER_PORT)
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let needle_len = needle.len();
+    let mut offset = 0;
+    while let Some(position) = haystack[offset..].find(needle) {
+        let index = offset + position;
+        let before_ok = index == 0 || !is_word_byte(bytes[index - 1]);
+        let after = index + needle_len;
+        let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = index + 1;
+        if offset >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn matches_sandbox_token(name: &str, id: &SandboxId) -> bool {
+    let normalized = id.as_str().to_ascii_lowercase().replace('_', "-");
+    contains_token(name, id.as_str()) || contains_token(name, &normalized)
+}
+
+fn is_managed_resource_prefix(name: &str) -> bool {
+    name.starts_with("ministack-")
+        || name.starts_with(SANDBOX_CONTAINER_PREFIX)
+        || name.starts_with(LEGACY_CONTAINER_PREFIX)
+        || name.starts_with("ether-")
+}
+
+fn label_owns_sandbox_instance(labels: &BTreeMap<String, String>, id: &SandboxId) -> Option<bool> {
+    let expected = ministack_instance_label_value(id);
+    if let Some(instance) = labels.get(MINISTACK_INSTANCE_LABEL_KEY) {
+        return Some(instance == &expected);
+    }
+    if let Some(owner) = labels.get(LABEL_SANDBOX_KEY) {
+        return Some(owner == id.as_str());
+    }
+    None
+}
+
+pub fn container_owned_by_sandbox(status: &ContainerStatus, id: &SandboxId) -> bool {
+    container_owned_by_sandbox_with_identifiers(status, id, &[])
+}
+
+pub fn container_owned_by_sandbox_with_identifiers(
+    status: &ContainerStatus,
+    id: &SandboxId,
+    identifiers: &[String],
+) -> bool {
+    if let Some(owned) = label_owns_sandbox_instance(&status.labels, id) {
+        if owned && status.labels.contains_key(MINISTACK_INSTANCE_LABEL_KEY) {
+            return true;
+        }
+        if status.labels.contains_key(MINISTACK_INSTANCE_LABEL_KEY) {
+            return false;
+        }
+        let managed =
+            status.labels.get(LABEL_MANAGED_KEY).map(String::as_str) == Some(MANAGED_LABEL_VALUE);
+        if managed {
+            return owned;
+        }
+        if !owned {
+            return false;
+        }
+    }
+    let name = status.name.trim().trim_start_matches('/');
+    if is_sandbox_container_name(name) {
+        return sandbox_id_from_container_name(name).as_ref() == Some(id);
+    }
+    if let Some(task_arn) = status.labels.get(ECS_TASK_ARN_LABEL_KEY) {
+        return identifiers.iter().any(|identifier| identifier == task_arn);
+    }
+    if is_managed_resource_prefix(name)
+        && identifiers
+            .iter()
+            .any(|identifier| contains_token(name, identifier))
+    {
+        return true;
+    }
+    is_managed_resource_prefix(name) && matches_sandbox_token(name, id)
+}
+
+pub fn network_owned_by_sandbox(status: &NetworkStatus, id: &SandboxId) -> bool {
+    network_owned_by_sandbox_with_identifiers(status, id, &[])
+}
+
+pub fn network_owned_by_sandbox_with_identifiers(
+    status: &NetworkStatus,
+    id: &SandboxId,
+    identifiers: &[String],
+) -> bool {
+    let name = status.name.trim();
+    if name.is_empty() || matches!(name, "bridge" | "host" | "none") {
+        return false;
+    }
+    if let Some(owned) = label_owns_sandbox_instance(&status.labels, id) {
+        return owned;
+    }
+    if name == sandbox_network_name(id) {
+        return true;
+    }
+    if is_managed_resource_prefix(name)
+        && identifiers
+            .iter()
+            .any(|identifier| name == identifier || contains_token(name, identifier))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn volume_owned_by_sandbox(status: &VolumeStatus, id: &SandboxId) -> bool {
+    volume_owned_by_sandbox_with_identifiers(status, id, &[])
+}
+
+pub fn volume_owned_by_sandbox_with_identifiers(
+    status: &VolumeStatus,
+    id: &SandboxId,
+    identifiers: &[String],
+) -> bool {
+    let name = status.name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(owned) = label_owns_sandbox_instance(&status.labels, id) {
+        return owned;
+    }
+    if !is_managed_resource_prefix(name) {
+        return false;
+    }
+    if identifiers
+        .iter()
+        .any(|identifier| contains_token(name, identifier))
+    {
+        return true;
+    }
+    matches_sandbox_token(name, id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,5 +535,218 @@ mod tests {
         assert_eq!(SandboxState::Running.as_str(), "RUNNING");
         assert_eq!(SandboxState::Degraded.as_str(), "DEGRADED");
         assert_eq!(SandboxState::Stopped.as_str(), "STOPPED");
+        assert_eq!(MINISTACK_LABEL_KEY, "ministack");
+        assert_eq!(ministack_instance_label_value(&id), "sbx-1:4566");
+    }
+
+    #[test]
+    fn ownership_predicates_are_scoped_to_one_sandbox() {
+        let sbx1 = SandboxId::new("sbx-1").expect("id");
+        let sbx2 = SandboxId::new("sbx-2").expect("id");
+        let instance_labels = BTreeMap::from([(
+            MINISTACK_INSTANCE_LABEL_KEY.to_string(),
+            "sbx-1:4566".to_string(),
+        )]);
+        let other_labels = BTreeMap::from([(
+            MINISTACK_INSTANCE_LABEL_KEY.to_string(),
+            "sbx-2:4566".to_string(),
+        )]);
+        let managed = managed_labels(&sbx1, ROLE_MINISTACK);
+
+        assert!(container_owned_by_sandbox(
+            &ContainerStatus::new(
+                "c1",
+                "ministack-rds-ether-sbx-1-postgres",
+                true,
+                "running",
+                None
+            )
+            .with_labels(instance_labels.clone()),
+            &sbx1
+        ));
+        assert!(container_owned_by_sandbox(
+            &ContainerStatus::new("c2", "ether-sandbox-sbx-1-ministack", true, "running", None)
+                .with_labels(managed),
+            &sbx1
+        ));
+        assert!(container_owned_by_sandbox(
+            &ContainerStatus::new("c3", "ether-sbx-1-postgres", false, "exited", None),
+            &sbx1
+        ));
+        assert!(container_owned_by_sandbox(
+            &ContainerStatus::new(
+                "c4",
+                "ministack-rds-ether-sbx-2-postgres",
+                true,
+                "running",
+                None
+            )
+            .with_labels(other_labels.clone()),
+            &sbx2
+        ));
+        assert!(!container_owned_by_sandbox(
+            &ContainerStatus::new(
+                "c4",
+                "ministack-rds-ether-sbx-2-postgres",
+                true,
+                "running",
+                None
+            )
+            .with_labels(other_labels.clone()),
+            &sbx1
+        ));
+        assert!(!container_owned_by_sandbox(
+            &ContainerStatus::new("c5", "user-database", true, "running", None),
+            &sbx1
+        ));
+        // sbx-1 must not match sbx-10 by loose substring checks.
+        assert!(!container_owned_by_sandbox(
+            &ContainerStatus::new(
+                "c6",
+                "ministack-rds-ether-sbx-10-postgres",
+                true,
+                "running",
+                None
+            ),
+            &sbx1
+        ));
+
+        let network_labels = BTreeMap::from([(LABEL_SANDBOX_KEY.to_string(), "sbx-1".to_string())]);
+        assert!(network_owned_by_sandbox(
+            &NetworkStatus::new("n1", "ether-net-sbx-1"),
+            &sbx1
+        ));
+        assert!(network_owned_by_sandbox(
+            &NetworkStatus::new("n2", "custom-network").with_labels(network_labels.clone()),
+            &sbx1
+        ));
+        assert!(!network_owned_by_sandbox(
+            &NetworkStatus::new("n3", "bridge"),
+            &sbx1
+        ));
+        assert!(!network_owned_by_sandbox(
+            &NetworkStatus::new("n4", "user-network"),
+            &sbx1
+        ));
+        assert!(!network_owned_by_sandbox(
+            &NetworkStatus::new("n5", "ether-net-sbx-2"),
+            &sbx1
+        ));
+
+        let volume_labels = BTreeMap::from([(LABEL_SANDBOX_KEY.to_string(), "sbx-1".to_string())]);
+        assert!(volume_owned_by_sandbox(
+            &VolumeStatus::new("v1").with_labels(volume_labels),
+            &sbx1
+        ));
+        assert!(volume_owned_by_sandbox(
+            &VolumeStatus::new("ministack-elasticache-ether-sbx-1-redis"),
+            &sbx1
+        ));
+        assert!(volume_owned_by_sandbox(
+            &VolumeStatus::new("ministack-volume").with_labels(instance_labels),
+            &sbx1
+        ));
+        let _ = &sbx2;
+        assert!(!volume_owned_by_sandbox(
+            &VolumeStatus::new("user-volume"),
+            &sbx1
+        ));
+        assert!(!volume_owned_by_sandbox(
+            &VolumeStatus::new("ministack-elasticache-ether-sbx-2-redis"),
+            &sbx1
+        ));
+        assert!(!volume_owned_by_sandbox(
+            &VolumeStatus::new("ministack-volume").with_labels(other_labels),
+            &sbx1
+        ));
+    }
+
+    #[test]
+    fn identifier_matching_does_not_claim_unlabeled_user_resources() {
+        let sbx1 = SandboxId::new("sbx-1").expect("id");
+        let identifiers = vec![
+            "echo-helper".to_string(),
+            "api-service".to_string(),
+            "ether-sbx-1-postgres".to_string(),
+            "ether-net-sbx-1".to_string(),
+        ];
+        let other_labels = BTreeMap::from([
+            (
+                LABEL_MANAGED_KEY.to_string(),
+                MANAGED_LABEL_VALUE.to_string(),
+            ),
+            (LABEL_SANDBOX_KEY.to_string(), "sbx-2".to_string()),
+        ]);
+
+        // Unlabeled user containers/networks whose names merely contain an identifier stay untouched.
+        for name in ["user-echo-helper", "user-api-service", "custom-network"] {
+            assert!(
+                !container_owned_by_sandbox_with_identifiers(
+                    &ContainerStatus::new("u1", name, true, "running", None),
+                    &sbx1,
+                    &identifiers
+                ),
+                "unlabeled user container {name} must be preserved"
+            );
+            assert!(
+                !network_owned_by_sandbox_with_identifiers(
+                    &NetworkStatus::new("un1", name),
+                    &sbx1,
+                    &identifiers
+                ),
+                "unlabeled user network {name} must be preserved"
+            );
+        }
+
+        // Labeled other-sandbox resources stay untouched even when their names contain identifiers.
+        for name in [
+            "user-echo-helper",
+            "user-api-service",
+            "ministack-echo-helper",
+        ] {
+            assert!(
+                !container_owned_by_sandbox_with_identifiers(
+                    &ContainerStatus::new("o1", name, true, "running", None)
+                        .with_labels(other_labels.clone()),
+                    &sbx1,
+                    &identifiers
+                ),
+                "other-sandbox container {name} must be preserved"
+            );
+            assert!(
+                !network_owned_by_sandbox_with_identifiers(
+                    &NetworkStatus::new("on1", name).with_labels(other_labels.clone()),
+                    &sbx1,
+                    &identifiers
+                ),
+                "other-sandbox network {name} must be preserved"
+            );
+        }
+
+        // Managed resource names may still match by checkpoint/service identifier.
+        for name in [
+            "ministack-lambda-echo-helper",
+            "ether-api-service-runner",
+            "ether-sbx-1-postgres",
+        ] {
+            assert!(
+                container_owned_by_sandbox_with_identifiers(
+                    &ContainerStatus::new("m1", name, true, "running", None),
+                    &sbx1,
+                    &identifiers
+                ),
+                "managed container {name} should be claimed"
+            );
+        }
+        for name in ["ministack-net-echo-helper", "ether-net-sbx-1"] {
+            assert!(
+                network_owned_by_sandbox_with_identifiers(
+                    &NetworkStatus::new("mn1", name),
+                    &sbx1,
+                    &identifiers
+                ),
+                "managed network {name} should be claimed"
+            );
+        }
     }
 }

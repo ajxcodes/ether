@@ -5,8 +5,9 @@ use serde_json::Value;
 
 use crate::domain::{
     sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
-    ImageInfo, NestedContainerSupport, NetworkId, PortBinding, PruneReport, RuntimeCapabilities,
-    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, MINISTACK_SOCKET_TARGET,
+    ImageInfo, NestedContainerSupport, NetworkId, NetworkStatus, PortBinding, PruneReport,
+    RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, VolumeStatus,
+    MINISTACK_SOCKET_TARGET,
 };
 use crate::infrastructure::json::{bool_field, string_field};
 use crate::infrastructure::remediation::append_remediation_hints;
@@ -874,7 +875,7 @@ impl ContainerRuntime for SocketContainerRuntime {
             return Err(EtherError::Runtime("stop container failed".to_string()));
         }
 
-        let delete_uri = format!("http://localhost/containers/{encoded}");
+        let delete_uri = format!("http://localhost/containers/{encoded}?v=1");
         let delete_response = self
             .transport
             .exchange(http_request("DELETE", &delete_uri, Vec::new()))
@@ -956,6 +957,82 @@ impl ContainerRuntime for SocketContainerRuntime {
             removed.push(NetworkId::new(name)?);
         }
         Ok(removed)
+    }
+
+    async fn list_networks(&self) -> Result<Vec<NetworkStatus>, EtherError> {
+        let response = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/networks", Vec::new()))
+            .map_err(|error| transport_error("list networks request failed", error))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list networks failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list networks response".to_string()))?;
+        let items = value.as_array().ok_or_else(|| {
+            EtherError::Runtime("list networks response is not an array".to_string())
+        })?;
+        let mut networks = Vec::with_capacity(items.len());
+        for item in items {
+            let id = string_field(item, &["Id", "id"])
+                .unwrap_or_default()
+                .to_string();
+            let name = string_field(item, &["Name", "name"])
+                .ok_or_else(|| EtherError::Runtime("network entry missing Name".to_string()))?
+                .to_string();
+            let labels = parse_labels(item);
+            networks.push(NetworkStatus::new(id, name).with_labels(labels));
+        }
+        Ok(networks)
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeStatus>, EtherError> {
+        let response = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/volumes", Vec::new()))
+            .map_err(|error| transport_error("list volumes request failed", error))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list volumes failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list volumes response".to_string()))?;
+        let items = match &value {
+            Value::Array(items) => items,
+            Value::Object(map) => {
+                map.get("Volumes")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        EtherError::Runtime("list volumes response missing Volumes".to_string())
+                    })?
+            }
+            _ => {
+                return Err(EtherError::Runtime(
+                    "list volumes response is not an array".to_string(),
+                ))
+            }
+        };
+        let mut volumes = Vec::with_capacity(items.len());
+        for item in items {
+            let name = string_field(item, &["Name", "name"])
+                .ok_or_else(|| EtherError::Runtime("volume entry missing Name".to_string()))?
+                .to_string();
+            let labels = parse_labels(item);
+            volumes.push(VolumeStatus::new(name).with_labels(labels));
+        }
+        Ok(volumes)
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), EtherError> {
+        let uri = format!("http://localhost/volumes/{}", percent_encode(name));
+        let response = self
+            .transport
+            .exchange(http_request("DELETE", &uri, Vec::new()))
+            .map_err(|error| transport_error("remove volume request failed", error))?;
+        if response.status().is_success() || response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("remove volume failed".to_string()))
+        }
     }
 }
 
@@ -1457,7 +1534,7 @@ mod tests {
         );
         assert_eq!(
             (recorded[7].method.as_str(), recorded[7].path.as_str()),
-            ("DELETE", "/containers/ctr-123")
+            ("DELETE", "/containers/ctr-123?v=1")
         );
     }
 
@@ -1516,7 +1593,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("POST", "/containers/ether-sandbox-sbx-1-ministack/stop"),
-                ("DELETE", "/containers/ether-sandbox-sbx-1-ministack"),
+                ("DELETE", "/containers/ether-sandbox-sbx-1-ministack?v=1"),
             ]
         );
     }
@@ -1556,13 +1633,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("POST", "/containers/ether-sandbox-sbx-down-ministack/stop"),
-                ("DELETE", "/containers/ether-sandbox-sbx-down-ministack"),
+                ("DELETE", "/containers/ether-sandbox-sbx-down-ministack?v=1"),
                 ("DELETE", "/networks/ether-net-sbx-down"),
                 (
                     "POST",
                     "/containers/ether-sandbox-sbx-cleanup-ministack/stop"
                 ),
-                ("DELETE", "/containers/ether-sandbox-sbx-cleanup-ministack"),
+                (
+                    "DELETE",
+                    "/containers/ether-sandbox-sbx-cleanup-ministack?v=1"
+                ),
                 ("DELETE", "/networks/ether-net-sbx-cleanup"),
             ]
         );
@@ -1606,7 +1686,7 @@ mod tests {
                 ("POST", "/networks/create"),
                 ("GET", "/networks/ether-net"),
                 ("POST", "/containers/ctr-gone/stop"),
-                ("DELETE", "/containers/ctr-gone"),
+                ("DELETE", "/containers/ctr-gone?v=1"),
             ]
         );
     }
@@ -2257,5 +2337,73 @@ mod tests {
         assert!(default.labels.is_empty());
         let labels = BTreeMap::from([("k".to_string(), "v".to_string())]);
         assert_eq!(default.clone().with_labels(labels.clone()).labels, labels);
+    }
+
+    #[test]
+    fn runtime_client_lists_and_removes_sandbox_volumes_and_networks() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(
+                200,
+                serde_json::json!([
+                    {
+                        "Id": "net-1",
+                        "Name": "ether-net-sbx-1",
+                        "Labels": {"ether.sandbox": "sbx-1"},
+                    },
+                    {"Id": "bridge", "Name": "bridge", "Labels": null},
+                ]),
+            )),
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Volumes": [
+                        {
+                            "Name": "ministack-elasticache-sbx-1-redis",
+                            "Labels": {"ministack.instance": "sbx-1:4566"},
+                        },
+                        {"Name": "sandbox volume", "Labels": {}},
+                    ],
+                    "Warnings": null,
+                }),
+            )),
+            Ok(response(204, b"")),
+            Ok(response(404, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let networks = block_on(runtime.list_networks()).expect("list networks");
+        assert_eq!(networks.len(), 2);
+        assert_eq!(networks[0].id, "net-1");
+        assert_eq!(networks[0].name, "ether-net-sbx-1");
+        assert_eq!(networks[0].label("ether.sandbox"), Some("sbx-1"));
+        assert!(networks[1].labels.is_empty());
+
+        let volumes = block_on(runtime.list_volumes()).expect("list volumes");
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].name, "ministack-elasticache-sbx-1-redis");
+        assert_eq!(volumes[0].label("ministack.instance"), Some("sbx-1:4566"));
+        assert!(volumes[1].labels.is_empty());
+
+        block_on(runtime.remove_volume("sandbox volume")).expect("percent-encoded remove");
+        block_on(runtime.remove_volume("missing-volume")).expect("404 remove is success");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("GET", "/networks"),
+                ("GET", "/volumes"),
+                ("DELETE", "/volumes/sandbox%20volume"),
+                ("DELETE", "/volumes/missing-volume"),
+            ]
+        );
     }
 }

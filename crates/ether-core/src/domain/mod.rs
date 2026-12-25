@@ -89,15 +89,19 @@ pub use opensearch::{
 };
 pub use runtime::{
     ContainerInstance, ContainerSpec, ContainerStatus, ImageInfo, NestedContainerSupport,
-    NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeSocketMount, RuntimeStatus, VolumeMount,
+    NetworkId, NetworkStatus, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    RuntimeSocketMount, RuntimeStatus, VolumeMount, VolumeStatus,
 };
 pub use sandbox::{
+    container_owned_by_sandbox, container_owned_by_sandbox_with_identifiers,
     is_sandbox_container_name, managed_labels, ministack_container_name, ministack_endpoint_url,
-    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name,
-    DatabaseStatusReport, SandboxId, SandboxRecord, SandboxState, SandboxStatusReport,
-    LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY, LEGACY_CONTAINER_PREFIX, MANAGED_LABEL,
-    MANAGED_LABEL_VALUE, MINISTACK_CONTAINER_PORT, MINISTACK_CONTAINER_SUFFIX,
-    MINISTACK_SOCKET_TARGET, ROLE_MINISTACK, ROLE_NETWORK, SANDBOX_CONTAINER_PREFIX,
+    ministack_instance_label_value, network_owned_by_sandbox,
+    network_owned_by_sandbox_with_identifiers, sandbox_id_from_container_name,
+    sandbox_label_filter, sandbox_network_name, volume_owned_by_sandbox,
+    volume_owned_by_sandbox_with_identifiers, DatabaseStatusReport, SandboxId, SandboxRecord,
+    SandboxState, SandboxStatusReport, LABEL_MANAGED_KEY, LABEL_ROLE_KEY, LABEL_SANDBOX_KEY,
+    LEGACY_CONTAINER_PREFIX, MANAGED_LABEL, MANAGED_LABEL_VALUE, MINISTACK_CONTAINER_PORT,
+    MINISTACK_CONTAINER_SUFFIX, MINISTACK_LABEL_KEY, MINISTACK_SOCKET_TARGET, ROLE_MINISTACK,
+    ROLE_NETWORK, SANDBOX_CONTAINER_PREFIX,
 };
 pub use time::format_iso8601_utc;

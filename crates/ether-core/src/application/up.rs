@@ -4,7 +4,11 @@ use super::api_gateway::{cleanup_api_gateway, provision_api_gateway};
 use super::ecs::{cleanup_ecs, provision_ecs, sweep_ecs_containers};
 use super::lambda::{cleanup_lambda, provision_lambda, sweep_lambda_containers};
 use super::lifecycle;
+use super::nested_cleanup::{
+    sweep_nested_resources, verify_nested_cleanup_after_ministack_stop, NestedCleanupTarget,
+};
 use super::opensearch::{cleanup_opensearch, provision_opensearch, sweep_opensearch_containers};
+use super::redaction::{manifest_secret_values, redact_error};
 use super::resources::{cleanup_resources, provision_resources};
 use crate::domain::{
     managed_labels, memcached_instance_identifier, ministack_container_name,
@@ -51,6 +55,8 @@ impl<'a> UpUseCase<'a> {
 
         let id = SandboxId::new(manifest.sandbox().name())?;
         let start_ms = self.clock.now_unix_millis();
+        let secret_values = manifest_secret_values(manifest);
+        let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
         let nested = manifest.ministack().nested();
         let database_extensions = manifest
             .services()
@@ -228,6 +234,7 @@ impl<'a> UpUseCase<'a> {
             start_ms,
             Some(0),
             None,
+            &secret_refs,
         )?;
 
         let mut enabled_services = manifest.ministack().services().to_vec();
@@ -296,7 +303,9 @@ impl<'a> UpUseCase<'a> {
 
         if manifest.ministack().nested_containers() {
             match self.runtime.nested_container_support() {
-                Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+                Err(error) => {
+                    return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs))
+                }
                 Ok(NestedContainerSupport::Supported(mount)) => {
                     nested_active = true;
                     active_socket_host = Some(mount.host_path.clone());
@@ -368,7 +377,7 @@ impl<'a> UpUseCase<'a> {
                             "{} require nested container support with DOCKER_NETWORK for OpenSearch dataplane and Lambda Docker execution; runtime reported: {warning}",
                             services.join(", ")
                         ));
-                        return Err(self.fail_event(&id, start_ms, error));
+                        return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs));
                     }
                     if redis_request.is_some() || memcached_request.is_some() {
                         let mut services = Vec::new();
@@ -391,7 +400,7 @@ impl<'a> UpUseCase<'a> {
                             services.join(", "),
                             requirement
                         ));
-                        return Err(self.fail_event(&id, start_ms, error));
+                        return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs));
                     }
                     warnings.push(warning);
                 }
@@ -399,7 +408,7 @@ impl<'a> UpUseCase<'a> {
         }
 
         if let Err(error) = self.runtime.ensure_image(image).await {
-            return Err(self.fail_event(&id, start_ms, error));
+            return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs));
         }
         self.emit_event(
             &id,
@@ -407,6 +416,7 @@ impl<'a> UpUseCase<'a> {
             self.clock.now_unix_millis(),
             Some(elapsed_ms(self.clock, start_ms)),
             None,
+            &secret_refs,
         )?;
 
         let network_labels = managed_labels(&id, ROLE_NETWORK);
@@ -416,7 +426,7 @@ impl<'a> UpUseCase<'a> {
             .await
         {
             Ok(network_id) => network_id,
-            Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+            Err(error) => return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs)),
         };
 
         let spec = match ContainerSpec::new(
@@ -428,18 +438,23 @@ impl<'a> UpUseCase<'a> {
             Some(network_name.clone()),
         ) {
             Ok(spec) => spec.with_port_binding(PortBinding::new(MINISTACK_CONTAINER_PORT, port)),
-            Err(error) => return Err(self.fail_event(&id, start_ms, error)),
+            Err(error) => return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs)),
         };
 
         let instance = match self.runtime.start_container(&spec).await {
             Ok(instance) => instance,
             Err(error) => {
+                let target = NestedCleanupTarget::from_sandbox_id(&id)
+                    .with_identifier(container_name.clone())
+                    .with_identifier(network_name.clone());
+                let _ = sweep_nested_resources(self.runtime, &target).await;
                 let _ = self
                     .runtime
                     .stop_and_remove_container(&container_name)
                     .await;
                 let _ = self.runtime.remove_network(&network_name).await;
-                return Err(self.fail_event(&id, start_ms, error));
+                let _ = verify_nested_cleanup_after_ministack_stop(self.runtime, &target).await;
+                return Err(self.fail_event_redacted(&id, start_ms, error, &secret_refs));
             }
         };
 
@@ -449,6 +464,7 @@ impl<'a> UpUseCase<'a> {
             self.clock.now_unix_millis(),
             Some(elapsed_ms(self.clock, start_ms)),
             None,
+            &secret_refs,
         )?;
 
         let started_secs = self.clock.now_unix_secs();
@@ -477,6 +493,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 None,
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -582,6 +599,22 @@ impl<'a> UpUseCase<'a> {
                 }
             }
         }
+        if phase_error.is_none() && database_request.is_some() {
+            let detail = record
+                .database
+                .as_ref()
+                .map(|database| database.event_detail_json());
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::DatabaseProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                detail,
+                &secret_refs,
+            ) {
+                phase_error = Some(error);
+            }
+        }
         if phase_error.is_none() {
             if let Some(request) = redis_request.as_ref() {
                 if let Err(error) = self
@@ -599,6 +632,28 @@ impl<'a> UpUseCase<'a> {
                     .await
                 {
                     phase_error = Some(error);
+                }
+            }
+        }
+        if phase_error.is_none() && (redis_request.is_some() || memcached_request.is_some()) {
+            let mut cache_details = Vec::new();
+            if let Some(redis) = record.redis.as_ref() {
+                cache_details.push(redis.event_detail_json());
+            }
+            if let Some(memcached) = record.memcached.as_ref() {
+                cache_details.push(memcached.event_detail_json());
+            }
+            for detail in cache_details {
+                if let Err(error) = self.emit_event(
+                    &id,
+                    LifecycleEventKind::CacheProvisioned,
+                    self.clock.now_unix_millis(),
+                    Some(elapsed_ms(self.clock, start_ms)),
+                    Some(detail),
+                    &secret_refs,
+                ) {
+                    phase_error = Some(error);
+                    break;
                 }
             }
         }
@@ -621,6 +676,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 Some(record.resources.event_detail_json()),
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -648,6 +704,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 Some(record.ecs.event_detail_json()),
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -687,6 +744,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 detail,
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -717,6 +775,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 Some(detail),
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -752,6 +811,7 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 detail,
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
@@ -763,29 +823,13 @@ impl<'a> UpUseCase<'a> {
                 self.clock.now_unix_millis(),
                 Some(elapsed_ms(self.clock, start_ms)),
                 None,
+                &secret_refs,
             ) {
                 phase_error = Some(error);
             }
         }
 
         if let Some(error) = phase_error {
-            let resource_secrets: Vec<&str> = manifest
-                .resources()
-                .secrets()
-                .iter()
-                .map(|secret| secret.value())
-                .collect();
-            let lambda_secrets: Vec<&str> = manifest
-                .services()
-                .lambda()
-                .map(|lambda| {
-                    lambda
-                        .functions()
-                        .iter()
-                        .flat_map(|function| function.env().values().map(String::as_str))
-                        .collect()
-                })
-                .unwrap_or_default();
             return Err(self
                 .fail_and_cleanup(
                     &id,
@@ -798,8 +842,7 @@ impl<'a> UpUseCase<'a> {
                     redis_request.as_ref(),
                     memcached_request.as_ref(),
                     &endpoint,
-                    &resource_secrets,
-                    &lambda_secrets,
+                    &secret_refs,
                 )
                 .await);
         }
@@ -863,12 +906,17 @@ impl<'a> UpUseCase<'a> {
         timestamp_ms: u64,
         duration_ms: Option<u64>,
         detail: Option<String>,
+        secrets: &[&str],
     ) -> Result<(), EtherError> {
-        lifecycle::emit(self.events, id, kind, timestamp_ms, duration_ms, detail)
-    }
-
-    fn fail_event(&mut self, id: &SandboxId, start_ms: u64, error: EtherError) -> EtherError {
-        self.fail_event_redacted(id, start_ms, error, &[])
+        lifecycle::emit_redacted(
+            self.events,
+            id,
+            kind,
+            timestamp_ms,
+            duration_ms,
+            detail,
+            secrets,
+        )
     }
 
     fn fail_event_redacted(
@@ -879,7 +927,14 @@ impl<'a> UpUseCase<'a> {
         secrets: &[&str],
     ) -> EtherError {
         let sanitized = redact_error(&error, secrets);
-        let _ = lifecycle::emit_error(self.events, self.clock, id, start_ms, &sanitized);
+        let _ = lifecycle::emit_error_redacted(
+            self.events,
+            self.clock,
+            id,
+            start_ms,
+            &sanitized,
+            secrets,
+        );
         sanitized
     }
 
@@ -896,21 +951,16 @@ impl<'a> UpUseCase<'a> {
         redis_request: Option<&CacheProvisionRequest>,
         memcached_request: Option<&CacheProvisionRequest>,
         endpoint: &str,
-        resource_secrets: &[&str],
-        lambda_secrets: &[&str],
+        secret_refs: &[&str],
     ) -> EtherError {
-        let mut secrets: Vec<&str> = Vec::new();
+        let failure = self.fail_event_redacted(id, start_ms, error, secret_refs);
+        let mut target = NestedCleanupTarget::from_record(&record);
         if let Some(request) = database_request {
-            secrets.push(request.password.as_str());
+            target = target.with_identifier(request.instance_identifier.clone());
         }
         for request in [redis_request, memcached_request].into_iter().flatten() {
-            if let Some(token) = request.auth_token.as_deref() {
-                secrets.push(token);
-            }
+            target = target.with_identifier(request.instance_identifier.clone());
         }
-        secrets.extend_from_slice(resource_secrets);
-        secrets.extend_from_slice(lambda_secrets);
-        let failure = self.fail_event_redacted(id, start_ms, error, &secrets);
         let mut opensearch_domains: Vec<String> = Vec::new();
         if record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
         {
@@ -980,11 +1030,10 @@ impl<'a> UpUseCase<'a> {
             let _ = cleanup_resources(self.cloud, endpoint, &mut record.resources, true);
             record.resources.mark_failed();
         }
+        let _ = sweep_nested_resources(self.runtime, &target).await;
         let _ = self.runtime.stop_and_remove_container(container_name).await;
-        if !record.ecs.is_empty() {
-            let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
-        }
         let _ = self.runtime.remove_network(network_name).await;
+        let _ = verify_nested_cleanup_after_ministack_stop(self.runtime, &target).await;
         if record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
         {
             let _ = sweep_opensearch_containers(self.runtime, id, &opensearch_domains).await;
@@ -1043,86 +1092,6 @@ fn failed_cache_record(request: &CacheProvisionRequest) -> CacheInstanceRecord {
         transit_encryption_enabled: request.transit_encryption_enabled,
         status: "failed".to_string(),
         nested_container_name: None,
-    }
-}
-
-fn redact_text(text: &str, secrets: &[&str]) -> String {
-    let mut redacted = text.to_string();
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        redacted = redacted.replace(secret, "<redacted>");
-        let json_escaped = json_escape_component(secret);
-        if json_escaped != *secret {
-            redacted = redacted.replace(&json_escaped, "<redacted>");
-        }
-        let encoded = form_encode_component(secret);
-        if encoded != *secret {
-            redacted = redacted.replace(&encoded, "<redacted>");
-        }
-    }
-    redacted
-}
-
-fn json_escape_component(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
-}
-
-fn form_encode_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(*byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-fn redact_error(error: &EtherError, secrets: &[&str]) -> EtherError {
-    match error {
-        EtherError::InvalidSandboxId(message) => {
-            EtherError::InvalidSandboxId(redact_text(message, secrets))
-        }
-        EtherError::InvalidManifest(message) => {
-            EtherError::InvalidManifest(redact_text(message, secrets))
-        }
-        EtherError::ManifestRead(message) => {
-            EtherError::ManifestRead(redact_text(message, secrets))
-        }
-        EtherError::ManifestParse(message) => {
-            EtherError::ManifestParse(redact_text(message, secrets))
-        }
-        EtherError::Runtime(message) => EtherError::Runtime(redact_text(message, secrets)),
-        EtherError::State(message) => EtherError::State(redact_text(message, secrets)),
-        EtherError::Event(message) => EtherError::Event(redact_text(message, secrets)),
-        EtherError::Socket(message) => EtherError::Socket(redact_text(message, secrets)),
-        EtherError::PortConflict(message) => {
-            EtherError::PortConflict(redact_text(message, secrets))
-        }
-        EtherError::SocketPermissionDenied(message) => {
-            EtherError::SocketPermissionDenied(redact_text(message, secrets))
-        }
-        EtherError::NotImplemented(message) => {
-            EtherError::NotImplemented(redact_text(message, secrets))
-        }
-        EtherError::Workspace(message) => EtherError::Workspace(redact_text(message, secrets)),
     }
 }
 
@@ -1661,6 +1630,7 @@ mod tests {
                 "cloud.ensure_db_instance:ether-sbx-1-postgres".to_string(),
                 "cloud.wait_until_db_available:ether-sbx-1-postgres".to_string(),
                 "repo.save".to_string(),
+                "events.emit:DATABASE_PROVISIONED".to_string(),
                 "events.emit:SEED_COMPLETED".to_string(),
                 "repo.save".to_string(),
             ]
@@ -1729,6 +1699,7 @@ mod tests {
                     .to_string(),
                 "cloud.execute_db_sql:ether-sbx-1-postgres:CREATE TABLE t(id int)".to_string(),
                 "cloud.execute_db_sql:ether-sbx-1-postgres:INSERT INTO t VALUES (1)".to_string(),
+                "events.emit:DATABASE_PROVISIONED".to_string(),
                 "events.emit:SEED_COMPLETED".to_string(),
                 "repo.save".to_string(),
             ]
@@ -2019,6 +1990,8 @@ mod tests {
                 "cloud.wait_until_cache_available:ether-sbx-1-memcached".to_string(),
                 "runtime.list_containers".to_string(),
                 "repo.save".to_string(),
+                "events.emit:CACHE_PROVISIONED".to_string(),
+                "events.emit:CACHE_PROVISIONED".to_string(),
                 "events.emit:SEED_COMPLETED".to_string(),
                 "repo.save".to_string(),
             ]
@@ -2778,8 +2751,8 @@ mod tests {
             EcsConfig, EcsContainerConfig, EcsHealthCheckConfig, EcsTaskDefinitionConfig,
         };
         let mut env = BTreeMap::new();
-        env.insert("B".to_string(), "2".to_string());
-        env.insert("A".to_string(), "1".to_string());
+        env.insert("B".to_string(), "value-b".to_string());
+        env.insert("A".to_string(), "value-a".to_string());
         let mut secrets = BTreeMap::new();
         secrets.insert("KNOWN".to_string(), "app/known".to_string());
         let alpha_container = EcsContainerConfig::from_parts(
@@ -2910,8 +2883,8 @@ mod tests {
         assert_eq!(
             container.environment,
             vec![
-                ("A".to_string(), "1".to_string()),
-                ("B".to_string(), "2".to_string())
+                ("A".to_string(), "value-a".to_string()),
+                ("B".to_string(), "value-b".to_string())
             ]
         );
         assert_eq!(container.ports, vec![6379, 18081]);
@@ -3544,5 +3517,334 @@ mod tests {
             .iter()
             .all(|function| function.status == "failed"));
         assert!(!format!("{:?}", saved).contains("super-secret-lambda-value"));
+    }
+
+    #[test]
+    fn up_failed_nested_service_provisioning_sweeps_nested_containers_networks_and_volumes() {
+        use crate::domain::{NetworkStatus, VolumeStatus};
+        let calls = CallLog::new();
+        let sbx_labels = BTreeMap::from([
+            ("ministack".to_string(), "rds".to_string()),
+            ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+        ]);
+        let other_labels = BTreeMap::from([
+            ("ministack".to_string(), "rds".to_string()),
+            ("ministack.instance".to_string(), "sbx-2:4566".to_string()),
+        ]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_list_containers(vec![
+                ContainerStatus::new(
+                    "rds-1",
+                    "ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres",
+                    true,
+                    "running",
+                    None,
+                )
+                .with_labels(sbx_labels.clone()),
+                ContainerStatus::new(
+                    "cache-1",
+                    "ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis",
+                    true,
+                    "running",
+                    None,
+                )
+                .with_labels(sbx_labels),
+                ContainerStatus::new(
+                    "other-rds",
+                    "ministack-rds-111111111111-instance-ether-sbx-2-postgres",
+                    true,
+                    "running",
+                    None,
+                )
+                .with_labels(other_labels),
+                ContainerStatus::new("user", "user-container", true, "running", None),
+            ])
+            .with_list_networks(vec![
+                NetworkStatus::new("sandbox-net", "ether-net-sbx-1"),
+                NetworkStatus::new("owned-net", "ministack-net-sbx-1").with_labels(BTreeMap::from(
+                    [("ether.sandbox".to_string(), "sbx-1".to_string())],
+                )),
+                NetworkStatus::new("other-net", "ether-net-sbx-2"),
+                NetworkStatus::new("user-net", "user-network"),
+            ])
+            .with_list_volumes(vec![
+                VolumeStatus::new("ministack-rds-ether-sbx-1-postgres"),
+                VolumeStatus::new("ministack-elasticache-ether-sbx-1-redis"),
+                VolumeStatus::new("ministack-rds-ether-sbx-2-postgres"),
+                VolumeStatus::new("user-volume"),
+            ]);
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud =
+            RecordingCloudProvisioner::new(calls.clone()).with_rds_ready_error("rds ready failed");
+        let manifest = manifest_with_postgres(
+            ministack_config(false, &["s3"], NestedContainerConfig::default()),
+            postgres_configment(None, None, Vec::new()),
+        );
+        let id = SandboxId::new("sbx-1").expect("id");
+
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        assert!(result.is_err());
+        let event_kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        assert_eq!(event_kinds.last(), Some(&LifecycleEventKind::SandboxError));
+        assert!(!event_kinds.contains(&LifecycleEventKind::SeedCompleted));
+        assert!(!event_kinds.contains(&LifecycleEventKind::DatabaseProvisioned));
+        assert!(!event_kinds.contains(&LifecycleEventKind::CacheProvisioned));
+
+        let logged = calls.snapshot();
+        for expected in [
+            "runtime.stop_and_remove_container:ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres",
+            "runtime.stop_and_remove_container:ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis",
+            "runtime.remove_network:ministack-net-sbx-1",
+            "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack",
+            "runtime.remove_network:ether-net-sbx-1",
+            "runtime.remove_volume:ministack-rds-ether-sbx-1-postgres",
+            "runtime.remove_volume:ministack-elasticache-ether-sbx-1-redis",
+        ] {
+            assert!(
+                logged.iter().any(|call| call == expected),
+                "missing {expected} in {logged:?}"
+            );
+        }
+        for untouched in [
+            "runtime.stop_and_remove_container:other-rds",
+            "runtime.stop_and_remove_container:user",
+            "runtime.remove_network:other-net",
+            "runtime.remove_network:user-net",
+            "runtime.remove_volume:ministack-rds-ether-sbx-2-postgres",
+            "runtime.remove_volume:user-volume",
+        ] {
+            assert!(!logged.iter().any(|call| call == untouched), "{logged:?}");
+        }
+        assert!(logged.contains(&"runtime.list_volumes".to_string()));
+        let saved = repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+    }
+
+    #[test]
+    fn service_events_and_errors_redact_passwords_tokens_secrets_and_lambda_env() {
+        use crate::domain::{RedisConfig, SecretConfig};
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone()).with_rds_ready_error(
+            "ready failed super-secret-db-password super-secret-redis-token super-secret-resource-value super-secret-env-value super-secret-lambda-env",
+        );
+        let secrets = crate::domain::ResourcesConfig::new(
+            vec![
+                SecretConfig::new("app/custom", None, "super-secret-resource-value")
+                    .expect("secret"),
+                SecretConfig::new("app/env", None, "super-secret-env-value").expect("secret"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("resources");
+        let redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            Some("super-secret-redis-token".to_string()),
+            true,
+            false,
+            None,
+            None,
+        )
+        .expect("redis");
+        let manifest = EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox"),
+            CloudConfig::new(ministack_config(
+                false,
+                &["s3"],
+                NestedContainerConfig::default(),
+            )),
+            ServicesConfig::new(
+                Some(postgres_configment(
+                    Some("super-secret-db-password".to_string()),
+                    None,
+                    Vec::new(),
+                )),
+                Some(redis),
+            )
+            .with_lambda(Some(sample_lambda_config("super-secret-lambda-env"))),
+            None,
+        )
+        .with_resources(secrets);
+        let id = SandboxId::new("sbx-1").expect("id");
+
+        let error = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect_err("provisioning fails");
+        let message = error.to_string();
+        let secret_values = [
+            "super-secret-db-password",
+            "super-secret-redis-token",
+            "super-secret-resource-value",
+            "super-secret-env-value",
+            "super-secret-lambda-env",
+        ];
+        for secret in secret_values {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains("<redacted>"), "{message}");
+
+        let recorded_events = events.events();
+        let serialized_events = format!("{recorded_events:?}");
+        for secret in secret_values {
+            assert!(!serialized_events.contains(secret), "{serialized_events}");
+        }
+        let last = recorded_events.last().expect("error event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(detail.contains("<redacted>"), "{detail}");
+
+        let saved = repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        let serialized_checkpoint = format!("{saved:?}");
+        for secret in secret_values {
+            assert!(
+                !serialized_checkpoint.contains(secret),
+                "{serialized_checkpoint}"
+            );
+        }
+    }
+    #[test]
+    fn short_secret_values_are_redacted_in_errors_events_and_checkpoints() {
+        use crate::domain::{
+            EcsConfig, EcsContainerConfig, EcsTaskDefinitionConfig, RedisConfig, SecretConfig,
+        };
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_ready_error("ready failed abc z4k m2p v9r t3w");
+        let secrets = crate::domain::ResourcesConfig::new(
+            vec![SecretConfig::new("app/short", None, "m2p").expect("secret")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("resources");
+        let redis = RedisConfig::from_parts(
+            true,
+            None,
+            None,
+            "redis",
+            None,
+            None,
+            None,
+            Some("z4k".to_string()),
+            true,
+            false,
+            None,
+            None,
+        )
+        .expect("redis");
+        let mut ecs_env = BTreeMap::new();
+        ecs_env.insert("SHORT_ECS".to_string(), "t3w".to_string());
+        let ecs_container = EcsContainerConfig::from_parts(
+            "worker",
+            "redis:7-alpine",
+            Vec::new(),
+            ecs_env,
+            BTreeMap::new(),
+            vec![18082],
+            true,
+            None,
+        )
+        .expect("ecs container");
+        let ecs_task_definition = EcsTaskDefinitionConfig::from_parts(
+            "short",
+            Some("run".to_string()),
+            Some(1),
+            None,
+            None,
+            None,
+            vec![ecs_container],
+        )
+        .expect("ecs task definition");
+        let ecs = EcsConfig::new(
+            true,
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![ecs_task_definition],
+        )
+        .expect("ecs config");
+        let manifest = EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox"),
+            CloudConfig::new(ministack_config(
+                false,
+                &["s3"],
+                NestedContainerConfig::default(),
+            )),
+            ServicesConfig::new(
+                Some(postgres_configment(
+                    Some("abc".to_string()),
+                    None,
+                    Vec::new(),
+                )),
+                Some(redis),
+            )
+            .with_lambda(Some(sample_lambda_config("v9r")))
+            .with_ecs(Some(ecs)),
+            None,
+        )
+        .with_resources(secrets);
+        let id = SandboxId::new("sbx-1").expect("id");
+
+        let error = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect_err("provisioning fails");
+        let message = error.to_string();
+        let secret_values = ["abc", "z4k", "m2p", "v9r", "t3w"];
+        for secret in secret_values {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains("<redacted>"), "{message}");
+
+        let recorded_events = events.events();
+        let serialized_events = format!("{recorded_events:?}");
+        for secret in secret_values {
+            assert!(!serialized_events.contains(secret), "{serialized_events}");
+        }
+        let last = recorded_events.last().expect("error event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        let detail = last.detail.as_deref().expect("detail");
+        assert!(detail.contains("<redacted>"), "{detail}");
+
+        let saved = repository.load(&id).expect("load").expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        let serialized_checkpoint = format!("{saved:?}");
+        for secret in secret_values {
+            assert!(
+                !serialized_checkpoint.contains(secret),
+                "{serialized_checkpoint}"
+            );
+        }
     }
 }

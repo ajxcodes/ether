@@ -9,12 +9,13 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    api_gateway_id, build_edition, detect_container_runtime, memcached_instance_identifier,
-    ministack_endpoint_url, opensearch_domain_name, rds_instance_identifier,
-    redis_instance_identifier, DownUseCase, EtherCliError, EtherError, FileManifestLoader,
-    FileSandboxStateRepository, HttpMinistackClient, InitUseCase, JsonlSandboxEventSink,
-    PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus, SandboxEnvBindings, SandboxId,
-    StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase, DEFAULT_MINISTACK_PORT,
+    api_gateway_id, build_edition, detect_container_runtime, manifest_secret_values,
+    memcached_instance_identifier, ministack_endpoint_url, opensearch_domain_name,
+    rds_instance_identifier, redis_instance_identifier, DownUseCase, EtherCliError, EtherError,
+    FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
+    JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
+    SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
+    DEFAULT_MINISTACK_PORT,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -256,6 +257,7 @@ async fn main() -> ExitCode {
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
             let cloud = HttpMinistackClient::new();
+            let secrets = manifest_secret_values(&manifest);
             let result = DownUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
                 .with_cloud(&cloud)
                 .with_db_instance(database_identifier)
@@ -263,6 +265,7 @@ async fn main() -> ExitCode {
                 .with_opensearch_domain(opensearch_domain)
                 .with_api_gateway_api(api_gateway_api)
                 .with_lambda_functions(lambda_functions)
+                .with_secrets(secrets)
                 .execute(&id)
                 .await;
             match result {
@@ -371,8 +374,10 @@ async fn main() -> ExitCode {
             let mut opensearch_domains = Vec::new();
             let mut api_gateway_apis = Vec::new();
             let mut lambda_functions = Vec::new();
+            let mut secrets = Vec::new();
             let endpoint_url = match FileManifestLoader::load_from_workspace(&cwd) {
                 Ok(manifest) => {
+                    secrets = manifest_secret_values(&manifest);
                     if let Some(postgres) = manifest.services().postgres() {
                         if postgres.enabled() {
                             if let Ok(id) = SandboxId::new(manifest.sandbox().name()) {
@@ -442,6 +447,7 @@ async fn main() -> ExitCode {
                     .with_opensearch_domains(opensearch_domains)
                     .with_api_gateway_apis(api_gateway_apis)
                     .with_lambda_functions(lambda_functions)
+                    .with_secrets(secrets)
                     .execute(scope)
                     .await;
             match result {

@@ -1,17 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::api_gateway::cleanup_api_gateway;
 use super::ecs::{cleanup_ecs, sweep_ecs_containers};
 use super::lambda::{cleanup_lambda, sweep_lambda_containers};
 use super::lifecycle;
+use super::nested_cleanup::{
+    sandbox_has_nested_services, sweep_nested_resources,
+    verify_nested_cleanup_after_ministack_stop, NestedCleanupReport, NestedCleanupTarget,
+};
 use super::opensearch::{cleanup_opensearch, sweep_opensearch_containers};
+use super::redaction::redact_error;
 use super::resources::{cleanup_resources, pending_resources_exist};
 use crate::domain::{
     is_sandbox_container_name, ministack_container_name, ministack_endpoint_url,
     sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, ApiGatewayRecord,
     EcsRecord, EtherError, LambdaFunctionRecord, LambdaRecord, LifecycleEventKind, NetworkId,
-    OpensearchDomainRecord, PruneReport, ResourcesRecord, SandboxId, MANAGED_LABEL,
-    MINISTACK_CONTAINER_PORT,
+    OpensearchDomainRecord, PruneReport, ResourcesRecord, SandboxId, SandboxRecord,
+    LABEL_SANDBOX_KEY, MANAGED_LABEL, MINISTACK_CONTAINER_PORT, MINISTACK_INSTANCE_LABEL_KEY,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -90,6 +95,7 @@ pub struct PruneUseCase<'a> {
     opensearch_domains: Vec<String>,
     api_gateway_apis: Vec<String>,
     lambda_functions: Vec<String>,
+    secrets: Vec<String>,
 }
 
 impl<'a> PruneUseCase<'a> {
@@ -111,6 +117,7 @@ impl<'a> PruneUseCase<'a> {
             opensearch_domains: Vec::new(),
             api_gateway_apis: Vec::new(),
             lambda_functions: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -149,9 +156,104 @@ impl<'a> PruneUseCase<'a> {
         self
     }
 
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     pub async fn execute(&mut self, scope: PruneScope) -> Result<PruneReport, EtherError> {
         let start_ms = self.clock.now_unix_millis();
+        let secrets = self.secrets.clone();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let records = self.repository.list()?;
+        let record_map: BTreeMap<SandboxId, SandboxRecord> = records
+            .iter()
+            .cloned()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        let in_scope = |id: &SandboxId| match &scope {
+            PruneScope::All => true,
+            PruneScope::Sandbox(target) => target == id,
+        };
+
+        let mut discovered_ids: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut reachable_ids: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut runtime_initial_ok = false;
+        if let Some(runtime) = self.runtime {
+            if let Ok(statuses) = runtime.list_containers().await {
+                runtime_initial_ok = true;
+                for status in &statuses {
+                    let name = status.name.trim().trim_start_matches('/');
+                    if is_sandbox_container_name(name) {
+                        if let Some(id) = sandbox_id_from_container_name(name) {
+                            discovered_ids.insert(id);
+                        }
+                    }
+                    if let Some(owner) = status.labels.get(LABEL_SANDBOX_KEY) {
+                        if let Ok(id) = SandboxId::new(owner.clone()) {
+                            discovered_ids.insert(id);
+                        }
+                    }
+                    if let Some(instance) = status.labels.get(MINISTACK_INSTANCE_LABEL_KEY) {
+                        if let Some(raw) = instance.split(':').next() {
+                            if let Ok(id) = SandboxId::new(raw) {
+                                discovered_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+                for id in discovered_ids.iter().chain(record_map.keys()) {
+                    let container_name = record_map
+                        .get(id)
+                        .and_then(|record| record.container_name.clone())
+                        .unwrap_or_else(|| ministack_container_name(id));
+                    if statuses.iter().any(|status| {
+                        status.running
+                            && status.name.trim().trim_start_matches('/') == container_name
+                    }) {
+                        reachable_ids.insert(id.clone());
+                    }
+                }
+            }
+            if let Ok(networks) = runtime.list_networks().await {
+                for network in networks {
+                    let name = network.name.trim();
+                    if let Some(rest) = name.strip_prefix("ether-net-") {
+                        if let Ok(id) = SandboxId::new(rest.to_string()) {
+                            discovered_ids.insert(id);
+                        }
+                    }
+                    if let Some(owner) = network.labels.get(LABEL_SANDBOX_KEY) {
+                        if let Ok(id) = SandboxId::new(owner.clone()) {
+                            discovered_ids.insert(id);
+                        }
+                    }
+                    if let Some(instance) = network.labels.get(MINISTACK_INSTANCE_LABEL_KEY) {
+                        if let Some(raw) = instance.split(':').next() {
+                            if let Ok(id) = SandboxId::new(raw) {
+                                discovered_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(volumes) = runtime.list_volumes().await {
+                for volume in volumes {
+                    if let Some(owner) = volume.labels.get(LABEL_SANDBOX_KEY) {
+                        if let Ok(id) = SandboxId::new(owner.clone()) {
+                            discovered_ids.insert(id);
+                        }
+                    }
+                    if let Some(instance) = volume.labels.get(MINISTACK_INSTANCE_LABEL_KEY) {
+                        if let Some(raw) = instance.split(':').next() {
+                            if let Ok(id) = SandboxId::new(raw) {
+                                discovered_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut tasks: Vec<DatabaseCleanupTask> = Vec::new();
         let mut seen_identifiers: BTreeSet<String> = BTreeSet::new();
@@ -505,6 +607,91 @@ impl<'a> PruneUseCase<'a> {
         let mut cleaned_opensearch_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut cleaned_api_gateway_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut cleaned_lambda_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut cleaned_database_identifiers: BTreeSet<String> = BTreeSet::new();
+        let mut cleaned_cache_identifiers: BTreeSet<String> = BTreeSet::new();
+
+        let mut nested_targets: BTreeMap<SandboxId, NestedCleanupTarget> = BTreeMap::new();
+        for record in &records {
+            if in_scope(&record.id) {
+                nested_targets.insert(record.id.clone(), NestedCleanupTarget::from_record(record));
+            }
+        }
+        for id in &discovered_ids {
+            if in_scope(id) {
+                nested_targets
+                    .entry(id.clone())
+                    .or_insert_with(|| NestedCleanupTarget::from_sandbox_id(id));
+            }
+        }
+        for task in &active_tasks {
+            if let Some(id) = task.sandbox_id.as_ref() {
+                if let Some(target) = nested_targets.get_mut(id) {
+                    *target = target.clone().with_identifier(task.identifier.clone());
+                }
+            }
+        }
+        for task in &active_cache_tasks {
+            if let Some(id) = task.sandbox_id.as_ref() {
+                if let Some(target) = nested_targets.get_mut(id) {
+                    *target = target.clone().with_identifier(task.identifier.clone());
+                }
+            }
+        }
+        for task in &active_opensearch_tasks {
+            if let Some(id) = task.sandbox_id.as_ref() {
+                if let Some(target) = nested_targets.get_mut(id) {
+                    *target = target.clone().with_identifier(task.identifier.clone());
+                }
+            }
+        }
+        for task in &active_api_gateway_tasks {
+            if let Some(id) = task.sandbox_id.as_ref() {
+                if let Some(target) = nested_targets.get_mut(id) {
+                    *target = target.clone().with_identifier(task.identifier.clone());
+                }
+            }
+        }
+        for task in &active_lambda_tasks {
+            if let Some(id) = task.sandbox_id.as_ref() {
+                if let Some(target) = nested_targets.get_mut(id) {
+                    for function in &task.lambda.functions {
+                        *target = target.clone().with_identifier(function.name.clone());
+                    }
+                }
+            }
+        }
+        for task in &ecs_tasks {
+            if let Some(target) = nested_targets.get_mut(&task.sandbox_id) {
+                if let Some(cluster) = task.ecs.cluster.as_ref() {
+                    *target = target.clone().with_identifier(cluster.name.clone());
+                }
+            }
+        }
+        for identifier in &self.db_instance_identifiers {
+            if let Some(id) = sandbox_id_from_rds_identifier(identifier) {
+                if let Some(target) = nested_targets.get_mut(&id) {
+                    *target = target.clone().with_identifier(identifier.clone());
+                }
+            }
+        }
+        for identifier in &self.cache_instance_identifiers {
+            if let Some(id) = sandbox_id_from_cache_identifier(identifier) {
+                if let Some(target) = nested_targets.get_mut(&id) {
+                    *target = target.clone().with_identifier(identifier.clone());
+                }
+            }
+        }
+        let mut unreachable_ids: BTreeSet<SandboxId> = BTreeSet::new();
+        if self.runtime.is_some() && runtime_initial_ok {
+            for id in nested_targets.keys() {
+                if !reachable_ids.contains(id) {
+                    unreachable_ids.insert(id.clone());
+                }
+            }
+        }
+        let mut deferred_cloud_failures: BTreeMap<SandboxId, EtherError> = BTreeMap::new();
+        let mut nested_reports: BTreeMap<SandboxId, NestedCleanupReport> = BTreeMap::new();
+        let mut runtime_sweep_ok: BTreeMap<SandboxId, bool> = BTreeMap::new();
 
         if let Some(cloud) = self.cloud {
             for task in &mut active_api_gateway_tasks {
@@ -518,16 +705,25 @@ impl<'a> PruneUseCase<'a> {
                         }
                     }
                     Err(error) => {
-                        failed_api_gateway_apis.insert(task.identifier.clone());
-                        record_prune_failure(
+                        let defer = task
+                            .sandbox_id
+                            .as_ref()
+                            .is_some_and(|id| unreachable_ids.contains(id));
+                        if !defer {
+                            failed_api_gateway_apis.insert(task.identifier.clone());
+                        }
+                        record_or_defer_prune_failure(
                             self.events,
                             self.clock,
                             start_ms,
                             task.sandbox_id.as_ref(),
                             error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -543,15 +739,18 @@ impl<'a> PruneUseCase<'a> {
                         }
                     }
                     Err(error) => {
-                        record_prune_failure(
+                        record_or_defer_prune_failure(
                             self.events,
                             self.clock,
                             start_ms,
                             task.sandbox_id.as_ref(),
                             error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -567,16 +766,25 @@ impl<'a> PruneUseCase<'a> {
                         }
                     }
                     Err(error) => {
-                        failed_opensearch_domains.insert(task.identifier.clone());
-                        record_prune_failure(
+                        let defer = task
+                            .sandbox_id
+                            .as_ref()
+                            .is_some_and(|id| unreachable_ids.contains(id));
+                        if !defer {
+                            failed_opensearch_domains.insert(task.identifier.clone());
+                        }
+                        record_or_defer_prune_failure(
                             self.events,
                             self.clock,
                             start_ms,
                             task.sandbox_id.as_ref(),
                             error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -590,15 +798,18 @@ impl<'a> PruneUseCase<'a> {
                         cleaned_ecs_sandboxes.insert(task.sandbox_id.clone());
                     }
                     Err(error) => {
-                        record_prune_failure(
+                        record_or_defer_prune_failure(
                             self.events,
                             self.clock,
                             start_ms,
                             Some(&task.sandbox_id),
                             error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -607,36 +818,64 @@ impl<'a> PruneUseCase<'a> {
                 if !task.pending {
                     continue;
                 }
-                if let Err(error) = cloud.delete_db_instance(&task.endpoint, &task.identifier) {
-                    failed_rds_identifiers.insert(task.identifier.clone());
-                    record_prune_failure(
-                        self.events,
-                        self.clock,
-                        start_ms,
-                        task.sandbox_id.as_ref(),
-                        error,
-                        &mut failed_sandboxes,
-                        &mut error_emitted,
-                        &mut first_error,
-                    );
+                match cloud.delete_db_instance(&task.endpoint, &task.identifier) {
+                    Ok(_) => {
+                        cleaned_database_identifiers.insert(task.identifier.clone());
+                    }
+                    Err(error) => {
+                        let defer = task
+                            .sandbox_id
+                            .as_ref()
+                            .is_some_and(|id| unreachable_ids.contains(id));
+                        if !defer {
+                            failed_rds_identifiers.insert(task.identifier.clone());
+                        }
+                        record_or_defer_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            task.sandbox_id.as_ref(),
+                            error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                            &secret_refs,
+                        );
+                    }
                 }
             }
             for task in &active_cache_tasks {
                 if !task.pending {
                     continue;
                 }
-                if let Err(error) = cloud.delete_cache_instance(&task.endpoint, &task.identifier) {
-                    failed_cache_identifiers.insert(task.identifier.clone());
-                    record_prune_failure(
-                        self.events,
-                        self.clock,
-                        start_ms,
-                        task.sandbox_id.as_ref(),
-                        error,
-                        &mut failed_sandboxes,
-                        &mut error_emitted,
-                        &mut first_error,
-                    );
+                match cloud.delete_cache_instance(&task.endpoint, &task.identifier) {
+                    Ok(_) => {
+                        cleaned_cache_identifiers.insert(task.identifier.clone());
+                    }
+                    Err(error) => {
+                        let defer = task
+                            .sandbox_id
+                            .as_ref()
+                            .is_some_and(|id| unreachable_ids.contains(id));
+                        if !defer {
+                            failed_cache_identifiers.insert(task.identifier.clone());
+                        }
+                        record_or_defer_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            task.sandbox_id.as_ref(),
+                            error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                            &secret_refs,
+                        );
+                    }
                 }
             }
             for task in &mut resource_tasks {
@@ -648,15 +887,18 @@ impl<'a> PruneUseCase<'a> {
                         cleaned_resource_sandboxes.insert(task.sandbox_id.clone());
                     }
                     Err(error) => {
-                        record_prune_failure(
+                        record_or_defer_prune_failure(
                             self.events,
                             self.clock,
                             start_ms,
                             Some(&task.sandbox_id),
                             error,
+                            &unreachable_ids,
+                            &mut deferred_cloud_failures,
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -664,6 +906,28 @@ impl<'a> PruneUseCase<'a> {
         }
 
         if let Some(runtime) = self.runtime {
+            for (id, target) in &nested_targets {
+                match sweep_nested_resources(runtime, target).await {
+                    Ok(report) => {
+                        nested_reports.entry(id.clone()).or_default().merge(report);
+                        runtime_sweep_ok.insert(id.clone(), true);
+                    }
+                    Err(error) => {
+                        runtime_sweep_ok.insert(id.clone(), false);
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            Some(id),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                            &secret_refs,
+                        );
+                    }
+                }
+            }
             for task in &ecs_tasks {
                 if let Err(error) = sweep_ecs_containers(runtime, &task.sandbox_id, &task.ecs).await
                 {
@@ -676,6 +940,7 @@ impl<'a> PruneUseCase<'a> {
                         &mut failed_sandboxes,
                         &mut error_emitted,
                         &mut first_error,
+                        &secret_refs,
                     );
                 }
             }
@@ -695,6 +960,7 @@ impl<'a> PruneUseCase<'a> {
                         &mut failed_sandboxes,
                         &mut error_emitted,
                         &mut first_error,
+                        &secret_refs,
                     );
                 }
             }
@@ -712,6 +978,7 @@ impl<'a> PruneUseCase<'a> {
                         &mut failed_sandboxes,
                         &mut error_emitted,
                         &mut first_error,
+                        &secret_refs,
                     );
                 }
             }
@@ -723,7 +990,10 @@ impl<'a> PruneUseCase<'a> {
         match &scope {
             PruneScope::All => {
                 if let Some(runtime) = self.runtime {
-                    let report = runtime.prune_by_label(MANAGED_LABEL).await?;
+                    let report = runtime
+                        .prune_by_label(MANAGED_LABEL)
+                        .await
+                        .map_err(|error| redact_error(&error, &secret_refs))?;
                     for id in report.removed {
                         ids.insert(id);
                     }
@@ -746,6 +1016,7 @@ impl<'a> PruneUseCase<'a> {
                                             &mut failed_sandboxes,
                                             &mut error_emitted,
                                             &mut first_error,
+                                            &secret_refs,
                                         );
                                     }
                                 }
@@ -753,10 +1024,20 @@ impl<'a> PruneUseCase<'a> {
                         }
                     }
 
-                    for network in runtime.prune_networks_by_label(MANAGED_LABEL).await? {
+                    let pruned_networks = runtime
+                        .prune_networks_by_label(MANAGED_LABEL)
+                        .await
+                        .map_err(|error| redact_error(&error, &secret_refs))?;
+                    for network in pruned_networks {
                         networks.insert(network.as_str().to_string());
                     }
 
+                    for record in &records {
+                        ids.insert(record.id.clone());
+                    }
+                    for id in nested_targets.keys() {
+                        ids.insert(id.clone());
+                    }
                     let discovered: Vec<SandboxId> = ids.iter().cloned().collect();
                     for id in discovered {
                         let network_name = sandbox_network_name(&id);
@@ -768,6 +1049,9 @@ impl<'a> PruneUseCase<'a> {
 
                 for record in &records {
                     ids.insert(record.id.clone());
+                }
+                for id in nested_targets.keys() {
+                    ids.insert(id.clone());
                 }
             }
             PruneScope::Sandbox(id) => {
@@ -783,6 +1067,7 @@ impl<'a> PruneUseCase<'a> {
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
 
@@ -797,6 +1082,7 @@ impl<'a> PruneUseCase<'a> {
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
 
@@ -815,6 +1101,7 @@ impl<'a> PruneUseCase<'a> {
                                 &mut failed_sandboxes,
                                 &mut error_emitted,
                                 &mut first_error,
+                                &secret_refs,
                             );
                         }
                     }
@@ -851,6 +1138,7 @@ impl<'a> PruneUseCase<'a> {
                                     &mut failed_sandboxes,
                                     &mut error_emitted,
                                     &mut first_error,
+                                    &secret_refs,
                                 );
                             }
                         }
@@ -874,6 +1162,7 @@ impl<'a> PruneUseCase<'a> {
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -908,6 +1197,7 @@ impl<'a> PruneUseCase<'a> {
                                     &mut failed_sandboxes,
                                     &mut error_emitted,
                                     &mut first_error,
+                                    &secret_refs,
                                 );
                             }
                         }
@@ -931,6 +1221,7 @@ impl<'a> PruneUseCase<'a> {
                             &mut failed_sandboxes,
                             &mut error_emitted,
                             &mut first_error,
+                            &secret_refs,
                         );
                     }
                 }
@@ -954,6 +1245,7 @@ impl<'a> PruneUseCase<'a> {
                         &mut failed_sandboxes,
                         &mut error_emitted,
                         &mut first_error,
+                        &secret_refs,
                     );
                 }
             }
@@ -971,7 +1263,94 @@ impl<'a> PruneUseCase<'a> {
                         &mut failed_sandboxes,
                         &mut error_emitted,
                         &mut first_error,
+                        &secret_refs,
                     );
+                }
+            }
+        }
+
+        if let Some(runtime) = self.runtime {
+            for (id, target) in &nested_targets {
+                match verify_nested_cleanup_after_ministack_stop(runtime, target).await {
+                    Ok(report) => {
+                        nested_reports.entry(id.clone()).or_default().merge(report);
+                        if runtime_sweep_ok.get(id).copied().unwrap_or(true)
+                            && !failed_sandboxes.contains(id)
+                        {
+                            runtime_sweep_ok.insert(id.clone(), true);
+                        } else {
+                            runtime_sweep_ok.insert(id.clone(), false);
+                        }
+                    }
+                    Err(error) => {
+                        runtime_sweep_ok.insert(id.clone(), false);
+                        deferred_cloud_failures.remove(id);
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            Some(id),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                            &secret_refs,
+                        );
+                    }
+                }
+            }
+        }
+        let deferred_ids: Vec<SandboxId> = deferred_cloud_failures.keys().cloned().collect();
+        for id in deferred_ids {
+            let sweep_ok = runtime_sweep_ok.get(&id).copied().unwrap_or(false);
+            let can_recover = self.runtime.is_some()
+                && unreachable_ids.contains(&id)
+                && sweep_ok
+                && !failed_sandboxes.contains(&id);
+            deferred_cloud_failures.remove(&id);
+            if !can_recover {
+                continue;
+            }
+            for task in &mut resource_tasks {
+                if task.sandbox_id == id {
+                    task.resources.mark_deleted();
+                    cleaned_resource_sandboxes.insert(id.clone());
+                }
+            }
+            for task in &mut ecs_tasks {
+                if task.sandbox_id == id {
+                    task.ecs.mark_deleted();
+                    cleaned_ecs_sandboxes.insert(id.clone());
+                }
+            }
+            for task in &mut active_opensearch_tasks {
+                if task.sandbox_id.as_ref() == Some(&id) {
+                    task.record.mark_deleted();
+                    cleaned_opensearch_sandboxes.insert(id.clone());
+                    failed_opensearch_domains.remove(&task.identifier);
+                }
+            }
+            for task in &mut active_api_gateway_tasks {
+                if task.sandbox_id.as_ref() == Some(&id) {
+                    task.record.mark_deleted();
+                    cleaned_api_gateway_sandboxes.insert(id.clone());
+                    failed_api_gateway_apis.remove(&task.identifier);
+                }
+            }
+            for task in &mut active_lambda_tasks {
+                if task.sandbox_id.as_ref() == Some(&id) {
+                    task.lambda.mark_deleted();
+                    cleaned_lambda_sandboxes.insert(id.clone());
+                }
+            }
+            for task in &active_tasks {
+                if task.sandbox_id.as_ref() == Some(&id) {
+                    cleaned_database_identifiers.insert(task.identifier.clone());
+                }
+            }
+            for task in &active_cache_tasks {
+                if task.sandbox_id.as_ref() == Some(&id) {
+                    cleaned_cache_identifiers.insert(task.identifier.clone());
                 }
             }
         }
@@ -988,13 +1367,14 @@ impl<'a> PruneUseCase<'a> {
                     .iter()
                     .find(|task| task.sandbox_id.as_ref() == Some(id))
                 {
-                    lifecycle::emit(
+                    lifecycle::emit_redacted(
                         self.events,
                         id,
                         LifecycleEventKind::ApiGatewayCleaned,
                         now_ms,
                         Some(now_ms.saturating_sub(start_ms)),
                         Some(task.record.event_detail_json()),
+                        &secret_refs,
                     )?;
                 }
             }
@@ -1003,13 +1383,14 @@ impl<'a> PruneUseCase<'a> {
                     .iter()
                     .find(|task| task.sandbox_id.as_ref() == Some(id))
                 {
-                    lifecycle::emit(
+                    lifecycle::emit_redacted(
                         self.events,
                         id,
                         LifecycleEventKind::LambdaCleaned,
                         now_ms,
                         Some(now_ms.saturating_sub(start_ms)),
                         Some(task.lambda.event_detail_json()),
+                        &secret_refs,
                     )?;
                 }
             }
@@ -1018,47 +1399,98 @@ impl<'a> PruneUseCase<'a> {
                     .iter()
                     .find(|task| task.sandbox_id.as_ref() == Some(id))
                 {
-                    lifecycle::emit(
+                    lifecycle::emit_redacted(
                         self.events,
                         id,
                         LifecycleEventKind::OpensearchCleaned,
                         now_ms,
                         Some(now_ms.saturating_sub(start_ms)),
                         Some(task.record.event_detail_json()),
+                        &secret_refs,
                     )?;
                 }
             }
             if cleaned_ecs_sandboxes.contains(id) {
                 if let Some(task) = ecs_tasks.iter().find(|task| &task.sandbox_id == id) {
-                    lifecycle::emit(
+                    lifecycle::emit_redacted(
                         self.events,
                         id,
                         LifecycleEventKind::EcsCleaned,
                         now_ms,
                         Some(now_ms.saturating_sub(start_ms)),
                         Some(task.ecs.event_detail_json()),
+                        &secret_refs,
                     )?;
                 }
             }
             if cleaned_resource_sandboxes.contains(id) {
                 if let Some(task) = resource_tasks.iter().find(|task| &task.sandbox_id == id) {
-                    lifecycle::emit(
+                    lifecycle::emit_redacted(
                         self.events,
                         id,
                         LifecycleEventKind::ResourcesCleaned,
                         now_ms,
                         Some(now_ms.saturating_sub(start_ms)),
                         Some(task.resources.event_detail_json()),
+                        &secret_refs,
                     )?;
                 }
             }
-            lifecycle::emit(
+            if let Some(record) = record_map.get(id) {
+                for cache in [record.redis.as_ref(), record.memcached.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if cleaned_cache_identifiers.contains(&cache.instance_identifier) {
+                        lifecycle::emit_redacted(
+                            self.events,
+                            id,
+                            LifecycleEventKind::CacheCleaned,
+                            now_ms,
+                            Some(now_ms.saturating_sub(start_ms)),
+                            Some(cache.event_detail_json()),
+                            &secret_refs,
+                        )?;
+                    }
+                }
+                if let Some(database) = record.database.as_ref() {
+                    if cleaned_database_identifiers.contains(&database.instance_identifier) {
+                        lifecycle::emit_redacted(
+                            self.events,
+                            id,
+                            LifecycleEventKind::DatabaseCleaned,
+                            now_ms,
+                            Some(now_ms.saturating_sub(start_ms)),
+                            Some(database.event_detail_json()),
+                            &secret_refs,
+                        )?;
+                    }
+                }
+                let nested_ran = sandbox_has_nested_services(record)
+                    || nested_reports
+                        .get(id)
+                        .is_some_and(|report| !report.is_empty());
+                if nested_ran {
+                    let report = nested_reports.get(id).cloned().unwrap_or_default();
+                    lifecycle::emit_redacted(
+                        self.events,
+                        id,
+                        LifecycleEventKind::NestedCleanupVerified,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(report.event_detail_json()),
+                        &secret_refs,
+                    )?;
+                }
+            }
+            lifecycle::emit_redacted(
                 self.events,
                 id,
                 LifecycleEventKind::SandboxPruned,
                 now_ms,
                 Some(now_ms.saturating_sub(start_ms)),
                 None,
+                &secret_refs,
             )?;
         }
 
@@ -1173,7 +1605,7 @@ impl<'a> PruneUseCase<'a> {
             }
         }
         if let Some(error) = first_error {
-            return Err(error);
+            return Err(redact_error(&error, &secret_refs));
         }
         Ok(PruneReport::from_parts(removed, removed_networks)
             .with_removed_rds_instances(removed_rds_instances)
@@ -1200,6 +1632,41 @@ impl<'a> PruneUseCase<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_or_defer_prune_failure(
+    events: &mut dyn EventSink,
+    clock: &dyn Clock,
+    start_ms: u64,
+    sandbox_id: Option<&SandboxId>,
+    error: EtherError,
+    unreachable_ids: &BTreeSet<SandboxId>,
+    deferred_cloud_failures: &mut BTreeMap<SandboxId, EtherError>,
+    failed_sandboxes: &mut BTreeSet<SandboxId>,
+    error_emitted: &mut BTreeSet<SandboxId>,
+    first_error: &mut Option<EtherError>,
+    secrets: &[&str],
+) {
+    if let Some(id) = sandbox_id {
+        if unreachable_ids.contains(id) {
+            deferred_cloud_failures
+                .entry(id.clone())
+                .or_insert_with(|| redact_error(&error, secrets));
+            return;
+        }
+    }
+    record_prune_failure(
+        events,
+        clock,
+        start_ms,
+        sandbox_id,
+        error,
+        failed_sandboxes,
+        error_emitted,
+        first_error,
+        secrets,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_prune_failure(
     events: &mut dyn EventSink,
     clock: &dyn Clock,
@@ -1209,11 +1676,13 @@ fn record_prune_failure(
     failed_sandboxes: &mut BTreeSet<SandboxId>,
     error_emitted: &mut BTreeSet<SandboxId>,
     first_error: &mut Option<EtherError>,
+    secrets: &[&str],
 ) {
+    let error = redact_error(&error, secrets);
     if let Some(id) = sandbox_id {
         failed_sandboxes.insert(id.clone());
         if error_emitted.insert(id.clone()) {
-            let _ = lifecycle::emit_error(events, clock, id, start_ms, &error);
+            let _ = lifecycle::emit_error_redacted(events, clock, id, start_ms, &error, secrets);
         }
     }
     if first_error.is_none() {
@@ -1350,16 +1819,24 @@ mod tests {
         assert!(repository.list().expect("list").is_empty());
 
         let recorded_events = events.events();
-        assert_eq!(recorded_events.len(), 2);
-        assert!(recorded_events
+        assert_eq!(recorded_events.len(), 3);
+        assert!(recorded_events.iter().all(|event| matches!(
+            event.kind,
+            LifecycleEventKind::SandboxPruned | LifecycleEventKind::NestedCleanupVerified
+        )));
+        let pruned_ids: Vec<&str> = recorded_events
             .iter()
-            .all(|event| event.kind == LifecycleEventKind::SandboxPruned));
+            .filter(|event| event.kind == LifecycleEventKind::SandboxPruned)
+            .map(|event| event.sandbox_id.as_str())
+            .collect();
+        assert_eq!(pruned_ids, vec!["sbx-1", "sbx-2"]);
         assert_eq!(
             recorded_events
                 .iter()
+                .filter(|event| event.kind == LifecycleEventKind::NestedCleanupVerified)
                 .map(|event| event.sandbox_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["sbx-1", "sbx-2"]
+            vec!["sbx-2"]
         );
 
         let recorded_calls = calls.snapshot();
@@ -1504,8 +1981,16 @@ mod tests {
         );
         assert!(repository.list().expect("list").is_empty());
         let recorded_events = events.events();
-        assert_eq!(recorded_events.len(), 1);
-        assert_eq!(recorded_events[0].kind, LifecycleEventKind::SandboxPruned);
+        let kinds: Vec<LifecycleEventKind> =
+            recorded_events.iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LifecycleEventKind::DatabaseCleaned,
+                LifecycleEventKind::NestedCleanupVerified,
+                LifecycleEventKind::SandboxPruned,
+            ]
+        );
 
         let recorded_calls = calls.snapshot();
         let delete_position = recorded_calls
@@ -1818,10 +2303,27 @@ mod tests {
         );
         assert!(repository.list().expect("list").is_empty());
         let recorded_events = events.events();
-        assert!(recorded_events
-            .iter()
-            .all(|event| event.kind == LifecycleEventKind::SandboxPruned));
-        assert_eq!(recorded_events.len(), 2);
+        assert!(recorded_events.iter().all(|event| matches!(
+            event.kind,
+            LifecycleEventKind::SandboxPruned
+                | LifecycleEventKind::NestedCleanupVerified
+                | LifecycleEventKind::CacheCleaned
+        )));
+        assert_eq!(recorded_events.len(), 6);
+        assert_eq!(
+            recorded_events
+                .iter()
+                .filter(|event| event.kind == LifecycleEventKind::CacheCleaned)
+                .count(),
+            2
+        );
+        assert_eq!(
+            recorded_events
+                .iter()
+                .filter(|event| event.kind == LifecycleEventKind::SandboxPruned)
+                .count(),
+            2
+        );
 
         let recorded_calls = calls.snapshot();
         let delete_position = recorded_calls
@@ -2585,6 +3087,20 @@ mod tests {
     fn prune_ecs_failure_keeps_checkpoint_emits_error_and_still_cleans_others() {
         let calls = CallLog::new();
         let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "mini-a",
+                "ether-sandbox-sbx-a-ministack",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "mini-b",
+                "ether-sandbox-sbx-b-ministack",
+                true,
+                "running",
+                None,
+            ),
             ContainerStatus::new("ecs-a", "ministack-ecs-web-0-web", true, "running", None),
             ContainerStatus::new("ecs-b", "ministack-ecs-web-0-web", true, "running", None),
         ]);
@@ -2643,14 +3159,24 @@ mod tests {
 
         let sweep_calls = CallLog::new();
         let sweep_runtime = RecordingRuntime::new(sweep_calls.clone())
-            .with_list_containers(vec![ContainerStatus::new(
-                "ecs-a",
-                "ministack-ecs-web-0-web",
-                true,
-                "running",
-                None,
-            )])
-            .with_list_error_on_call(0);
+            .with_list_containers(vec![
+                ContainerStatus::new(
+                    "mini-a",
+                    "ether-sandbox-sbx-a-ministack",
+                    true,
+                    "running",
+                    None,
+                ),
+                ContainerStatus::new(
+                    "mini-b",
+                    "ether-sandbox-sbx-b-ministack",
+                    true,
+                    "running",
+                    None,
+                ),
+                ContainerStatus::new("ecs-a", "ministack-ecs-web-0-web", true, "running", None),
+            ])
+            .with_list_error_on_call(1);
         let sweep_cloud = RecordingCloudProvisioner::new(sweep_calls.clone());
         let mut sweep_repository =
             RecordingRepository::new(sweep_calls.clone()).with_records(vec![
@@ -2871,5 +3397,201 @@ mod tests {
             );
         }
         assert!(empty_events.events().is_empty());
+    }
+
+    #[test]
+    fn prune_all_removes_nested_volumes_after_ministack_crash_and_keeps_retryable_checkpoint_on_failure(
+    ) {
+        use crate::domain::{NetworkStatus, VolumeStatus};
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let mut record = record_with_database("sbx-1", "available")
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_nested_runtime(true, Some("/var/run/docker.sock".to_string()))
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                16379,
+                "available",
+            )));
+        record.resources = crate::domain::ResourcesRecord::default();
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_list_containers(vec![
+                ContainerStatus::new(
+                    "crashed-rds",
+                    "ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(std::collections::BTreeMap::from([
+                    ("ministack".to_string(), "rds".to_string()),
+                    ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+                ])),
+                ContainerStatus::new(
+                    "crashed-cache",
+                    "ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(std::collections::BTreeMap::from([
+                    ("ministack".to_string(), "elasticache".to_string()),
+                    ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+                ])),
+                ContainerStatus::new("user-sbx-2", "sbx-2-user-service", true, "running", None),
+            ])
+            .with_list_networks(vec![
+                NetworkStatus::new("net-1", "ether-net-sbx-1"),
+                NetworkStatus::new("user-net", "user-network-sbx-2"),
+            ])
+            .with_list_volumes(vec![
+                VolumeStatus::new("ministack-elasticache-ether-sbx-1-redis"),
+                VolumeStatus::new("ministack-rds-ether-sbx-1-postgres"),
+                VolumeStatus::new("user-volume-sbx-2"),
+            ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_delete_error("ministack crashed")
+            .with_cache_delete_error("ministack crashed");
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+
+        let report = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        )
+        .expect("crashed ministack prune recovers through runtime sweep");
+        assert_eq!(
+            report
+                .removed
+                .iter()
+                .map(SandboxId::as_str)
+                .collect::<Vec<_>>(),
+            vec!["sbx-1"]
+        );
+        assert_eq!(report.removed_rds_instances, vec!["ether-sbx-1-postgres"]);
+        assert_eq!(report.removed_cache_instances, vec!["ether-sbx-1-redis"]);
+        assert!(repository.list().expect("list").is_empty());
+
+        let logged = calls.snapshot();
+        assert!(logged.contains(
+            &"runtime.remove_volume:ministack-elasticache-ether-sbx-1-redis".to_string()
+        ));
+        assert!(logged
+            .contains(&"runtime.remove_volume:ministack-rds-ether-sbx-1-postgres".to_string()));
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres"
+                .to_string()
+        ));
+        for untouched in [
+            "runtime.stop_and_remove_container:user-sbx-2",
+            "runtime.remove_network:user-network-sbx-2",
+            "runtime.remove_volume:user-volume-sbx-2",
+        ] {
+            assert!(!logged.contains(&untouched.to_string()), "{logged:?}");
+        }
+        let kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        assert!(
+            kinds.contains(&LifecycleEventKind::DatabaseCleaned),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&LifecycleEventKind::CacheCleaned),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&LifecycleEventKind::NestedCleanupVerified),
+            "{kinds:?}"
+        );
+        assert_eq!(kinds.last(), Some(&LifecycleEventKind::SandboxPruned));
+        assert!(!kinds.contains(&LifecycleEventKind::SandboxError));
+
+        let failure_calls = CallLog::new();
+        let failure_runtime = RecordingRuntime::new(failure_calls.clone())
+            .with_list_volumes(vec![VolumeStatus::new(
+                "ministack-elasticache-ether-sbx-1-redis",
+            )])
+            .with_remove_volume_error("volume busy");
+        let failure_cloud = RecordingCloudProvisioner::new(failure_calls.clone());
+        let mut failure_repository = RecordingRepository::new(failure_calls.clone())
+            .with_records(vec![record_with_database("sbx-1", "available")]);
+        let mut failure_events = RecordingEventSink::new(failure_calls.clone());
+        let result = block_on(
+            PruneUseCase::new(
+                Some(&failure_runtime),
+                &mut failure_repository,
+                &mut failure_events,
+                &clock,
+            )
+            .with_cloud(&failure_cloud)
+            .with_endpoint_url("http://localhost:4566")
+            .execute(PruneScope::All),
+        );
+        assert!(result.is_err());
+        let failure_kinds: Vec<LifecycleEventKind> = failure_events
+            .events()
+            .iter()
+            .map(|event| event.kind)
+            .collect();
+        assert!(failure_kinds.contains(&LifecycleEventKind::SandboxError));
+        assert!(!failure_kinds.contains(&LifecycleEventKind::SandboxPruned));
+        assert_eq!(failure_repository.list().expect("list").len(), 1);
+        assert_eq!(
+            failure_repository.list().expect("list")[0].id.as_str(),
+            "sbx-1"
+        );
+    }
+    #[test]
+    fn prune_redacts_cleanup_errors_with_short_secrets() {
+        let calls = CallLog::new();
+        let runtime =
+            RecordingRuntime::new(calls.clone()).with_list_containers(vec![ContainerStatus::new(
+                "ctr-1",
+                "ether-sandbox-sbx-1-ministack",
+                true,
+                "running",
+                None,
+            )]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_delete_error("rds delete failed abc");
+        let mut repository = RecordingRepository::new(calls.clone())
+            .with_records(vec![record_with_database("sbx-1", "available")]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+
+        let error = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_secrets(vec!["abc".to_string()])
+                .execute(PruneScope::All),
+        )
+        .expect_err("delete failure");
+        let message = error.to_string();
+        assert!(!message.contains("abc"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+        let recorded_events = events.events();
+        let serialized = format!("{recorded_events:?}");
+        assert!(!serialized.contains("abc"), "{serialized}");
+        let error_event = recorded_events
+            .iter()
+            .find(|event| event.kind == LifecycleEventKind::SandboxError)
+            .expect("error event");
+        assert!(error_event
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("<redacted>") && !detail.contains("abc")));
+        let persisted = repository.list().expect("list");
+        assert_eq!(persisted.len(), 1);
+        assert!(!format!("{:?}", persisted[0]).contains("abc"));
     }
 }

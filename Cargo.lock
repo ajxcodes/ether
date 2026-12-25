@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "ether-cli"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "clap",
  "ether-core",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "ether-core"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "http",

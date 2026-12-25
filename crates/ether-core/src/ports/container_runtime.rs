@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::domain::{
     ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo,
-    NestedContainerSupport, NetworkId, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    NestedContainerSupport, NetworkId, NetworkStatus, PruneReport, RuntimeCapabilities,
+    RuntimeHealthReport, VolumeStatus,
 };
 
 #[async_trait::async_trait]
@@ -53,4 +54,16 @@ pub trait ContainerRuntime: Send + Sync {
         &self,
         label_filter: &str,
     ) -> Result<Vec<NetworkId>, EtherError>;
+
+    async fn list_networks(&self) -> Result<Vec<NetworkStatus>, EtherError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeStatus>, EtherError> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_volume(&self, _name: &str) -> Result<(), EtherError> {
+        Ok(())
+    }
 }

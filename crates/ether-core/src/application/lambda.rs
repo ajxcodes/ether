@@ -1,10 +1,10 @@
+use super::redaction::{redact_error, redact_text};
 use crate::domain::{
     EtherError, LambdaConfig, LambdaFunctionRecord, LambdaRecord, SandboxId,
-    MINISTACK_CONTAINER_PORT, MINISTACK_INSTANCE_LABEL_KEY,
+    MINISTACK_CONTAINER_PORT, MINISTACK_INSTANCE_LABEL_KEY, MINISTACK_LABEL_KEY,
 };
 use crate::ports::{CloudProvisioner, ContainerRuntime};
 
-const MINISTACK_LABEL_KEY: &str = "ministack";
 const MINISTACK_LAMBDA_LABEL_VALUE: &str = "lambda";
 
 pub(crate) fn provision_lambda(
@@ -27,7 +27,7 @@ pub(crate) fn provision_lambda(
             let env_values: Vec<&str> = function.env().values().map(String::as_str).collect();
             let result = cloud
                 .invoke_lambda_function(endpoint, function.name(), "{}")
-                .map_err(|error| redact_error(error, &env_values))?;
+                .map_err(|error| redact_error(&error, &env_values))?;
             if result.status_code < 200 || result.status_code >= 300 {
                 return Err(EtherError::Runtime(redact_text(
                     &format!(
@@ -112,33 +112,4 @@ pub(crate) async fn sweep_lambda_containers(
         }
     }
     Ok(removed)
-}
-
-fn redact_text(text: &str, secrets: &[&str]) -> String {
-    let mut redacted = text.to_string();
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        redacted = redacted.replace(secret, "<redacted>");
-    }
-    redacted
-}
-
-fn redact_error(error: EtherError, secrets: &[&str]) -> EtherError {
-    let text = redact_text(&error.to_string(), secrets);
-    match error {
-        EtherError::InvalidSandboxId(_) => EtherError::InvalidSandboxId(text),
-        EtherError::InvalidManifest(_) => EtherError::InvalidManifest(text),
-        EtherError::ManifestRead(_) => EtherError::ManifestRead(text),
-        EtherError::ManifestParse(_) => EtherError::ManifestParse(text),
-        EtherError::Runtime(_) => EtherError::Runtime(text),
-        EtherError::State(_) => EtherError::State(text),
-        EtherError::Event(_) => EtherError::Event(text),
-        EtherError::Socket(_) => EtherError::Socket(text),
-        EtherError::PortConflict(_) => EtherError::PortConflict(text),
-        EtherError::SocketPermissionDenied(_) => EtherError::SocketPermissionDenied(text),
-        EtherError::NotImplemented(_) => EtherError::NotImplemented(text),
-        EtherError::Workspace(_) => EtherError::Workspace(text),
-    }
 }
