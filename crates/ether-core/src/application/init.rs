@@ -18,7 +18,19 @@ startup_timeout_ms = 15000
 enabled = true
 image = \"ministackorg/ministack:latest\"
 port = 4566
+full_image = false
 services = [\"s3\", \"dynamodb\", \"sqs\", \"eventbridge\", \"lambda\"]
+nested_containers = true
+rds_base_port = 15432
+elasticache_base_port = 16379
+opensearch_base_port = 14571
+opensearch_dashboards_base_port = 15601
+opensearch_dataplane = false
+opensearch_dashboards = false
+lambda_executor = \"local\"
+lambda_strict = false
+elasticache_cluster_mode_real = false
+ministack_rds_public_endpoint = false
 init_buckets = []
 init_tables = []
 
@@ -33,7 +45,24 @@ init_tables = []
 # [services.redis]
 # enabled = true
 # image = \"redis:7\"
+# engine = \"redis\"
+# engine_version = \"7.0.12\"
+# node_type = \"cache.t3.micro\"
 # port = 6379
+# instance_identifier = \"ether-ether-redis\"
+# auth_token = \"ether-local\"
+# transit_encryption_enabled = false
+# cluster_mode = false
+# num_node_groups = 3
+# replicas_per_node_group = 0
+#
+# [services.memcached]
+# enabled = true
+# engine_version = \"1.6.17\"
+# node_type = \"cache.t3.micro\"
+# port = 11211
+# num_cache_nodes = 1
+# instance_identifier = \"ether-ether-memcached\"
 #
 # Forward-compatible event sink configuration (Phase 4).
 # [sink]

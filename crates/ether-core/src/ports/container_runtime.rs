@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::domain::{
-    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo, NetworkId,
-    PruneReport, RuntimeCapabilities, RuntimeHealthReport,
+    ContainerInstance, ContainerSpec, ContainerStatus, EtherError, ImageInfo,
+    NestedContainerSupport, NetworkId, NetworkStatus, PruneReport, RuntimeCapabilities,
+    RuntimeHealthReport, VolumeStatus,
 };
 
 #[async_trait::async_trait]
@@ -11,7 +12,22 @@ pub trait ContainerRuntime: Send + Sync {
 
     async fn probe_health(&self) -> Result<RuntimeHealthReport, EtherError>;
 
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        Ok(NestedContainerSupport::unsupported(
+            "runtime does not support nested containers; starting MiniStack without a mounted runtime socket",
+        ))
+    }
+
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError>;
+
+    async fn prepare_database_image(
+        &self,
+        _engine: &str,
+        _engine_version: &str,
+        _extensions: &[String],
+    ) -> Result<(), EtherError> {
+        Ok(())
+    }
 
     async fn ensure_network(
         &self,
@@ -38,4 +54,16 @@ pub trait ContainerRuntime: Send + Sync {
         &self,
         label_filter: &str,
     ) -> Result<Vec<NetworkId>, EtherError>;
+
+    async fn list_networks(&self) -> Result<Vec<NetworkStatus>, EtherError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeStatus>, EtherError> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_volume(&self, _name: &str) -> Result<(), EtherError> {
+        Ok(())
+    }
 }

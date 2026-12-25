@@ -60,6 +60,22 @@ impl PortBinding {
 pub struct PruneReport {
     pub removed: Vec<SandboxId>,
     pub removed_networks: Vec<NetworkId>,
+    pub removed_rds_instances: Vec<String>,
+    pub removed_cache_instances: Vec<String>,
+    pub removed_secrets: Vec<String>,
+    pub removed_queues: Vec<String>,
+    pub removed_topics: Vec<String>,
+    pub removed_subscriptions: Vec<String>,
+    pub removed_event_buses: Vec<String>,
+    pub removed_event_rules: Vec<String>,
+    pub removed_event_targets: Vec<String>,
+    pub removed_ecs_clusters: Vec<String>,
+    pub removed_ecs_services: Vec<String>,
+    pub removed_ecs_tasks: Vec<String>,
+    pub removed_ecs_task_definitions: Vec<String>,
+    pub removed_opensearch_domains: Vec<String>,
+    pub removed_api_gateway_apis: Vec<String>,
+    pub removed_lambda_functions: Vec<String>,
 }
 
 impl PruneReport {
@@ -67,6 +83,22 @@ impl PruneReport {
         Self {
             removed,
             removed_networks: Vec::new(),
+            removed_rds_instances: Vec::new(),
+            removed_cache_instances: Vec::new(),
+            removed_secrets: Vec::new(),
+            removed_queues: Vec::new(),
+            removed_topics: Vec::new(),
+            removed_subscriptions: Vec::new(),
+            removed_event_buses: Vec::new(),
+            removed_event_rules: Vec::new(),
+            removed_event_targets: Vec::new(),
+            removed_ecs_clusters: Vec::new(),
+            removed_ecs_services: Vec::new(),
+            removed_ecs_tasks: Vec::new(),
+            removed_ecs_task_definitions: Vec::new(),
+            removed_opensearch_domains: Vec::new(),
+            removed_api_gateway_apis: Vec::new(),
+            removed_lambda_functions: Vec::new(),
         }
     }
 
@@ -74,7 +106,86 @@ impl PruneReport {
         Self {
             removed,
             removed_networks,
+            removed_rds_instances: Vec::new(),
+            removed_cache_instances: Vec::new(),
+            removed_secrets: Vec::new(),
+            removed_queues: Vec::new(),
+            removed_topics: Vec::new(),
+            removed_subscriptions: Vec::new(),
+            removed_event_buses: Vec::new(),
+            removed_event_rules: Vec::new(),
+            removed_event_targets: Vec::new(),
+            removed_ecs_clusters: Vec::new(),
+            removed_ecs_services: Vec::new(),
+            removed_ecs_tasks: Vec::new(),
+            removed_ecs_task_definitions: Vec::new(),
+            removed_opensearch_domains: Vec::new(),
+            removed_api_gateway_apis: Vec::new(),
+            removed_lambda_functions: Vec::new(),
         }
+    }
+
+    pub fn with_removed_rds_instances(mut self, removed_rds_instances: Vec<String>) -> Self {
+        self.removed_rds_instances = removed_rds_instances;
+        self
+    }
+
+    pub fn with_removed_cache_instances(mut self, removed_cache_instances: Vec<String>) -> Self {
+        self.removed_cache_instances = removed_cache_instances;
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_removed_resources(
+        mut self,
+        removed_secrets: Vec<String>,
+        removed_queues: Vec<String>,
+        removed_topics: Vec<String>,
+        removed_subscriptions: Vec<String>,
+        removed_event_buses: Vec<String>,
+        removed_event_rules: Vec<String>,
+        removed_event_targets: Vec<String>,
+    ) -> Self {
+        self.removed_secrets = removed_secrets;
+        self.removed_queues = removed_queues;
+        self.removed_topics = removed_topics;
+        self.removed_subscriptions = removed_subscriptions;
+        self.removed_event_buses = removed_event_buses;
+        self.removed_event_rules = removed_event_rules;
+        self.removed_event_targets = removed_event_targets;
+        self
+    }
+
+    pub fn with_removed_ecs(
+        mut self,
+        removed_ecs_clusters: Vec<String>,
+        removed_ecs_services: Vec<String>,
+        removed_ecs_tasks: Vec<String>,
+        removed_ecs_task_definitions: Vec<String>,
+    ) -> Self {
+        self.removed_ecs_clusters = removed_ecs_clusters;
+        self.removed_ecs_services = removed_ecs_services;
+        self.removed_ecs_tasks = removed_ecs_tasks;
+        self.removed_ecs_task_definitions = removed_ecs_task_definitions;
+        self
+    }
+
+    pub fn with_removed_opensearch_domains(
+        mut self,
+        removed_opensearch_domains: Vec<String>,
+    ) -> Self {
+        self.removed_opensearch_domains = removed_opensearch_domains;
+        self
+    }
+
+    pub fn with_removed_api_gateway_apis(mut self, removed_api_gateway_apis: Vec<String>) -> Self {
+        self.removed_api_gateway_apis = removed_api_gateway_apis;
+        self
+    }
+
+    pub fn with_removed_lambda_functions(mut self, removed_lambda_functions: Vec<String>) -> Self {
+        self.removed_lambda_functions = removed_lambda_functions;
+        self
     }
 }
 
@@ -180,6 +291,7 @@ pub struct VolumeMount {
     pub source: String,
     pub target: String,
     pub readonly: bool,
+    pub options: Vec<String>,
 }
 
 impl VolumeMount {
@@ -188,6 +300,54 @@ impl VolumeMount {
             source: source.into(),
             target: target.into(),
             readonly,
+            options: Vec::new(),
+        }
+    }
+
+    pub fn with_option(mut self, option: impl Into<String>) -> Self {
+        self.options.push(option.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSocketMount {
+    pub host_path: String,
+    pub container_path: String,
+    pub relabel_private: bool,
+}
+
+impl RuntimeSocketMount {
+    pub fn new(
+        host_path: impl Into<String>,
+        container_path: impl Into<String>,
+        relabel_private: bool,
+    ) -> Result<Self, EtherError> {
+        let host_path = host_path.into().trim().to_string();
+        let container_path = container_path.into().trim().to_string();
+        if host_path.is_empty() || container_path.is_empty() {
+            return Err(EtherError::Runtime(
+                "runtime socket mount requires non-empty host and container paths".to_string(),
+            ));
+        }
+        Ok(Self {
+            host_path,
+            container_path,
+            relabel_private,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedContainerSupport {
+    Supported(RuntimeSocketMount),
+    Unsupported { warning: String },
+}
+
+impl NestedContainerSupport {
+    pub fn unsupported(warning: impl Into<String>) -> Self {
+        Self::Unsupported {
+            warning: warning.into(),
         }
     }
 }
@@ -264,6 +424,56 @@ impl ContainerInstance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkStatus {
+    pub id: String,
+    pub name: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl NetworkStatus {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.labels.get(key).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeStatus {
+    pub name: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl VolumeStatus {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.labels.get(key).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerStatus {
     pub id: String,
     pub name: String,
@@ -272,6 +482,7 @@ pub struct ContainerStatus {
     pub exit_code: Option<i32>,
     pub started_at: Option<String>,
     pub ports: Vec<PortBinding>,
+    pub labels: BTreeMap<String, String>,
 }
 
 impl ContainerStatus {
@@ -290,12 +501,18 @@ impl ContainerStatus {
             exit_code,
             started_at: None,
             ports: Vec::new(),
+            labels: BTreeMap::new(),
         }
     }
 
     pub fn with_details(mut self, started_at: Option<String>, ports: Vec<PortBinding>) -> Self {
         self.started_at = started_at;
         self.ports = ports;
+        self
+    }
+
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
         self
     }
 }

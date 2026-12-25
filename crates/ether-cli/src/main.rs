@@ -9,10 +9,13 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    build_edition, detect_container_runtime, DownUseCase, EtherCliError, EtherError,
+    api_gateway_id, build_edition, detect_container_runtime, manifest_secret_values,
+    memcached_instance_identifier, ministack_endpoint_url, opensearch_domain_name,
+    rds_instance_identifier, redis_instance_identifier, DownUseCase, EtherCliError, EtherError,
     FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
     JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
     SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
+    DEFAULT_MINISTACK_PORT,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -137,6 +140,7 @@ async fn main() -> ExitCode {
                     };
                     let data = output::UpData::build(
                         &record,
+                        &manifest,
                         &bindings,
                         cli.worktree.as_deref(),
                         edition,
@@ -185,10 +189,83 @@ async fn main() -> ExitCode {
                     return emit_error(&cli, command, None, &error);
                 }
             };
+            let database_identifier = match manifest.services().postgres() {
+                Some(postgres) if postgres.enabled() => {
+                    match rds_instance_identifier(&id, postgres.instance_identifier()) {
+                        Ok(identifier) => Some(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let mut cache_identifiers = Vec::new();
+            if let Some(redis) = manifest.services().redis() {
+                if redis.enabled() {
+                    match redis_instance_identifier(&id, redis.instance_identifier()) {
+                        Ok(identifier) => cache_identifiers.push(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+            }
+            if let Some(memcached) = manifest.services().memcached() {
+                if memcached.enabled() {
+                    match memcached_instance_identifier(&id, memcached.instance_identifier()) {
+                        Ok(identifier) => cache_identifiers.push(identifier),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+            }
+            let opensearch_domain = match manifest.services().opensearch() {
+                Some(opensearch) if opensearch.enabled() => {
+                    match opensearch_domain_name(&id, opensearch.domain_name()) {
+                        Ok(domain_name) => Some(domain_name),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let api_gateway_api = manifest
+                .services()
+                .api_gateway()
+                .filter(|api_gateway| api_gateway.enabled())
+                .map(|_| api_gateway_id(&id));
+            let lambda_functions = manifest
+                .services()
+                .lambda()
+                .filter(|lambda| lambda.enabled())
+                .map(|lambda| {
+                    lambda
+                        .functions()
+                        .iter()
+                        .map(|function| function.name().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
+            let cloud = HttpMinistackClient::new();
+            let secrets = manifest_secret_values(&manifest);
             let result = DownUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(database_identifier)
+                .with_cache_instances(cache_identifiers)
+                .with_opensearch_domain(opensearch_domain)
+                .with_api_gateway_api(api_gateway_api)
+                .with_lambda_functions(lambda_functions)
+                .with_secrets(secrets)
                 .execute(&id)
                 .await;
             match result {
@@ -291,11 +368,86 @@ async fn main() -> ExitCode {
                     return emit_error(&cli, command, None, &error);
                 }
             };
+            let cloud = HttpMinistackClient::new();
+            let mut db_instances = Vec::new();
+            let mut cache_instances = Vec::new();
+            let mut opensearch_domains = Vec::new();
+            let mut api_gateway_apis = Vec::new();
+            let mut lambda_functions = Vec::new();
+            let mut secrets = Vec::new();
+            let endpoint_url = match FileManifestLoader::load_from_workspace(&cwd) {
+                Ok(manifest) => {
+                    secrets = manifest_secret_values(&manifest);
+                    if let Some(postgres) = manifest.services().postgres() {
+                        if postgres.enabled() {
+                            if let Ok(id) = SandboxId::new(manifest.sandbox().name()) {
+                                if let Ok(identifier) =
+                                    rds_instance_identifier(&id, postgres.instance_identifier())
+                                {
+                                    db_instances.push(identifier);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(id) = SandboxId::new(manifest.sandbox().name()) {
+                        if let Some(redis) = manifest.services().redis() {
+                            if redis.enabled() {
+                                if let Ok(identifier) =
+                                    redis_instance_identifier(&id, redis.instance_identifier())
+                                {
+                                    cache_instances.push(identifier);
+                                }
+                            }
+                        }
+                        if let Some(memcached) = manifest.services().memcached() {
+                            if memcached.enabled() {
+                                if let Ok(identifier) = memcached_instance_identifier(
+                                    &id,
+                                    memcached.instance_identifier(),
+                                ) {
+                                    cache_instances.push(identifier);
+                                }
+                            }
+                        }
+                        if let Some(opensearch) = manifest.services().opensearch() {
+                            if opensearch.enabled() {
+                                if let Ok(domain_name) =
+                                    opensearch_domain_name(&id, opensearch.domain_name())
+                                {
+                                    opensearch_domains.push(domain_name);
+                                }
+                            }
+                        }
+                        if let Some(api_gateway) = manifest.services().api_gateway() {
+                            if api_gateway.enabled() {
+                                api_gateway_apis.push(api_gateway_id(&id));
+                            }
+                        }
+                        if let Some(lambda) = manifest.services().lambda() {
+                            if lambda.enabled() {
+                                for function in lambda.functions() {
+                                    lambda_functions.push(function.name().to_string());
+                                }
+                            }
+                        }
+                    }
+                    ministack_endpoint_url(manifest.ministack().port())
+                }
+                Err(_) => ministack_endpoint_url(DEFAULT_MINISTACK_PORT),
+            };
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
             let result =
                 PruneUseCase::new(runtime.as_deref(), &mut repository, &mut events, &clock)
+                    .with_cloud(&cloud)
+                    .with_endpoint_url(endpoint_url)
+                    .with_db_instances(db_instances)
+                    .with_cache_instances(cache_instances)
+                    .with_opensearch_domains(opensearch_domains)
+                    .with_api_gateway_apis(api_gateway_apis)
+                    .with_lambda_functions(lambda_functions)
+                    .with_secrets(secrets)
                     .execute(scope)
                     .await;
             match result {

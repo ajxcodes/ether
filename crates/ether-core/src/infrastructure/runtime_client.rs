@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::domain::{
     sandbox_id_from_container_name, ContainerInstance, ContainerSpec, ContainerStatus, EtherError,
-    ImageInfo, NetworkId, PortBinding, PruneReport, RuntimeCapabilities, RuntimeHealthReport,
-    RuntimeStatus,
+    ImageInfo, NestedContainerSupport, NetworkId, NetworkStatus, PortBinding, PruneReport,
+    RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, VolumeStatus,
+    MINISTACK_SOCKET_TARGET,
 };
 use crate::infrastructure::json::{bool_field, string_field};
 use crate::infrastructure::remediation::append_remediation_hints;
@@ -117,6 +119,24 @@ fn port_conflict_error(port: u16) -> EtherError {
     ))
 }
 
+fn socket_mount_permission_error(spec: &ContainerSpec, body: &[u8]) -> Option<EtherError> {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if !text.contains("permission denied") && !text.contains("operation not permitted") {
+        return None;
+    }
+    let has_socket_mount = spec
+        .mounts
+        .iter()
+        .any(|mount| mount.target == MINISTACK_SOCKET_TARGET);
+    if !has_socket_mount {
+        return None;
+    }
+    let detail = String::from_utf8_lossy(body).trim().to_string();
+    Some(EtherError::SocketPermissionDenied(format!(
+        "nested container socket mount failed: {detail}; grant container runtime socket access or set [cloud.ministack].nested_containers = false"
+    )))
+}
+
 fn parse_health_fields(value: &Value) -> Option<(Option<String>, Option<bool>)> {
     let version = string_field(value, &["Version", "ServerVersion"]).map(str::to_string);
     let rootless = bool_field(value, &["Rootless", "rootless"]);
@@ -201,7 +221,27 @@ fn parse_container_status(
             }
         }
     }
-    Ok(ContainerStatus::new(id, name, running, state, exit_code).with_details(started_at, ports))
+    let labels = parse_labels(value);
+    Ok(ContainerStatus::new(id, name, running, state, exit_code)
+        .with_details(started_at, ports)
+        .with_labels(labels))
+}
+
+fn parse_labels(value: &Value) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let object = value
+        .get("Config")
+        .and_then(|config| config.get("Labels"))
+        .and_then(Value::as_object)
+        .or_else(|| value.get("Labels").and_then(Value::as_object));
+    if let Some(object) = object {
+        for (key, value) in object {
+            if let Some(text) = value.as_str() {
+                labels.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    labels
 }
 
 pub struct SocketContainerRuntime {
@@ -417,6 +457,73 @@ impl ContainerRuntime for SocketContainerRuntime {
         }
     }
 
+    fn nested_container_support(&self) -> Result<NestedContainerSupport, EtherError> {
+        match &self.runtime.endpoint {
+            Endpoint::UnixSocket(path) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    use std::os::unix::net::UnixStream;
+
+                    let display = path.display();
+                    let metadata = match std::fs::symlink_metadata(path) {
+                        Ok(metadata) => metadata,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            return Err(EtherError::SocketPermissionDenied(format!(
+                                "nested containers cannot inspect container runtime socket {display}: {error}; grant socket access or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(EtherError::Runtime(format!(
+                                "nested containers require a usable container runtime socket at {display}: {error}; start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                    };
+                    if !metadata.file_type().is_socket() {
+                        return Err(EtherError::Runtime(format!(
+                            "nested containers require a Unix socket at {display} (not a socket); start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                        )));
+                    }
+                    if let Err(error) = UnixStream::connect(path) {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            return Err(EtherError::SocketPermissionDenied(format!(
+                                "nested containers cannot access container runtime socket {display}: {error}; grant socket access or set [cloud.ministack].nested_containers = false"
+                            )));
+                        }
+                        return Err(EtherError::Runtime(format!(
+                            "nested containers could not connect to container runtime socket {display}: {error}; start Docker/Podman or set [cloud.ministack].nested_containers = false"
+                        )));
+                    }
+                    let host_path = path.to_string_lossy().into_owned();
+                    let relabel_private = matches!(
+                        self.runtime.provider,
+                        RuntimeProvider::PodmanRootless | RuntimeProvider::DockerRootless
+                    );
+                    Ok(NestedContainerSupport::Supported(RuntimeSocketMount::new(
+                        host_path,
+                        MINISTACK_SOCKET_TARGET,
+                        relabel_private,
+                    )?))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Ok(NestedContainerSupport::unsupported(
+                        "nested containers require a Unix socket runtime; starting MiniStack without a mounted runtime socket",
+                    ))
+                }
+            }
+            Endpoint::NamedPipe(_) | Endpoint::WslBridge { .. } | Endpoint::WslcNative { .. } => {
+                Ok(NestedContainerSupport::unsupported(format!(
+                    "nested containers are not supported with {:?} (Windows named pipe/named-pipe WSL bridge); starting MiniStack without a mounted runtime socket",
+                    self.runtime.provider
+                )))
+            }
+        }
+    }
+
     async fn ensure_image(&self, image: &str) -> Result<ImageInfo, EtherError> {
         let uri = format!(
             "http://localhost/images/create?fromImage={}",
@@ -432,6 +539,46 @@ impl ContainerRuntime for SocketContainerRuntime {
             }
             Err(error @ EtherError::SocketPermissionDenied(_)) => Err(error),
             _ => self.ensure_image_fallback(image),
+        }
+    }
+
+    async fn prepare_database_image(
+        &self,
+        engine: &str,
+        engine_version: &str,
+        extensions: &[String],
+    ) -> Result<(), EtherError> {
+        if !extensions.iter().any(|extension| extension == "vector") {
+            return Ok(());
+        }
+        if !matches!(engine, "postgres" | "aurora-postgresql") {
+            return Ok(());
+        }
+        let major = engine_version
+            .split('.')
+            .next()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("16");
+        let source_image = format!("pgvector/pgvector:pg{major}");
+        <Self as ContainerRuntime>::ensure_image(self, &source_image).await?;
+        let target_tag = format!("{major}-alpine");
+        let uri = format!(
+            "http://localhost/images/{}/tag?repo={}&tag={}",
+            percent_encode(&source_image),
+            percent_encode("postgres"),
+            percent_encode(&target_tag)
+        );
+        let response = self
+            .transport
+            .exchange(http_request("POST", &uri, Vec::new()))
+            .map_err(|error| transport_error("image tag request failed", error))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime(format!(
+                "failed to prepare pgvector postgres image tag: HTTP {}",
+                response.status().as_u16()
+            )))
         }
     }
 
@@ -488,18 +635,30 @@ impl ContainerRuntime for SocketContainerRuntime {
             .iter()
             .map(|(key, value)| Value::String(format!("{key}={value}")))
             .collect();
-        let mounts: Vec<Value> = spec
-            .mounts
-            .iter()
-            .map(|mount| {
-                serde_json::json!({
+        let mut mounts: Vec<Value> = Vec::new();
+        let mut binds: Vec<Value> = Vec::new();
+        for mount in &spec.mounts {
+            if mount.options.is_empty() {
+                mounts.push(serde_json::json!({
                     "Type": "bind",
                     "Source": mount.source,
                     "Target": mount.target,
                     "ReadOnly": mount.readonly,
-                })
-            })
-            .collect();
+                }));
+            } else {
+                let mut mode = Vec::new();
+                if mount.readonly {
+                    mode.push("ro".to_string());
+                }
+                mode.extend(mount.options.iter().cloned());
+                let bind = if mode.is_empty() {
+                    format!("{}:{}", mount.source, mount.target)
+                } else {
+                    format!("{}:{}:{}", mount.source, mount.target, mode.join(","))
+                };
+                binds.push(Value::String(bind));
+            }
+        }
         let mut exposed_ports = serde_json::Map::new();
         let mut port_bindings = serde_json::Map::new();
         for binding in &spec.ports {
@@ -515,6 +674,9 @@ impl ContainerRuntime for SocketContainerRuntime {
         }
         let mut host_config = serde_json::Map::new();
         host_config.insert("Mounts".to_string(), Value::Array(mounts));
+        if !binds.is_empty() {
+            host_config.insert("Binds".to_string(), Value::Array(binds));
+        }
         if !port_bindings.is_empty() {
             host_config.insert("PortBindings".to_string(), Value::Object(port_bindings));
         }
@@ -562,8 +724,48 @@ impl ContainerRuntime for SocketContainerRuntime {
             .exchange(http_request("POST", &create_uri, body))
             .map_err(|error| transport_error("container create request failed", error))?;
         if !create_response.status().is_success() {
+            if let Some(error) = socket_mount_permission_error(spec, create_response.body()) {
+                return Err(error);
+            }
             if port_conflict_response(create_response.body()) {
                 return Err(port_conflict_error(port));
+            }
+            let body_text = String::from_utf8_lossy(create_response.body()).to_lowercase();
+            let container_exists = create_response.status().as_u16() == 409
+                || body_text.contains("already exists")
+                || body_text.contains("already in use")
+                || body_text.contains("conflict");
+            if container_exists {
+                if let Some(existing) = self.inspect_container(&spec.name).await? {
+                    if !existing.running {
+                        let start_uri = format!(
+                            "http://localhost/containers/{}/start",
+                            percent_encode(&existing.id)
+                        );
+                        let start_response = self
+                            .transport
+                            .exchange(http_request("POST", &start_uri, Vec::new()))
+                            .map_err(|error| {
+                                transport_error("container start request failed", error)
+                            })?;
+                        if !start_response.status().is_success() {
+                            if let Some(error) =
+                                socket_mount_permission_error(spec, start_response.body())
+                            {
+                                return Err(error);
+                            }
+                            if port_conflict_response(start_response.body()) {
+                                return Err(port_conflict_error(port));
+                            }
+                            return Err(EtherError::Runtime("container start failed".to_string()));
+                        }
+                    }
+                    return Ok(ContainerInstance::new(
+                        existing.id,
+                        spec.name.clone(),
+                        spec.image.clone(),
+                    ));
+                }
             }
             return Err(EtherError::Runtime("container create failed".to_string()));
         }
@@ -579,6 +781,9 @@ impl ContainerRuntime for SocketContainerRuntime {
             .exchange(http_request("POST", &start_uri, Vec::new()))
             .map_err(|error| transport_error("container start request failed", error))?;
         if !start_response.status().is_success() {
+            if let Some(error) = socket_mount_permission_error(spec, start_response.body()) {
+                return Err(error);
+            }
             if port_conflict_response(start_response.body()) {
                 return Err(port_conflict_error(port));
             }
@@ -651,7 +856,9 @@ impl ContainerRuntime for SocketContainerRuntime {
                 .to_string();
             let running = state.eq_ignore_ascii_case("running")
                 || state.to_ascii_lowercase().starts_with("up");
-            containers.push(ContainerStatus::new(id, name, running, state, None));
+            let labels = parse_labels(item);
+            containers
+                .push(ContainerStatus::new(id, name, running, state, None).with_labels(labels));
         }
         Ok(containers)
     }
@@ -668,7 +875,7 @@ impl ContainerRuntime for SocketContainerRuntime {
             return Err(EtherError::Runtime("stop container failed".to_string()));
         }
 
-        let delete_uri = format!("http://localhost/containers/{encoded}");
+        let delete_uri = format!("http://localhost/containers/{encoded}?v=1");
         let delete_response = self
             .transport
             .exchange(http_request("DELETE", &delete_uri, Vec::new()))
@@ -750,6 +957,82 @@ impl ContainerRuntime for SocketContainerRuntime {
             removed.push(NetworkId::new(name)?);
         }
         Ok(removed)
+    }
+
+    async fn list_networks(&self) -> Result<Vec<NetworkStatus>, EtherError> {
+        let response = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/networks", Vec::new()))
+            .map_err(|error| transport_error("list networks request failed", error))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list networks failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list networks response".to_string()))?;
+        let items = value.as_array().ok_or_else(|| {
+            EtherError::Runtime("list networks response is not an array".to_string())
+        })?;
+        let mut networks = Vec::with_capacity(items.len());
+        for item in items {
+            let id = string_field(item, &["Id", "id"])
+                .unwrap_or_default()
+                .to_string();
+            let name = string_field(item, &["Name", "name"])
+                .ok_or_else(|| EtherError::Runtime("network entry missing Name".to_string()))?
+                .to_string();
+            let labels = parse_labels(item);
+            networks.push(NetworkStatus::new(id, name).with_labels(labels));
+        }
+        Ok(networks)
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeStatus>, EtherError> {
+        let response = self
+            .transport
+            .exchange(http_request("GET", "http://localhost/volumes", Vec::new()))
+            .map_err(|error| transport_error("list volumes request failed", error))?;
+        if !response.status().is_success() {
+            return Err(EtherError::Runtime("list volumes failed".to_string()));
+        }
+        let value: Value = serde_json::from_slice(response.body())
+            .map_err(|_| EtherError::Runtime("invalid list volumes response".to_string()))?;
+        let items = match &value {
+            Value::Array(items) => items,
+            Value::Object(map) => {
+                map.get("Volumes")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        EtherError::Runtime("list volumes response missing Volumes".to_string())
+                    })?
+            }
+            _ => {
+                return Err(EtherError::Runtime(
+                    "list volumes response is not an array".to_string(),
+                ))
+            }
+        };
+        let mut volumes = Vec::with_capacity(items.len());
+        for item in items {
+            let name = string_field(item, &["Name", "name"])
+                .ok_or_else(|| EtherError::Runtime("volume entry missing Name".to_string()))?
+                .to_string();
+            let labels = parse_labels(item);
+            volumes.push(VolumeStatus::new(name).with_labels(labels));
+        }
+        Ok(volumes)
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), EtherError> {
+        let uri = format!("http://localhost/volumes/{}", percent_encode(name));
+        let response = self
+            .transport
+            .exchange(http_request("DELETE", &uri, Vec::new()))
+            .map_err(|error| transport_error("remove volume request failed", error))?;
+        if response.status().is_success() || response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(EtherError::Runtime("remove volume failed".to_string()))
+        }
     }
 }
 
@@ -1251,7 +1534,7 @@ mod tests {
         );
         assert_eq!(
             (recorded[7].method.as_str(), recorded[7].path.as_str()),
-            ("DELETE", "/containers/ctr-123")
+            ("DELETE", "/containers/ctr-123?v=1")
         );
     }
 
@@ -1310,7 +1593,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("POST", "/containers/ether-sandbox-sbx-1-ministack/stop"),
-                ("DELETE", "/containers/ether-sandbox-sbx-1-ministack"),
+                ("DELETE", "/containers/ether-sandbox-sbx-1-ministack?v=1"),
             ]
         );
     }
@@ -1350,13 +1633,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("POST", "/containers/ether-sandbox-sbx-down-ministack/stop"),
-                ("DELETE", "/containers/ether-sandbox-sbx-down-ministack"),
+                ("DELETE", "/containers/ether-sandbox-sbx-down-ministack?v=1"),
                 ("DELETE", "/networks/ether-net-sbx-down"),
                 (
                     "POST",
                     "/containers/ether-sandbox-sbx-cleanup-ministack/stop"
                 ),
-                ("DELETE", "/containers/ether-sandbox-sbx-cleanup-ministack"),
+                (
+                    "DELETE",
+                    "/containers/ether-sandbox-sbx-cleanup-ministack?v=1"
+                ),
                 ("DELETE", "/networks/ether-net-sbx-cleanup"),
             ]
         );
@@ -1400,7 +1686,7 @@ mod tests {
                 ("POST", "/networks/create"),
                 ("GET", "/networks/ether-net"),
                 ("POST", "/containers/ctr-gone/stop"),
-                ("DELETE", "/containers/ctr-gone"),
+                ("DELETE", "/containers/ctr-gone?v=1"),
             ]
         );
     }
@@ -1648,6 +1934,259 @@ mod tests {
         assert!(runner.calls().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nested_container_support_maps_unix_sockets_and_unsupported_endpoints() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("docker.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("bind unix listener");
+        let socket_string = socket_path.to_string_lossy().into_owned();
+
+        let docker = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(socket_path.clone()),
+                Some(&socket_string),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match docker.nested_container_support().expect("docker support") {
+            NestedContainerSupport::Supported(mount) => {
+                assert_eq!(mount.host_path, socket_string);
+                assert_eq!(mount.container_path, "/var/run/docker.sock");
+                assert!(!mount.relabel_private);
+            }
+            other => panic!("expected supported mount, got {other:?}"),
+        }
+
+        let podman = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::PodmanRootless,
+                Endpoint::UnixSocket(socket_path.clone()),
+                Some(&socket_string),
+                true,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match podman.nested_container_support().expect("podman support") {
+            NestedContainerSupport::Supported(mount) => {
+                assert_eq!(mount.host_path, socket_string);
+                assert_eq!(mount.container_path, "/var/run/docker.sock");
+                assert!(mount.relabel_private);
+            }
+            other => panic!("expected supported mount, got {other:?}"),
+        }
+
+        let named_pipe = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::WindowsNamedPipeDocker,
+                Endpoint::NamedPipe("//./pipe/docker_engine".to_string()),
+                None,
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        match named_pipe
+            .nested_container_support()
+            .expect("named pipe support")
+        {
+            NestedContainerSupport::Unsupported { warning } => {
+                assert!(
+                    warning.contains("nested containers are not supported"),
+                    "{warning}"
+                );
+                assert!(warning.contains("named pipe"), "{warning}");
+            }
+            other => panic!("expected unsupported warning, got {other:?}"),
+        }
+
+        let missing_path = dir.path().join("missing.sock");
+        let missing = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(missing_path),
+                None,
+                false,
+                Vec::new(),
+            ),
+            Arc::new(MockTransport::new(Vec::new())),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let error = missing
+            .nested_container_support()
+            .expect_err("missing socket must fail");
+        assert!(matches!(error, EtherError::Runtime(_)), "{error:?}");
+        assert!(error.to_string().contains("nested containers"), "{error}");
+
+        let denied_path = dir.path().join("denied.sock");
+        let _denied_listener = UnixListener::bind(&denied_path).expect("bind denied listener");
+        std::fs::set_permissions(&denied_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod denied socket");
+        if UnixStream::connect(&denied_path).is_err() {
+            let denied = SocketContainerRuntime::new(
+                detected(
+                    RuntimeProvider::DockerSystem,
+                    Endpoint::UnixSocket(denied_path),
+                    None,
+                    false,
+                    Vec::new(),
+                ),
+                Arc::new(MockTransport::new(Vec::new())),
+                Arc::new(RecordingCommandRunner::new()),
+            );
+            let error = denied
+                .nested_container_support()
+                .expect_err("permission denied socket must fail");
+            assert!(
+                matches!(error, EtherError::SocketPermissionDenied(_)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_runtime_serializes_socket_mounts_for_docker_and_rootless_podman() {
+        let docker_transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-docker"}))),
+            Ok(response(204, b"")),
+        ]);
+        let docker_requests = docker_transport.requests_handle();
+        let docker = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(docker_transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let docker_spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/var/run/docker.sock",
+                "/var/run/docker.sock",
+                false,
+            )],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("docker spec");
+        block_on(docker.start_container(&docker_spec)).expect("docker start");
+
+        let podman_transport = MockTransport::new(vec![
+            Ok(json_response(200, serde_json::json!({"Id": "ctr-podman"}))),
+            Ok(response(204, b"")),
+        ]);
+        let podman_requests = podman_transport.requests_handle();
+        let podman = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(podman_transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let podman_spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/run/user/1000/podman/podman.sock",
+                "/var/run/docker.sock",
+                false,
+            )
+            .with_option("z")],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("podman spec");
+        block_on(podman.start_container(&podman_spec)).expect("podman start");
+
+        let docker_recorded = docker_requests.lock().expect("docker requests").clone();
+        let docker_body: Value =
+            serde_json::from_slice(&docker_recorded[0].body).expect("docker create json");
+        assert_eq!(
+            docker_body["HostConfig"]["Mounts"][0],
+            serde_json::json!({
+                "Type": "bind",
+                "Source": "/var/run/docker.sock",
+                "Target": "/var/run/docker.sock",
+                "ReadOnly": false,
+            })
+        );
+        assert!(
+            docker_body["HostConfig"].get("Binds").is_none(),
+            "{docker_body}"
+        );
+
+        let podman_recorded = podman_requests.lock().expect("podman requests").clone();
+        let podman_body: Value =
+            serde_json::from_slice(&podman_recorded[0].body).expect("podman create json");
+        assert_eq!(
+            podman_body["HostConfig"]["Binds"],
+            serde_json::json!(["/run/user/1000/podman/podman.sock:/var/run/docker.sock:z"])
+        );
+        assert_eq!(podman_body["HostConfig"]["Mounts"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn container_create_socket_permission_denied_maps_to_socket_permission_denied() {
+        let transport = MockTransport::new(vec![Ok(json_response(
+            500,
+            serde_json::json!({"message": "permission denied while mounting container socket"}),
+        ))]);
+        let runtime = SocketContainerRuntime::new(
+            detected(
+                RuntimeProvider::DockerSystem,
+                Endpoint::UnixSocket(PathBuf::from("/var/run/docker.sock")),
+                Some("/var/run/docker.sock"),
+                false,
+                Vec::new(),
+            ),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![VolumeMount::new(
+                "/var/run/docker.sock",
+                "/var/run/docker.sock",
+                false,
+            )],
+            Some("ether-net-sbx-1".to_string()),
+        )
+        .expect("spec");
+
+        let error = block_on(runtime.start_container(&spec)).expect_err("permission denied");
+        assert!(
+            matches!(error, EtherError::SocketPermissionDenied(_)),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("nested container socket mount failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("[cloud.ministack].nested_containers"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn ensure_image_propagates_socket_permission_denied() {
         let transport = MockTransport::new(vec![Err(EtherError::SocketPermissionDenied(
@@ -1667,5 +2206,204 @@ mod tests {
             "{error:?}"
         );
         assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn start_container_reuses_existing_running_or_stopped_container_by_name() {
+        let spec = ContainerSpec::new(
+            "ether-sandbox-sbx-1-ministack",
+            "ministackorg/ministack:latest",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("spec")
+        .with_port_binding(PortBinding::new(4566, 4566));
+        let conflict = || {
+            Ok(json_response(
+                409,
+                serde_json::json!({
+                    "message": "Conflict. The container name \"/ether-sandbox-sbx-1-ministack\" is already in use by container \"ctr-existing\"."
+                }),
+            ))
+        };
+        let existing_status = |running: bool| {
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Id": "ctr-existing",
+                    "Name": "/ether-sandbox-sbx-1-ministack",
+                    "State": {"Running": running, "Status": "running", "ExitCode": 0},
+                }),
+            ))
+        };
+
+        let transport = MockTransport::new(vec![conflict(), existing_status(true)]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let instance = block_on(runtime.start_container(&spec)).expect("reuse running");
+        assert_eq!(instance.id, "ctr-existing");
+        assert_eq!(instance.name, "ether-sandbox-sbx-1-ministack");
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0]
+            .path
+            .starts_with("/containers/create?name=ether-sandbox-sbx-1-ministack"));
+        assert_eq!(
+            recorded[1].path,
+            "/containers/ether-sandbox-sbx-1-ministack/json"
+        );
+
+        let transport = MockTransport::new(vec![
+            conflict(),
+            existing_status(false),
+            Ok(response(204, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let instance = block_on(runtime.start_container(&spec)).expect("start stopped");
+        assert_eq!(instance.id, "ctr-existing");
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(recorded[2].path, "/containers/ctr-existing/start");
+    }
+
+    #[test]
+    fn container_runtime_parses_container_labels_for_ecs_cleanup() {
+        let inspect = serde_json::json!({
+            "Id": "ctr-1",
+            "Name": "/ministack-ecs-abcdef12-web",
+            "State": {"Running": true, "Status": "running", "ExitCode": 0},
+            "Config": {"Labels": {"ministack": "ecs", "ministack.instance": "sbx-1:4566", "bad": 5}},
+            "NetworkSettings": {"Ports": {"4566/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4566"}]}},
+        });
+        let status = parse_container_status(&inspect, "fallback").expect("inspect");
+        assert_eq!(
+            status.labels.get("ministack").map(String::as_str),
+            Some("ecs")
+        );
+        assert_eq!(
+            status.labels.get("ministack.instance").map(String::as_str),
+            Some("sbx-1:4566")
+        );
+        assert!(!status.labels.contains_key("bad"));
+        assert_eq!(status.ports, vec![PortBinding::new(4566, 4566)]);
+        let top_level = serde_json::json!({
+            "Id": "ctr-2",
+            "Name": "/other",
+            "State": {"Running": false, "Status": "exited", "ExitCode": 7},
+            "Labels": {"a": "b"},
+        });
+        let status = parse_container_status(&top_level, "other").expect("top labels");
+        assert_eq!(status.labels.get("a").map(String::as_str), Some("b"));
+        assert_eq!(status.exit_code, Some(7));
+        let no_labels = serde_json::json!({"Id": "ctr-3", "Name": "/third"});
+        let status = parse_container_status(&no_labels, "third").expect("no labels");
+        assert!(status.labels.is_empty());
+
+        let listed = serde_json::json!([
+            {"Id": "list-1", "Names": ["/ministack-ecs-abcdef12-web"], "State": "running", "Labels": {"com.amazonaws.ecs.task-arn": "arn:1", "ignored": 1}},
+            {"Id": "list-2", "Names": ["/plain"], "State": "exited"},
+            {"Id": "list-3", "Names": ["/bad"], "State": "running", "Labels": "nope"},
+        ]);
+        let transport = MockTransport::new(vec![Ok(json_response(200, listed))]);
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let statuses = block_on(runtime.list_containers()).expect("list");
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(
+            statuses[0]
+                .labels
+                .get("com.amazonaws.ecs.task-arn")
+                .map(String::as_str),
+            Some("arn:1")
+        );
+        assert_eq!(statuses[0].labels.len(), 1);
+        assert!(statuses[1].labels.is_empty());
+        assert!(statuses[2].labels.is_empty());
+
+        let default = ContainerStatus::new("id", "name", true, "running", None);
+        assert!(default.labels.is_empty());
+        let labels = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        assert_eq!(default.clone().with_labels(labels.clone()).labels, labels);
+    }
+
+    #[test]
+    fn runtime_client_lists_and_removes_sandbox_volumes_and_networks() {
+        let transport = MockTransport::new(vec![
+            Ok(json_response(
+                200,
+                serde_json::json!([
+                    {
+                        "Id": "net-1",
+                        "Name": "ether-net-sbx-1",
+                        "Labels": {"ether.sandbox": "sbx-1"},
+                    },
+                    {"Id": "bridge", "Name": "bridge", "Labels": null},
+                ]),
+            )),
+            Ok(json_response(
+                200,
+                serde_json::json!({
+                    "Volumes": [
+                        {
+                            "Name": "ministack-elasticache-sbx-1-redis",
+                            "Labels": {"ministack.instance": "sbx-1:4566"},
+                        },
+                        {"Name": "sandbox volume", "Labels": {}},
+                    ],
+                    "Warnings": null,
+                }),
+            )),
+            Ok(response(204, b"")),
+            Ok(response(404, b"")),
+        ]);
+        let requests = transport.requests_handle();
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+
+        let networks = block_on(runtime.list_networks()).expect("list networks");
+        assert_eq!(networks.len(), 2);
+        assert_eq!(networks[0].id, "net-1");
+        assert_eq!(networks[0].name, "ether-net-sbx-1");
+        assert_eq!(networks[0].label("ether.sandbox"), Some("sbx-1"));
+        assert!(networks[1].labels.is_empty());
+
+        let volumes = block_on(runtime.list_volumes()).expect("list volumes");
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].name, "ministack-elasticache-sbx-1-redis");
+        assert_eq!(volumes[0].label("ministack.instance"), Some("sbx-1:4566"));
+        assert!(volumes[1].labels.is_empty());
+
+        block_on(runtime.remove_volume("sandbox volume")).expect("percent-encoded remove");
+        block_on(runtime.remove_volume("missing-volume")).expect("404 remove is success");
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("GET", "/networks"),
+                ("GET", "/volumes"),
+                ("DELETE", "/volumes/sandbox%20volume"),
+                ("DELETE", "/volumes/missing-volume"),
+            ]
+        );
     }
 }

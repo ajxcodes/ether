@@ -1,0 +1,118 @@
+[sandbox]
+name = "fullstack"
+startup_timeout_ms = 120000
+
+[cloud.ministack]
+port = 4566
+full_image = false
+rds_base_port = 15532
+elasticache_base_port = 16539
+opensearch_base_port = 14771
+opensearch_dashboards_base_port = 15801
+init_buckets = ["fullstack-smoke-bucket"]
+
+[services.postgres]
+enabled = true
+
+[services.redis]
+enabled = true
+
+[services.memcached]
+enabled = true
+
+[[secrets]]
+name = "fullstack/dummy"
+description = "local dummy secret"
+value = "ether-local"
+
+[[secrets]]
+name = "fullstack/custom"
+description = "custom fullstack smoke secret"
+value = "custom-fullstack-smoke-secret"
+
+[[queues]]
+name = "fullstack-dlq"
+
+[[queues]]
+name = "fullstack-jobs"
+visibility_timeout_seconds = 45
+dead_letter_queue = "fullstack-dlq"
+max_receive_count = 3
+
+[[queues]]
+name = "fullstack-fifo.fifo"
+fifo = true
+content_based_deduplication = true
+
+[[queues]]
+name = "fullstack-sns-events"
+
+[[queues]]
+name = "fullstack-event-events"
+
+[[topics]]
+name = "fullstack-topic"
+
+[[subscriptions]]
+topic = "fullstack-topic"
+queue = "fullstack-sns-events"
+raw_message_delivery = true
+
+[[event_buses]]
+name = "fullstack-bus"
+
+[[event_rules]]
+bus = "fullstack-bus"
+name = "fullstack-rule"
+event_pattern = '{"source":["ether.fullstack"]}'
+
+[[event_targets]]
+bus = "fullstack-bus"
+rule = "fullstack-rule"
+id = "fullstack-target"
+queue = "fullstack-event-events"
+
+[services.opensearch]
+enabled = true
+domain_name = "fullstack-search"
+
+[services.lambda]
+strict = true
+
+[[services.lambda.functions]]
+name = "fullstack-api"
+runtime = "python3.12"
+handler = "index.handler"
+inline_code = "import json\ndef handler(event, context):\n    path = event.get('rawPath') or event.get('path') or '/'\n    if path == '/hello' or path.endswith('/hello'):\n        return {'statusCode': 200, 'headers': {'content-type': 'application/json'}, 'body': json.dumps({'ok': True, 'service': 'ether-fullstack'}, separators=(',', ':'))}\n    return {'statusCode': 200, 'headers': {'content-type': 'text/html'}, 'body': '<!doctype html><html><body><h1>Ether Fullstack Smoke</h1></body></html>'}\n"
+env = { ETHER_FULLSTACK_MODE = "smoke" }
+
+[services.api_gateway]
+name = "ether-fullstack-api"
+stage_name = "dev"
+
+[[services.api_gateway.routes]]
+route_key = "GET /"
+lambda = "fullstack-api"
+
+[[services.api_gateway.routes]]
+route_key = "GET /hello"
+lambda = "fullstack-api"
+
+[services.ecs]
+cluster_name = "ether-fullstack"
+subnets = ["subnet-fullstack"]
+security_groups = ["sg-fullstack"]
+
+[[services.ecs.task_definitions]]
+family = "cache"
+launch = "service"
+desired_count = 1
+network_mode = "bridge"
+
+[[services.ecs.task_definitions.containers]]
+name = "cache"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "18090", "--save", ""]
+ports = [18090]
+essential = true
+env = { APP_ENV = "smoke" }

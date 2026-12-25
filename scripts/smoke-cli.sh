@@ -21,7 +21,7 @@ cargo build "${build_args[@]}"
 binary="$(pwd)/target/debug/ether"
 
 version="$("$binary" --version)"
-test "$version" = "ether 0.1.0"
+test "$version" = "ether 0.1.5"
 
 help_output="$("$binary" --help)"
 for token in --json --worktree doctor init up down status prune; do
