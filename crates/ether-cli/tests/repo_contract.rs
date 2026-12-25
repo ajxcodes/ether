@@ -56,7 +56,8 @@ fn repository_ci_and_codeloop_config_enforce_quality_gates() {
     for token in [
         "rhysd/actionlint@v1.7.12",
         "ajxcodes/auto-tag",
-        "package-json: 'false'",
+        "Resolve release version from Cargo.toml",
+        "package-json: '.auto-tag-version.json'",
         "create-release: 'true'",
         "$MAJOR_TAG",
         "${MAJOR_TAG}.x",
@@ -237,7 +238,10 @@ fn release_version_and_v0_1_0_tag_contract() {
         "github.ref == 'refs/heads/main'",
         "ajxcodes/auto-tag",
         "create-release: 'true'",
-        "package-json: 'false'",
+        "package-json: '.auto-tag-version.json'",
+        "Resolve release version from Cargo.toml",
+        "Cargo.toml",
+        "json.dumps({\"version\": version})",
     ] {
         assert!(
             tag_section.contains(token),
