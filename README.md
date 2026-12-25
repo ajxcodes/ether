@@ -660,6 +660,120 @@ lists; `prune` appends optional `removed_secrets`, `removed_queues`,
 `removed_topics`, `removed_subscriptions`, `removed_event_buses`,
 `removed_event_rules`, and `removed_event_targets` keys only when non-empty.
 
+## ECS Services
+
+`[services.ecs]` is optional. Omitting it, or setting `enabled = false`, leaves
+existing output, events, call ordering, and checkpoints unchanged. ECS requires
+`[cloud.ministack].nested_containers = true` and automatically adds `ecs` to
+MiniStack `SERVICES` after manifest services and any auto-added resource
+services. The manifest supports `cluster_name` (default
+`ether-<normalized-sandbox>`), `subnets` (default
+`subnet-ether-<normalized-sandbox>`), `security_groups` (default
+`sg-ether-<normalized-sandbox>`), and one or more
+`[[services.ecs.task_definitions]]` sorted by `family`. Each task definition has
+`family`, `launch` (`run` default or `service`), `desired_count` (`1..=10`,
+default `1`), `network_mode` (`bridge` default or `awsvpc`), optional `cpu` and
+`memory` (`1..=65535`), and non-empty `containers` preserving declaration order.
+Each container has `name`, `image`, optional `command`, `ports` (sorted
+ascending without duplicates), `essential` (default `true`), `env` (sorted by
+variable name), `secrets` (env var to declared `[[secrets]]` name, non-overlapping
+with `env`), and optional `health_check` with `command` starting with `CMD` or
+`CMD-SHELL` plus `interval_seconds`, `timeout_seconds`, `retries`, and
+`start_period_seconds`. Validation failures return `invalid_manifest` naming the
+offending field and never echo secret values.
+
+The local MiniStack ECS endpoint uses AWS JSON 1.1 target prefix
+`AmazonEC2ContainerServiceV20141113` and pure-Rust HTTP with no new
+dependencies. Provisioning order is `up` image and network, MiniStack container
+with `DOCKER_NETWORK=ether-net-<sandbox>`, health, resources, then ECS:
+`DescribeClusters`/`CreateCluster`, `DescribeTaskDefinition`/
+`RegisterTaskDefinition` per family, `RunTask` with `DescribeTasks` polling or
+`CreateService`/`DescribeServices`/`UpdateService` with `ListTasks` and
+`DescribeTasks` polling, then `ECS_PROVISIONED` before `SEED_COMPLETED`.
+Task definitions register `secrets` as `valueFrom` ARNs only; container env
+values are never persisted in checkpoints, events, or JSON output. Task
+containers are managed by MiniStack with Docker names `ministack-ecs-<task-id>-`
+and labels `ministack=ecs`, `ministack.instance=<sandbox>:4566`,
+`com.amazonaws.ecs.cluster`, `com.amazonaws.ecs.task-arn`, and
+`com.amazonaws.ecs.task-definition-family`; they run on the sandbox network and
+receive `AWS_ENDPOINT_URL` so tasks can reach MiniStack services. Health-check
+metadata is registered and validated, but MiniStack does not evaluate Docker
+health checks, so `up` waits for task and essential containers to reach
+`RUNNING` and accepts `UNKNOWN` or `HEALTHY` health status.
+
+Deterministic `up --json`, `status --json`, and `down --json` data may include
+`ecs` after optional `resources` with field order `cluster` (`name`, `arn`,
+`status`, `available`), `task_definitions` (`family`, `revision`, `arn`,
+`status`, `available`), `services` (`family`, `name`, `arn`,
+`task_definition`, `desired_count`, `running_count`, `pending_count`, `status`,
+`available`), and `tasks` (`family`, `arn`, `task_definition`, `service_arn`,
+`last_status`, `desired_status`, `status`, `available`, `containers` where each
+container has `name`, `image`, `arn`, `runtime_id`, `last_status`,
+`health_status`, `exit_code`, `private_ip`, `ports` with `container_port`,
+`host_port`, `url`, and `available`). Bridge task ports use
+`http://127.0.0.1:<host_port>`; `awsvpc` tasks use the private IP and
+`http://<private_ip>:<port>`. Env bindings append after resource bindings in
+fixed interleaved order per task definition: `ECS_CLUSTER`, `ECS_CLUSTER_ARN`,
+`ECS_TASK_DEFINITION_<KEY>`, then `ECS_SERVICE_<KEY>`,
+`ECS_SERVICE_<KEY>_ARN`, `ECS_TASK_<KEY>_ARN`, `ECS_SERVICE_URL_<KEY>` for
+service launches or `ECS_TASK_<KEY>_ARN`, `ECS_TASK_URL_<KEY>` for run launches;
+missing task or URL values are omitted.
+
+`down` deletes ECS services with `DeleteService` (`force: true`), stops tasks
+with `StopTask`, deregisters task definitions with `DeregisterTaskDefinition`,
+deletes the cluster with `DeleteCluster`, sweeps orphan task containers by task
+ARN prefix, task label, and `ministack`/`ministack.instance` labels, removes the
+sandbox container and network, marks ECS records `deleted`, and emits
+`ECS_CLEANED` before `RESOURCES_CLEANED` and `SANDBOX_STOPPED`. `prune --all`
+cleans ECS records before other cloud resources, sweeps containers for deleted
+or pending records, and reports sorted `removed_ecs_clusters`,
+`removed_ecs_services` (`cluster/service`), `removed_ecs_tasks` (task ARNs), and
+`removed_ecs_task_definitions` (task definition ARNs) while omitting the keys
+when empty. Missing resources are tolerated as idempotent cleanup; failed
+deletes keep retryable checkpoints and emit `SANDBOX_ERROR`. Failed `up` launches
+attempt reverse-order ECS cleanup and container sweeps before removing MiniStack
+and the network, leaving zero orphaned containers.
+
+Example ECS manifest:
+
+```toml
+[sandbox]
+name = "ether"
+
+[[secrets]]
+name = "app/db"
+value = "ether-local"
+
+[services.ecs]
+cluster_name = "demo-ecs"
+subnets = ["subnet-demo"]
+security_groups = ["sg-demo"]
+
+[[services.ecs.task_definitions]]
+family = "web"
+launch = "service"
+desired_count = 1
+network_mode = "bridge"
+cpu = 256
+memory = 512
+
+[[services.ecs.task_definitions.containers]]
+name = "web"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "18080", "--save", ""]
+ports = [18080]
+essential = true
+env = { APP_ENV = "local" }
+secrets = { LOCAL_SECRET = "app/db" }
+health_check = { command = ["CMD-SHELL", "redis-cli -p 18080 ping || exit 1"], interval_seconds = 5, timeout_seconds = 3, retries = 3, start_period_seconds = 0 }
+```
+
+Example `up --json` ECS payload and env bindings:
+
+```json
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"ecs":{"cluster":{"name":"demo-ecs","arn":"arn:aws:ecs:us-east-1:000000000000:cluster/demo-ecs","status":"available","available":true},"task_definitions":[{"family":"web","revision":1,"arn":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","status":"available","available":true}],"services":[{"family":"web","name":"web","arn":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","task_definition":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","desired_count":1,"running_count":1,"pending_count":0,"status":"available","available":true}],"tasks":[{"family":"web","arn":"arn:aws:ecs:us-east-1:000000000000:task/demo-ecs/web-0","task_definition":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","service_arn":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","last_status":"RUNNING","desired_status":"RUNNING","status":"available","available":true,"containers":[{"name":"web","image":"redis:7-alpine","arn":null,"runtime_id":null,"last_status":"RUNNING","health_status":"UNKNOWN","exit_code":null,"private_ip":null,"ports":[{"container_port":18080,"host_port":18080,"url":"http://127.0.0.1:18080"}],"available":true}]}]},"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","ECS_CLUSTER":"demo-ecs","ECS_CLUSTER_ARN":"arn:aws:ecs:us-east-1:000000000000:cluster/demo-ecs","ECS_TASK_DEFINITION_WEB":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","ECS_SERVICE_WEB":"web","ECS_SERVICE_WEB_ARN":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","ECS_TASK_WEB_ARN":"arn:aws:ecs:us-east-1:000000000000:task/demo-ecs/web-0","ECS_SERVICE_URL_WEB":"http://127.0.0.1:18080"}},"error":null}
+```
+
 ## Runtime State and Telemetry
 
 - Checkpoint: `.ether/sandboxes/<sandbox-id>.json` stores `schema_version`, `id`,

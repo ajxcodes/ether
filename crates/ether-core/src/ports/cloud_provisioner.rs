@@ -1,9 +1,10 @@
 use crate::domain::{
-    CacheInstance, CacheProvisionRequest, EtherError, EventBusInstance, EventBusRequest,
-    EventRuleInstance, EventRuleRequest, EventTargetInstance, EventTargetRequest,
-    ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest,
-    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
-    TopicRequest,
+    CacheInstance, CacheProvisionRequest, EcsClusterInstance, EcsLaunchRequest, EcsServiceInstance,
+    EcsTaskDefinitionInstance, EcsTaskDefinitionRequest, EcsTaskInstance, EtherError,
+    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
+    EventTargetRequest, ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance,
+    RdsProvisionRequest, SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest,
+    TopicInstance, TopicRequest,
 };
 
 pub trait CloudProvisioner: Send + Sync {
@@ -233,5 +234,118 @@ pub trait CloudProvisioner: Send + Sync {
         Err(EtherError::NotImplemented(
             "delete_event_target".to_string(),
         ))
+    }
+
+    fn ensure_ecs_cluster(
+        &self,
+        endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<EcsClusterInstance, EtherError> {
+        let _ = (endpoint_url, cluster_name);
+        Err(EtherError::NotImplemented("ensure_ecs_cluster".to_string()))
+    }
+
+    fn delete_ecs_cluster(
+        &self,
+        endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, cluster_name);
+        Err(EtherError::NotImplemented("delete_ecs_cluster".to_string()))
+    }
+
+    fn ensure_ecs_task_definition(
+        &self,
+        endpoint_url: &str,
+        request: &EcsTaskDefinitionRequest,
+    ) -> Result<EcsTaskDefinitionInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented(
+            "ensure_ecs_task_definition".to_string(),
+        ))
+    }
+
+    fn deregister_ecs_task_definition(
+        &self,
+        endpoint_url: &str,
+        task_definition_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, task_definition_arn);
+        Err(EtherError::NotImplemented(
+            "deregister_ecs_task_definition".to_string(),
+        ))
+    }
+
+    fn run_ecs_tasks(
+        &self,
+        endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("run_ecs_tasks".to_string()))
+    }
+
+    fn wait_until_ecs_tasks_running(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        task_arns: &[String],
+        timeout_ms: u64,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        let _ = (endpoint_url, cluster, task_arns, timeout_ms);
+        Err(EtherError::NotImplemented(
+            "wait_until_ecs_tasks_running".to_string(),
+        ))
+    }
+
+    fn ensure_ecs_service(
+        &self,
+        endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<EcsServiceInstance, EtherError> {
+        let _ = (endpoint_url, request);
+        Err(EtherError::NotImplemented("ensure_ecs_service".to_string()))
+    }
+
+    fn wait_until_ecs_service_ready(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+        task_definition_arn: &str,
+        desired_count: u16,
+        timeout_ms: u64,
+    ) -> Result<(EcsServiceInstance, Vec<EcsTaskInstance>), EtherError> {
+        let _ = (
+            endpoint_url,
+            cluster,
+            service_name,
+            task_definition_arn,
+            desired_count,
+            timeout_ms,
+        );
+        Err(EtherError::NotImplemented(
+            "wait_until_ecs_service_ready".to_string(),
+        ))
+    }
+
+    fn stop_ecs_task(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        task_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, cluster, task_arn);
+        Err(EtherError::NotImplemented("stop_ecs_task".to_string()))
+    }
+
+    fn delete_ecs_service(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+    ) -> Result<bool, EtherError> {
+        let _ = (endpoint_url, cluster, service_name);
+        Err(EtherError::NotImplemented("delete_ecs_service".to_string()))
     }
 }

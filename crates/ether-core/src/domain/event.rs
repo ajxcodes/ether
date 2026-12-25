@@ -8,7 +8,9 @@ pub enum LifecycleEventKind {
     HealthcheckPassed,
     SeedCompleted,
     ResourcesProvisioned,
+    EcsProvisioned,
     ResourcesCleaned,
+    EcsCleaned,
     SandboxStopped,
     SandboxPruned,
     SandboxError,
@@ -23,7 +25,9 @@ impl LifecycleEventKind {
             Self::HealthcheckPassed => "HEALTHCHECK_PASSED",
             Self::SeedCompleted => "SEED_COMPLETED",
             Self::ResourcesProvisioned => "RESOURCES_PROVISIONED",
+            Self::EcsProvisioned => "ECS_PROVISIONED",
             Self::ResourcesCleaned => "RESOURCES_CLEANED",
+            Self::EcsCleaned => "ECS_CLEANED",
             Self::SandboxStopped => "SANDBOX_STOPPED",
             Self::SandboxPruned => "SANDBOX_PRUNED",
             Self::SandboxError => "SANDBOX_ERROR",
@@ -79,7 +83,9 @@ mod tests {
             LifecycleEventKind::HealthcheckPassed,
             LifecycleEventKind::SeedCompleted,
             LifecycleEventKind::ResourcesProvisioned,
+            LifecycleEventKind::EcsProvisioned,
             LifecycleEventKind::ResourcesCleaned,
+            LifecycleEventKind::EcsCleaned,
             LifecycleEventKind::SandboxStopped,
             LifecycleEventKind::SandboxPruned,
             LifecycleEventKind::SandboxError,
@@ -93,7 +99,49 @@ mod tests {
                 "HEALTHCHECK_PASSED",
                 "SEED_COMPLETED",
                 "RESOURCES_PROVISIONED",
+                "ECS_PROVISIONED",
                 "RESOURCES_CLEANED",
+                "ECS_CLEANED",
+                "SANDBOX_STOPPED",
+                "SANDBOX_PRUNED",
+                "SANDBOX_ERROR",
+            ]
+        );
+    }
+
+    #[test]
+    fn lifecycle_event_kinds_include_ecs_provisioned_and_cleaned() {
+        assert_eq!(
+            LifecycleEventKind::EcsProvisioned.as_str(),
+            "ECS_PROVISIONED"
+        );
+        assert_eq!(LifecycleEventKind::EcsCleaned.as_str(), "ECS_CLEANED");
+        let kinds = [
+            LifecycleEventKind::SandboxInitialized,
+            LifecycleEventKind::ImageVerified,
+            LifecycleEventKind::ContainerStarted,
+            LifecycleEventKind::HealthcheckPassed,
+            LifecycleEventKind::SeedCompleted,
+            LifecycleEventKind::ResourcesProvisioned,
+            LifecycleEventKind::EcsProvisioned,
+            LifecycleEventKind::ResourcesCleaned,
+            LifecycleEventKind::EcsCleaned,
+            LifecycleEventKind::SandboxStopped,
+            LifecycleEventKind::SandboxPruned,
+            LifecycleEventKind::SandboxError,
+        ];
+        assert_eq!(
+            kinds.map(LifecycleEventKind::as_str),
+            [
+                "SANDBOX_INITIALIZED",
+                "IMAGE_VERIFIED",
+                "CONTAINER_STARTED",
+                "HEALTHCHECK_PASSED",
+                "SEED_COMPLETED",
+                "RESOURCES_PROVISIONED",
+                "ECS_PROVISIONED",
+                "RESOURCES_CLEANED",
+                "ECS_CLEANED",
                 "SANDBOX_STOPPED",
                 "SANDBOX_PRUNED",
                 "SANDBOX_ERROR",

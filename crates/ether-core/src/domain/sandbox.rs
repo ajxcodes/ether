@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    CacheInstanceRecord, CacheStatusReport, EtherError, PortBinding, RdsInstanceRecord,
+    CacheInstanceRecord, CacheStatusReport, EcsRecord, EtherError, PortBinding, RdsInstanceRecord,
     ResourcesRecord,
 };
 
@@ -151,6 +151,7 @@ pub struct SandboxRecord {
     pub redis: Option<CacheInstanceRecord>,
     pub memcached: Option<CacheInstanceRecord>,
     pub resources: ResourcesRecord,
+    pub ecs: EcsRecord,
 }
 
 impl SandboxRecord {
@@ -176,6 +177,7 @@ impl SandboxRecord {
             redis: None,
             memcached: None,
             resources: ResourcesRecord::default(),
+            ecs: EcsRecord::default(),
         }
     }
 
@@ -251,6 +253,11 @@ impl SandboxRecord {
         self
     }
 
+    pub fn with_ecs(mut self, ecs: EcsRecord) -> Self {
+        self.ecs = ecs;
+        self
+    }
+
     pub fn with_timestamps(
         mut self,
         started_at_unix_secs: Option<u64>,
@@ -285,6 +292,7 @@ pub struct SandboxStatusReport {
     pub redis: Option<CacheStatusReport>,
     pub memcached: Option<CacheStatusReport>,
     pub resources: ResourcesRecord,
+    pub ecs: EcsRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

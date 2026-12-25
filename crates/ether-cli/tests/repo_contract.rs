@@ -400,3 +400,38 @@ fn container_smoke_covers_messaging_resources_and_orphan_cleanup() {
         );
     }
 }
+
+#[test]
+fn container_smoke_covers_ecs_provisioning_and_orphan_cleanup() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "[services.ecs]",
+        "task_definitions",
+        "ECS_SANDBOX",
+        "ECS_CLUSTER",
+        "ECS_TASK_DEFINITION_",
+        "ECS_SERVICE_",
+        "ECS_SERVICE_URL_",
+        "ECS_TASK_",
+        "ECS_PROVISIONED",
+        "ECS_CLEANED",
+        "removed_ecs_clusters",
+        "removed_ecs_services",
+        "removed_ecs_tasks",
+        "removed_ecs_task_definitions",
+        "ministack-ecs-",
+        "com.amazonaws.ecs.task-arn",
+        "com.amazonaws.ecs.cluster",
+        "ministack.instance",
+        "DOCKER_NETWORK",
+        "redis-smoke.py",
+        "orphaned ecs smoke container remains",
+        "orphaned ecs smoke network remains",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(script.contains("$ECS_SANDBOX"));
+}

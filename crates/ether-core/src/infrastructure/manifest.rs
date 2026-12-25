@@ -4,14 +4,17 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use std::collections::BTreeMap;
+
 use crate::domain::{
-    CloudConfig, EtherError, EtherManifest, EventBusConfig, EventRuleConfig, EventRuleState,
-    EventTargetConfig, Manifest, MemcachedConfig, MiniStackConfig, NestedContainerConfig,
-    PostgresConfig, QueueConfig, RedisConfig, ResourcesConfig, SandboxConfig, SecretConfig,
-    ServicesConfig, SinkConfig, SubscriptionConfig, TopicConfig, DEFAULT_DATABASE_ENGINE,
-    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE,
-    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT,
-    DEFAULT_RDS_BASE_PORT, DEFAULT_REDIS_ENGINE, DEFAULT_STARTUP_TIMEOUT_MS,
+    CloudConfig, EcsConfig, EcsContainerConfig, EcsHealthCheckConfig, EcsTaskDefinitionConfig,
+    EtherError, EtherManifest, EventBusConfig, EventRuleConfig, EventRuleState, EventTargetConfig,
+    Manifest, MemcachedConfig, MiniStackConfig, NestedContainerConfig, PostgresConfig, QueueConfig,
+    RedisConfig, ResourcesConfig, SandboxConfig, SecretConfig, ServicesConfig, SinkConfig,
+    SubscriptionConfig, TopicConfig, DEFAULT_DATABASE_ENGINE, DEFAULT_ELASTICACHE_BASE_PORT,
+    DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT,
+    DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT,
+    DEFAULT_REDIS_ENGINE, DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -221,6 +224,74 @@ struct ServicesDto {
     redis: Option<RedisDto>,
     #[serde(default)]
     memcached: Option<MemcachedDto>,
+    #[serde(default)]
+    ecs: Option<EcsDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcsDto {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    cluster_name: Option<String>,
+    #[serde(default)]
+    subnets: Vec<String>,
+    #[serde(default)]
+    security_groups: Vec<String>,
+    #[serde(default)]
+    task_definitions: Vec<EcsTaskDefinitionDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcsTaskDefinitionDto {
+    family: String,
+    #[serde(default)]
+    launch: Option<String>,
+    #[serde(default)]
+    desired_count: Option<i64>,
+    #[serde(default)]
+    network_mode: Option<String>,
+    #[serde(default)]
+    cpu: Option<i64>,
+    #[serde(default)]
+    memory: Option<i64>,
+    #[serde(default)]
+    containers: Vec<EcsContainerDefinitionDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcsContainerDefinitionDto {
+    name: String,
+    image: String,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    ports: Vec<i64>,
+    #[serde(default = "default_true")]
+    essential: bool,
+    #[serde(default)]
+    health_check: Option<EcsHealthCheckDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcsHealthCheckDto {
+    command: Vec<String>,
+    #[serde(default)]
+    interval_seconds: Option<i64>,
+    #[serde(default)]
+    timeout_seconds: Option<i64>,
+    #[serde(default)]
+    retries: Option<i64>,
+    #[serde(default)]
+    start_period_seconds: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,7 +513,63 @@ impl EtherManifestDto {
             )?),
             None => None,
         };
-        let services = ServicesConfig::new(postgres, redis).with_memcached(memcached);
+        let ecs = match self.services.ecs {
+            Some(dto) => {
+                let mut containers_by_task = Vec::with_capacity(dto.task_definitions.len());
+                let mut task_inputs = Vec::with_capacity(dto.task_definitions.len());
+                for task in dto.task_definitions {
+                    let mut containers = Vec::with_capacity(task.containers.len());
+                    for container in task.containers {
+                        let health_check = match container.health_check {
+                            Some(health) => Some(EcsHealthCheckConfig::new(
+                                health.command,
+                                health.interval_seconds,
+                                health.timeout_seconds,
+                                health.retries,
+                                health.start_period_seconds,
+                            )?),
+                            None => None,
+                        };
+                        containers.push(EcsContainerConfig::from_parts(
+                            container.name,
+                            container.image,
+                            container.command,
+                            container.env,
+                            container.secrets,
+                            container.ports,
+                            container.essential,
+                            health_check,
+                        )?);
+                    }
+                    containers_by_task.push(containers);
+                    task_inputs.push((
+                        task.family,
+                        task.launch,
+                        task.desired_count,
+                        task.network_mode,
+                        task.cpu,
+                        task.memory,
+                    ));
+                }
+                let mut task_definitions = Vec::with_capacity(task_inputs.len());
+                for (input, containers) in task_inputs.into_iter().zip(containers_by_task) {
+                    task_definitions.push(EcsTaskDefinitionConfig::from_parts(
+                        input.0, input.1, input.2, input.3, input.4, input.5, containers,
+                    )?);
+                }
+                Some(EcsConfig::new(
+                    dto.enabled,
+                    dto.cluster_name,
+                    dto.subnets,
+                    dto.security_groups,
+                    task_definitions,
+                )?)
+            }
+            None => None,
+        };
+        let services = ServicesConfig::new(postgres, redis)
+            .with_memcached(memcached)
+            .with_ecs(ecs);
 
         let sink = match self.sink {
             Some(dto) => Some(SinkConfig::new(
@@ -520,6 +647,9 @@ impl EtherManifestDto {
             event_targets,
         )?;
 
+        if let Some(ecs) = services.ecs() {
+            ecs.validate_secret_references(&resources)?;
+        }
         Ok(EtherManifest::new(sandbox, cloud, services, sink).with_resources(resources))
     }
 }
@@ -1155,5 +1285,194 @@ input = '{"constant":true}'
         let manifest = FileManifestLoader::load_ether_manifest(template.path()).expect("template");
         assert_eq!(manifest, EtherManifest::zero_file_default());
         assert!(manifest.resources().is_empty());
+    }
+
+    #[test]
+    fn loads_ecs_service_section_with_task_definitions_containers_and_secrets() {
+        let valid = write_manifest(
+            r#"
+[sandbox]
+name = "ecs-demo"
+
+[[secrets]]
+name = "app/known"
+value = "secret-value"
+
+[services.ecs]
+cluster_name = "demo-cluster"
+subnets = ["subnet-a"]
+security_groups = ["sg-a"]
+
+[[services.ecs.task_definitions]]
+family = "worker"
+launch = "run"
+network_mode = "awsvpc"
+cpu = 256
+memory = 512
+
+[[services.ecs.task_definitions.containers]]
+name = "worker"
+image = "redis:7-alpine"
+command = ["redis-server", "--save", ""]
+ports = [18081, 6379]
+env = { ZED = "z", APP = "a" }
+secrets = { KNOWN = "app/known" }
+essential = false
+health_check = { command = ["CMD-SHELL", "true"], interval_seconds = 10, timeout_seconds = 2, retries = 4, start_period_seconds = 1 }
+
+[[services.ecs.task_definitions]]
+family = "web"
+launch = "service"
+desired_count = 2
+network_mode = "bridge"
+
+[[services.ecs.task_definitions.containers]]
+name = "web"
+image = "redis:7-alpine"
+ports = [18080]
+"#,
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(valid.path()).expect("valid ecs");
+        let ecs = manifest.services().ecs().expect("ecs");
+        assert!(ecs.enabled());
+        assert_eq!(ecs.cluster_name(), Some("demo-cluster"));
+        assert_eq!(ecs.subnets(), ["subnet-a"]);
+        assert_eq!(ecs.security_groups(), ["sg-a"]);
+        assert_eq!(
+            ecs.task_definitions()
+                .iter()
+                .map(|item| item.family())
+                .collect::<Vec<_>>(),
+            vec!["web", "worker"]
+        );
+        let web = &ecs.task_definitions()[0];
+        assert_eq!(web.launch(), crate::domain::EcsLaunchMode::Service);
+        assert_eq!(web.desired_count(), 2);
+        assert_eq!(web.network_mode(), crate::domain::EcsNetworkMode::Bridge);
+        assert_eq!(web.containers()[0].ports(), &[18080]);
+        let worker = &ecs.task_definitions()[1];
+        assert_eq!(worker.launch(), crate::domain::EcsLaunchMode::RunTask);
+        assert_eq!(worker.network_mode(), crate::domain::EcsNetworkMode::Awsvpc);
+        assert_eq!(worker.cpu(), Some(256));
+        assert_eq!(worker.memory(), Some(512));
+        let container = &worker.containers()[0];
+        assert_eq!(container.command(), ["redis-server", "--save", ""]);
+        assert_eq!(container.ports(), &[6379, 18081]);
+        assert!(!container.essential());
+        assert_eq!(container.env().get("APP").map(String::as_str), Some("a"));
+        assert_eq!(
+            container.secrets().get("KNOWN").map(String::as_str),
+            Some("app/known")
+        );
+        let health = container.health_check().expect("health");
+        assert_eq!(health.interval_seconds(), 10);
+        assert_eq!(health.timeout_seconds(), 2);
+        assert_eq!(health.retries(), 4);
+        assert_eq!(health.start_period_seconds(), 1);
+        let sandbox = crate::domain::SandboxId::new("ecs-demo").expect("id");
+        assert_eq!(ecs.resolved_subnets(&sandbox), ["subnet-a"]);
+        assert_eq!(ecs.resolved_security_groups(&sandbox), ["sg-a"]);
+
+        let defaults = write_manifest(
+            "[sandbox]\nname = \"demo\"\n\n[services.ecs]\n\n[[services.ecs.task_definitions]]\nfamily = \"web\"\n\n[[services.ecs.task_definitions.containers]]\nname = \"web\"\nimage = \"redis:7-alpine\"\n",
+        );
+        let manifest = FileManifestLoader::load_ether_manifest(defaults.path()).expect("defaults");
+        let ecs = manifest.services().ecs().expect("ecs");
+        assert_eq!(ecs.cluster_name(), None);
+        assert!(ecs.subnets().is_empty());
+        assert!(ecs.security_groups().is_empty());
+        assert_eq!(ecs.resolved_subnets(&sandbox), ["subnet-ether-ecs-demo"]);
+        assert_eq!(
+            ecs.resolved_security_groups(&sandbox),
+            ["sg-ether-ecs-demo"]
+        );
+
+        let missing_secret = write_manifest(
+            r#"
+[sandbox]
+name = "demo"
+[[secrets]]
+name = "app/known"
+value = "super-secret-value"
+[services.ecs]
+[[services.ecs.task_definitions]]
+family = "bad-secret"
+[[services.ecs.task_definitions.containers]]
+name = "c"
+image = "redis:7-alpine"
+secrets = { MISSING = "app/missing" }
+"#,
+        );
+        let error = FileManifestLoader::load_ether_manifest(missing_secret.path())
+            .expect_err("missing secret");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains("[services.ecs].task_definitions.bad-secret.containers.c.secrets"),
+            "{message}"
+        );
+        assert!(message.contains("app/missing"), "{message}");
+        assert!(!message.contains("super-secret-value"), "{message}");
+
+        for (toml, token) in [
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\nlaunch=\"daemon\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\n",
+                "launch",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\ndesired_count=0\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\n",
+                "desired_count",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\nnetwork_mode=\"host\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\n",
+                "network_mode",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\nports=[18080, 18080]\n",
+                "ports",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\nhealth_check={ command=[\"NONE\"] }\n",
+                "health_check",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"bad\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\nenv={ \"BAD-KEY\"=\"v\" }\n",
+                "env",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"dup\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\n[[services.ecs.task_definitions]]\nfamily=\"dup\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\n",
+                "dup",
+            ),
+        ] {
+            let path = write_manifest(toml);
+            let error = FileManifestLoader::load_ether_manifest(path.path()).expect_err("invalid");
+            assert!(error.to_string().contains(token), "{error}");
+        }
+        for toml in [
+            "[sandbox]\nname=\"d\"\n[services.ecs]\nbogus=true\n",
+            "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"f\"\nbogus=true\n",
+            "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"f\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\nbogus=true\n",
+            "[sandbox]\nname=\"d\"\n[services.ecs]\n[[services.ecs.task_definitions]]\nfamily=\"f\"\n[[services.ecs.task_definitions.containers]]\nname=\"c\"\nimage=\"img\"\nhealth_check={ command=[\"CMD\",\"true\"], bogus=true }\n",
+        ] {
+            let path = write_manifest(toml);
+            let error = FileManifestLoader::load_ether_manifest(path.path()).expect_err("unknown");
+            assert!(
+                matches!(error, EtherError::ManifestParse(_) | EtherError::InvalidManifest(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("bogus"), "{error}");
+        }
+
+        let no_ecs = write_manifest("[sandbox]\nname = \"demo\"\n");
+        let manifest = FileManifestLoader::load_ether_manifest(no_ecs.path()).expect("no ecs");
+        assert!(manifest.services().ecs().is_none());
+        assert!(EtherManifest::zero_file_default()
+            .services()
+            .ecs()
+            .is_none());
+        let template = write_manifest(crate::application::ETHER_MANIFEST_TEMPLATE);
+        let manifest = FileManifestLoader::load_ether_manifest(template.path()).expect("template");
+        assert_eq!(manifest, EtherManifest::zero_file_default());
+        assert!(manifest.services().ecs().is_none());
     }
 }

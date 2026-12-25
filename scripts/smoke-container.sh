@@ -19,11 +19,12 @@ PG_SANDBOX=""
 PGVECTOR_SANDBOX=""
 CACHE_SANDBOX=""
 MESSAGING_SANDBOX=""
+ECS_SANDBOX=""
 
 cleanup() {
   status=$?
   set +e
-  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX" "$MESSAGING_SANDBOX"; do
+  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX" "$MESSAGING_SANDBOX" "$ECS_SANDBOX"; do
     if [ -n "$sandbox_dir" ] && [ -d "$sandbox_dir" ] && [ -x "$BIN" ]; then
       (cd "$sandbox_dir" && "$BIN" down --json >/dev/null 2>&1)
       (cd "$sandbox_dir" && "$BIN" prune --all --json >/dev/null 2>&1)
@@ -42,6 +43,9 @@ cleanup() {
   if [ -n "$MESSAGING_SANDBOX" ]; then
     rm -rf "$MESSAGING_SANDBOX"
   fi
+  if [ -n "$ECS_SANDBOX" ]; then
+    rm -rf "$ECS_SANDBOX"
+  fi
   if command -v docker >/dev/null 2>&1; then
     local container_names=""
     local network_names=""
@@ -57,6 +61,14 @@ cleanup() {
     fi
     if grep -Eq 'ministack-elasticache|ether-.*-(redis|memcached)' <<<"$container_names"; then
       echo "orphaned ether ElastiCache containers remain" >&2
+      status=1
+    fi
+    if grep -q '^ministack-ecs-' <<<"$container_names"; then
+      echo "orphaned ecs smoke container remains" >&2
+      status=1
+    fi
+    if grep -q 'ether-net-smokeecs' <<<"$network_names"; then
+      echo "orphaned ecs smoke network remains" >&2
       status=1
     fi
     if grep -q '^ether-net-' <<<"$network_names"; then
@@ -859,5 +871,187 @@ if docker network ls --format '{{.Name}}' | grep -q '^ether-net-defaultmsg$'; th
   echo "orphaned messaging smoke network remains" >&2
   exit 1
 fi
+
+echo "==> ECS cluster, task definitions, real task containers, status, down, and prune"
+ECS_SANDBOX="$(mktemp -d)"
+cd "$ECS_SANDBOX"
+unset DOCKER_HOST
+export ETHER_CONTAINER_SOCKET=/var/run/docker.sock
+
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "smokeecs"
+startup_timeout_ms = 120000
+
+[cloud.ministack]
+port = 4566
+services = ["s3", "dynamodb"]
+
+[services.ecs]
+cluster_name = "ether-smokeecs"
+subnets = ["subnet-smokeecs"]
+security_groups = ["sg-smokeecs"]
+
+[[services.ecs.task_definitions]]
+family = "web"
+launch = "service"
+desired_count = 1
+network_mode = "bridge"
+
+[[services.ecs.task_definitions.containers]]
+name = "web"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "18080", "--save", ""]
+ports = [18080]
+essential = true
+env = { ETHER_ECS_SMOKE = "ok" }
+health_check = { command = ["CMD-SHELL", "redis-cli -p 18080 ping || exit 1"], interval_seconds = 5, timeout_seconds = 3, retries = 3, start_period_seconds = 0 }
+
+[[services.ecs.task_definitions]]
+family = "worker"
+launch = "run"
+desired_count = 1
+network_mode = "bridge"
+
+[[services.ecs.task_definitions.containers]]
+name = "worker"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "18081", "--save", ""]
+ports = [18081]
+essential = true
+TOML
+
+run_capture ecs-up up.json timeout 240 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+ecs = data["ecs"]
+assert ecs["cluster"]["name"] == "ether-smokeecs", ecs
+assert ecs["cluster"]["status"] == "available" and ecs["cluster"]["available"] is True, ecs["cluster"]
+assert [td["family"] for td in ecs["task_definitions"]] == ["web", "worker"], ecs["task_definitions"]
+assert [svc["family"] for svc in ecs["services"]] == ["web"], ecs["services"]
+assert [task["family"] for task in ecs["tasks"]] == ["web", "worker"], ecs["tasks"]
+assert all(task["last_status"] == "RUNNING" and task["status"] == "available" for task in ecs["tasks"]), ecs["tasks"]
+env = data["env"]
+assert env["ECS_CLUSTER"] == "ether-smokeecs", env
+assert env["ECS_CLUSTER_ARN"] == ecs["cluster"]["arn"], env
+assert env["ECS_TASK_DEFINITION_WEB"] == ecs["task_definitions"][0]["arn"], env
+assert env["ECS_SERVICE_WEB"] == "web" and env["ECS_SERVICE_WEB_ARN"] == ecs["services"][0]["arn"], env
+assert env["ECS_TASK_WEB_ARN"] == ecs["tasks"][0]["arn"], env
+assert env["ECS_SERVICE_URL_WEB"] == "http://127.0.0.1:18080", env
+assert env["ECS_TASK_DEFINITION_WORKER"] == ecs["task_definitions"][1]["arn"], env
+assert env["ECS_TASK_WORKER_ARN"] == ecs["tasks"][1]["arn"], env
+assert env["ECS_TASK_URL_WORKER"] == "http://127.0.0.1:18081", env
+PY
+python3 - .ether/sandboxes/smokeecs.json <<'PY'
+import json, sys
+
+checkpoint = json.load(open(sys.argv[1], encoding="utf-8"))
+assert checkpoint["ecs"]["cluster"]["name"] == "ether-smokeecs", checkpoint["ecs"]
+assert [svc["name"] for svc in checkpoint["ecs"]["services"]] == ["web"], checkpoint["ecs"]
+assert len(checkpoint["ecs"]["tasks"]) == 2, checkpoint["ecs"]
+PY
+docker inspect ether-sandbox-smokeecs-ministack > inspect-mini.json
+python3 - inspect-mini.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+assert "DOCKER_NETWORK=ether-net-smokeecs" in env, sorted(env)
+services = [item for item in env if item.startswith("SERVICES=")]
+assert services and "ecs" in services[0].split("=", 1)[1].split(","), sorted(env)
+PY
+WEB_TASK_ARN="$(python3 - <<'PY'
+import json
+print(json.load(open("up.json"))["data"]["ecs"]["tasks"][0]["arn"])
+PY
+)"
+WEB_CONTAINER_ID="$(docker ps -q --filter "label=com.amazonaws.ecs.task-arn=$WEB_TASK_ARN" | head -1)"
+test -n "$WEB_CONTAINER_ID"
+docker inspect "$WEB_CONTAINER_ID" > inspect-web.json
+python3 - inspect-web.json up.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+cluster_arn = json.load(open(sys.argv[2]))["data"]["ecs"]["cluster"]["arn"]
+labels = container["Config"]["Labels"]
+assert labels.get("com.amazonaws.ecs.cluster") == cluster_arn, labels
+assert labels.get("com.amazonaws.ecs.task-definition-family") == "web", labels
+assert labels.get("com.amazonaws.ecs.task-arn", "").startswith("arn:aws:ecs:"), labels
+assert labels.get("ministack") == "ecs" and labels.get("ministack.instance") == "smokeecs:4566", labels
+networks = container["NetworkSettings"]["Networks"]
+assert "ether-net-smokeecs" in networks and networks["ether-net-smokeecs"].get("IPAddress"), networks
+PY
+docker exec "$WEB_CONTAINER_ID" sh -c 'wget -q -O - "$AWS_ENDPOINT_URL/_ministack/health"' > task-health.json
+grep -q '"ecs"' task-health.json
+run_capture ecs-web-redis web-redis.out python3 "$REPO_ROOT/scripts/redis-smoke.py" \
+  --host 127.0.0.1 --port 18080 --key ether:ecs:web --value ok
+grep -q '^ok$' web-redis.out
+run_capture ecs-worker-redis worker-redis.out python3 "$REPO_ROOT/scripts/redis-smoke.py" \
+  --host 127.0.0.1 --port 18081 --key ether:ecs:worker --value ok
+grep -q '^ok$' worker-redis.out
+run_capture ecs-status status.json "$BIN" status --json
+python3 - status.json up.json <<'PY'
+import json, sys
+
+status = json.load(open(sys.argv[1], encoding="utf-8"))
+up = json.load(open(sys.argv[2], encoding="utf-8"))
+assert status["ok"] is True and status["data"]["status"] == "RUNNING", status
+assert status["data"]["ecs"] == up["data"]["ecs"], status["data"]["ecs"]
+PY
+run_capture ecs-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["status"] == "STOPPED", resp["data"]
+ecs = resp["data"]["ecs"]
+assert ecs["cluster"]["status"] == "deleted", ecs["cluster"]
+assert all(td["status"] == "deleted" for td in ecs["task_definitions"]), ecs["task_definitions"]
+assert all(svc["status"] == "deleted" for svc in ecs["services"]), ecs["services"]
+assert all(task["status"] == "deleted" for task in ecs["tasks"]), ecs["tasks"]
+PY
+python3 - .ether/sandboxes/smokeecs.events.jsonl <<'PY'
+import json, sys
+
+events = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+kinds = [event["kind"] for event in events]
+assert "ECS_PROVISIONED" in kinds and "ECS_CLEANED" in kinds, kinds
+assert kinds.index("ECS_PROVISIONED") < kinds.index("SEED_COMPLETED"), kinds
+assert kinds.index("ECS_CLEANED") < kinds.index("SANDBOX_STOPPED"), kinds
+PY
+if [ "$(docker ps -aq --filter label=ministack.instance=smokeecs:4566 | wc -l)" -ne 0 ]; then
+  echo "orphaned ecs smoke container remains" >&2
+  exit 1
+fi
+if docker ps -a --format '{{.Names}}' | grep -q '^ministack-ecs-'; then
+  echo "orphaned ecs smoke container remains" >&2
+  exit 1
+fi
+if docker ps -a --format '{{.Names}}' | grep -q '^ether-sandbox-smokeecs-ministack$'; then
+  echo "orphaned ECS smoke MiniStack container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -q '^ether-net-smokeecs$'; then
+  echo "orphaned ecs smoke network remains" >&2
+  exit 1
+fi
+run_capture ecs-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+data = resp["data"]
+assert "smokeecs" in data["removed_sandboxes"], data
+assert "ether-smokeecs" in data["removed_ecs_clusters"], data
+assert "ether-smokeecs/web" in data["removed_ecs_services"], data
+assert len(data["removed_ecs_tasks"]) == 2, data
+assert len(data["removed_ecs_task_definitions"]) == 2, data
+PY
 
 echo "Container smoke passed"

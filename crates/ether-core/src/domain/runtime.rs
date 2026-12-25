@@ -69,6 +69,10 @@ pub struct PruneReport {
     pub removed_event_buses: Vec<String>,
     pub removed_event_rules: Vec<String>,
     pub removed_event_targets: Vec<String>,
+    pub removed_ecs_clusters: Vec<String>,
+    pub removed_ecs_services: Vec<String>,
+    pub removed_ecs_tasks: Vec<String>,
+    pub removed_ecs_task_definitions: Vec<String>,
 }
 
 impl PruneReport {
@@ -85,6 +89,10 @@ impl PruneReport {
             removed_event_buses: Vec::new(),
             removed_event_rules: Vec::new(),
             removed_event_targets: Vec::new(),
+            removed_ecs_clusters: Vec::new(),
+            removed_ecs_services: Vec::new(),
+            removed_ecs_tasks: Vec::new(),
+            removed_ecs_task_definitions: Vec::new(),
         }
     }
 
@@ -101,6 +109,10 @@ impl PruneReport {
             removed_event_buses: Vec::new(),
             removed_event_rules: Vec::new(),
             removed_event_targets: Vec::new(),
+            removed_ecs_clusters: Vec::new(),
+            removed_ecs_services: Vec::new(),
+            removed_ecs_tasks: Vec::new(),
+            removed_ecs_task_definitions: Vec::new(),
         }
     }
 
@@ -132,6 +144,20 @@ impl PruneReport {
         self.removed_event_buses = removed_event_buses;
         self.removed_event_rules = removed_event_rules;
         self.removed_event_targets = removed_event_targets;
+        self
+    }
+
+    pub fn with_removed_ecs(
+        mut self,
+        removed_ecs_clusters: Vec<String>,
+        removed_ecs_services: Vec<String>,
+        removed_ecs_tasks: Vec<String>,
+        removed_ecs_task_definitions: Vec<String>,
+    ) -> Self {
+        self.removed_ecs_clusters = removed_ecs_clusters;
+        self.removed_ecs_services = removed_ecs_services;
+        self.removed_ecs_tasks = removed_ecs_tasks;
+        self.removed_ecs_task_definitions = removed_ecs_task_definitions;
         self
     }
 }
@@ -379,6 +405,7 @@ pub struct ContainerStatus {
     pub exit_code: Option<i32>,
     pub started_at: Option<String>,
     pub ports: Vec<PortBinding>,
+    pub labels: BTreeMap<String, String>,
 }
 
 impl ContainerStatus {
@@ -397,12 +424,18 @@ impl ContainerStatus {
             exit_code,
             started_at: None,
             ports: Vec::new(),
+            labels: BTreeMap::new(),
         }
     }
 
     pub fn with_details(mut self, started_at: Option<String>, ports: Vec<PortBinding>) -> Self {
         self.started_at = started_at;
         self.ports = ports;
+        self
+    }
+
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
         self
     }
 }

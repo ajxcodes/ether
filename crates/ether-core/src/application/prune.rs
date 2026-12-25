@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
+use super::ecs::{cleanup_ecs, sweep_ecs_containers};
 use super::lifecycle;
 use super::resources::{cleanup_resources, pending_resources_exist};
 use crate::domain::{
     is_sandbox_container_name, ministack_container_name, ministack_endpoint_url,
-    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EtherError,
-    LifecycleEventKind, NetworkId, PruneReport, ResourcesRecord, SandboxId, MANAGED_LABEL,
-    MINISTACK_CONTAINER_PORT,
+    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EcsRecord,
+    EtherError, LifecycleEventKind, NetworkId, PruneReport, ResourcesRecord, SandboxId,
+    MANAGED_LABEL, MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -37,6 +38,14 @@ struct ResourceCleanupTask {
     sandbox_id: SandboxId,
     endpoint: String,
     resources: ResourcesRecord,
+}
+
+#[derive(Debug, Clone)]
+struct EcsCleanupTask {
+    sandbox_id: SandboxId,
+    endpoint: String,
+    ecs: EcsRecord,
+    pending: bool,
 }
 
 pub struct PruneUseCase<'a> {
@@ -214,14 +223,67 @@ impl<'a> PruneUseCase<'a> {
                 .then_with(|| left.endpoint.cmp(&right.endpoint))
         });
 
+        let mut ecs_tasks: Vec<EcsCleanupTask> = Vec::new();
+        for record in &records {
+            if record.ecs.is_empty() {
+                continue;
+            }
+            if let PruneScope::Sandbox(id) = &scope {
+                if &record.id != id {
+                    continue;
+                }
+            }
+            let endpoint = record
+                .endpoint_url
+                .clone()
+                .or_else(|| record.port.map(ministack_endpoint_url))
+                .or_else(|| self.endpoint_url.clone())
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            ecs_tasks.push(EcsCleanupTask {
+                sandbox_id: record.id.clone(),
+                endpoint,
+                pending: record.ecs.cleanup_pending(),
+                ecs: record.ecs.clone(),
+            });
+        }
+        ecs_tasks.sort_by(|left, right| {
+            left.sandbox_id
+                .as_str()
+                .cmp(right.sandbox_id.as_str())
+                .then_with(|| left.endpoint.cmp(&right.endpoint))
+        });
+
         let mut failed_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut failed_rds_identifiers: BTreeSet<String> = BTreeSet::new();
         let mut failed_cache_identifiers: BTreeSet<String> = BTreeSet::new();
         let mut error_emitted: BTreeSet<SandboxId> = BTreeSet::new();
         let mut first_error: Option<EtherError> = None;
         let mut cleaned_resource_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut cleaned_ecs_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
 
         if let Some(cloud) = self.cloud {
+            for task in &mut ecs_tasks {
+                if !task.pending {
+                    continue;
+                }
+                match cleanup_ecs(cloud, &task.endpoint, &mut task.ecs, true) {
+                    Ok(()) => {
+                        cleaned_ecs_sandboxes.insert(task.sandbox_id.clone());
+                    }
+                    Err(error) => {
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            Some(&task.sandbox_id),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                        );
+                    }
+                }
+            }
             for task in &active_tasks {
                 if !task.pending {
                     continue;
@@ -278,6 +340,24 @@ impl<'a> PruneUseCase<'a> {
                             &mut first_error,
                         );
                     }
+                }
+            }
+        }
+
+        if let Some(runtime) = self.runtime {
+            for task in &ecs_tasks {
+                if let Err(error) = sweep_ecs_containers(runtime, &task.sandbox_id, &task.ecs).await
+                {
+                    record_prune_failure(
+                        self.events,
+                        self.clock,
+                        start_ms,
+                        Some(&task.sandbox_id),
+                        error,
+                        &mut failed_sandboxes,
+                        &mut error_emitted,
+                        &mut first_error,
+                    );
                 }
             }
         }
@@ -509,6 +589,18 @@ impl<'a> PruneUseCase<'a> {
         for id in &removed {
             self.repository.remove(id)?;
             let now_ms = self.clock.now_unix_millis();
+            if cleaned_ecs_sandboxes.contains(id) {
+                if let Some(task) = ecs_tasks.iter().find(|task| &task.sandbox_id == id) {
+                    lifecycle::emit(
+                        self.events,
+                        id,
+                        LifecycleEventKind::EcsCleaned,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(task.ecs.event_detail_json()),
+                    )?;
+                }
+            }
             if cleaned_resource_sandboxes.contains(id) {
                 if let Some(task) = resource_tasks.iter().find(|task| &task.sandbox_id == id) {
                     lifecycle::emit(
@@ -591,6 +683,38 @@ impl<'a> PruneUseCase<'a> {
                 }
             }
         }
+        let mut removed_ecs_clusters: BTreeSet<String> = BTreeSet::new();
+        let mut removed_ecs_services: BTreeSet<String> = BTreeSet::new();
+        let mut removed_ecs_tasks: BTreeSet<String> = BTreeSet::new();
+        let mut removed_ecs_task_definitions: BTreeSet<String> = BTreeSet::new();
+        for task in &ecs_tasks {
+            let cluster_name = task
+                .ecs
+                .cluster
+                .as_ref()
+                .map(|cluster| cluster.name.clone())
+                .unwrap_or_default();
+            if let Some(cluster) = &task.ecs.cluster {
+                if cluster.status == "deleted" {
+                    removed_ecs_clusters.insert(cluster.name.clone());
+                }
+            }
+            for service in &task.ecs.services {
+                if service.status == "deleted" {
+                    removed_ecs_services.insert(format!("{cluster_name}/{}", service.name));
+                }
+            }
+            for item in &task.ecs.tasks {
+                if item.status == "deleted" {
+                    removed_ecs_tasks.insert(item.arn.clone());
+                }
+            }
+            for definition in &task.ecs.task_definitions {
+                if definition.status == "deleted" {
+                    removed_ecs_task_definitions.insert(definition.arn.clone());
+                }
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -605,6 +729,12 @@ impl<'a> PruneUseCase<'a> {
                 removed_event_buses.into_iter().collect(),
                 removed_event_rules.into_iter().collect(),
                 removed_event_targets.into_iter().collect(),
+            )
+            .with_removed_ecs(
+                removed_ecs_clusters.into_iter().collect(),
+                removed_ecs_services.into_iter().collect(),
+                removed_ecs_tasks.into_iter().collect(),
+                removed_ecs_task_definitions.into_iter().collect(),
             ))
     }
 }
@@ -1725,5 +1855,328 @@ mod tests {
         assert!(recorded_calls
             .iter()
             .any(|call| call == "cloud.delete_event_target:one-bus/one-rule/one-b-target"));
+    }
+
+    fn prune_ecs_record(sandbox: &str, cluster: &str, status: &str) -> EcsRecord {
+        use crate::domain::{
+            EcsClusterRecord, EcsContainerRecord, EcsPortRecord, EcsServiceRecord,
+            EcsTaskDefinitionRecord, EcsTaskRecord,
+        };
+        EcsRecord {
+            cluster: Some(EcsClusterRecord {
+                name: cluster.to_string(),
+                arn: format!("cluster-arn-{cluster}"),
+                status: status.to_string(),
+            }),
+            task_definitions: vec![EcsTaskDefinitionRecord {
+                family: "web".to_string(),
+                revision: 1,
+                arn: format!("td-{sandbox}"),
+                status: status.to_string(),
+            }],
+            services: vec![EcsServiceRecord {
+                family: "web".to_string(),
+                name: "web".to_string(),
+                arn: format!("svc-{sandbox}"),
+                task_definition: format!("td-{sandbox}"),
+                desired_count: 1,
+                running_count: 1,
+                pending_count: 0,
+                status: status.to_string(),
+            }],
+            tasks: vec![EcsTaskRecord {
+                family: "web".to_string(),
+                arn: format!("arn:aws:ecs:us-east-1:0:task/{cluster}/web-0"),
+                task_definition: format!("td-{sandbox}"),
+                service_arn: Some(format!("svc-{sandbox}")),
+                last_status: "RUNNING".to_string(),
+                desired_status: "RUNNING".to_string(),
+                status: status.to_string(),
+                containers: vec![EcsContainerRecord {
+                    name: "web".to_string(),
+                    image: "redis:7-alpine".to_string(),
+                    arn: None,
+                    runtime_id: None,
+                    last_status: "RUNNING".to_string(),
+                    health_status: Some("UNKNOWN".to_string()),
+                    exit_code: None,
+                    private_ip: None,
+                    ports: vec![EcsPortRecord {
+                        container_port: 18080,
+                        host_port: Some(18080),
+                        url: Some("http://127.0.0.1:18080".to_string()),
+                    }],
+                }],
+            }],
+        }
+    }
+
+    fn prune_record(id: &str, cluster: &str, status: &str) -> SandboxRecord {
+        let sandbox_id = SandboxId::new(id).expect("id");
+        SandboxRecord::new(sandbox_id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&sandbox_id))
+            .with_network("net-1", sandbox_network_name(&sandbox_id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_ecs(prune_ecs_record(id, cluster, status))
+    }
+
+    #[test]
+    fn prune_cleans_ecs_records_reports_removed_lists_and_removes_checkpoints() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new("ecs-1", "ministack-ecs-web-0-web", true, "running", None),
+            ContainerStatus::new(
+                "ecs-2",
+                "ministack-ecs-web-0-web-two",
+                true,
+                "running",
+                None,
+            )
+            .with_labels(std::collections::BTreeMap::from([
+                ("ministack".to_string(), "ecs".to_string()),
+                (
+                    "com.amazonaws.ecs.task-arn".to_string(),
+                    "arn:aws:ecs:us-east-1:0:task/cluster-two/web-0".to_string(),
+                ),
+            ])),
+        ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let mut sbx_one = prune_record("sbx-1", "cluster-one", "available");
+        sbx_one.resources = crate::domain::ResourcesRecord {
+            secrets: vec![crate::domain::SecretRecord {
+                name: "app/env".to_string(),
+                arn: "secret-arn".to_string(),
+                description: None,
+                local_dummy_credentials: false,
+                status: "available".to_string(),
+            }],
+            ..Default::default()
+        };
+        let sbx_two = prune_record("sbx-2", "cluster-two", "deleted");
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![sbx_one, sbx_two]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+        let report = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        )
+        .expect("prune succeeds");
+        assert_eq!(
+            report
+                .removed
+                .iter()
+                .map(SandboxId::as_str)
+                .collect::<Vec<_>>(),
+            vec!["sbx-1", "sbx-2"]
+        );
+        assert_eq!(
+            report.removed_ecs_clusters,
+            vec!["cluster-one".to_string(), "cluster-two".to_string()]
+        );
+        assert_eq!(
+            report.removed_ecs_services,
+            vec!["cluster-one/web".to_string(), "cluster-two/web".to_string()]
+        );
+        assert_eq!(
+            report.removed_ecs_tasks,
+            vec![
+                "arn:aws:ecs:us-east-1:0:task/cluster-one/web-0".to_string(),
+                "arn:aws:ecs:us-east-1:0:task/cluster-two/web-0".to_string()
+            ]
+        );
+        assert_eq!(
+            report.removed_ecs_task_definitions,
+            vec!["td-sbx-1".to_string(), "td-sbx-2".to_string()]
+        );
+        assert!(repository.list().expect("list").is_empty());
+        let events_list = events.events();
+        let kinds: Vec<(String, LifecycleEventKind)> = events_list
+            .iter()
+            .map(|event| (event.sandbox_id.as_str().to_string(), event.kind))
+            .collect();
+        assert!(kinds.contains(&("sbx-1".to_string(), LifecycleEventKind::EcsCleaned)));
+        assert!(kinds.contains(&("sbx-1".to_string(), LifecycleEventKind::ResourcesCleaned)));
+        assert!(!kinds.contains(&("sbx-2".to_string(), LifecycleEventKind::EcsCleaned)));
+        let pos = |sandbox: &str, kind: LifecycleEventKind| {
+            kinds
+                .iter()
+                .position(|item| item.0 == sandbox && item.1 == kind)
+                .expect("event")
+        };
+        assert!(
+            pos("sbx-1", LifecycleEventKind::EcsCleaned)
+                < pos("sbx-1", LifecycleEventKind::ResourcesCleaned)
+        );
+        assert!(
+            pos("sbx-1", LifecycleEventKind::ResourcesCleaned)
+                < pos("sbx-1", LifecycleEventKind::SandboxPruned)
+        );
+        assert!(pos("sbx-2", LifecycleEventKind::SandboxPruned) > 0);
+        let logged = calls.snapshot();
+        let first_ecs_delete = logged
+            .iter()
+            .position(|call| call == "cloud.delete_ecs_service:cluster-one:web")
+            .expect("ecs delete");
+        let secret_delete = logged
+            .iter()
+            .position(|call| call == "cloud.delete_secret:app/env")
+            .expect("secret delete");
+        let prune_call = logged
+            .iter()
+            .position(|call| call == "runtime.prune_by_label:ether.managed=true")
+            .expect("prune");
+        assert!(
+            first_ecs_delete < secret_delete && secret_delete < prune_call,
+            "{logged:?}"
+        );
+        assert!(!logged
+            .iter()
+            .any(|call| call == "cloud.delete_ecs_service:cluster-two:web"));
+        assert!(logged
+            .contains(&"runtime.stop_and_remove_container:ministack-ecs-web-0-web".to_string()));
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ministack-ecs-web-0-web-two".to_string()
+        ));
+
+        let no_ecs_calls = CallLog::new();
+        let no_ecs_runtime = RecordingRuntime::new(no_ecs_calls.clone());
+        let no_ecs_cloud = RecordingCloudProvisioner::new(no_ecs_calls.clone());
+        let mut no_ecs_repository =
+            RecordingRepository::new(no_ecs_calls.clone()).with_records(vec![SandboxRecord::new(
+                SandboxId::new("plain").expect("id"),
+                SandboxState::Stopped,
+            )]);
+        let mut no_ecs_events = RecordingEventSink::new(no_ecs_calls.clone());
+        let report = block_on(
+            PruneUseCase::new(
+                Some(&no_ecs_runtime),
+                &mut no_ecs_repository,
+                &mut no_ecs_events,
+                &clock,
+            )
+            .with_cloud(&no_ecs_cloud)
+            .execute(PruneScope::All),
+        )
+        .expect("plain prune");
+        assert!(report.removed_ecs_clusters.is_empty());
+        assert!(report.removed_ecs_services.is_empty());
+        assert!(report.removed_ecs_tasks.is_empty());
+        assert!(report.removed_ecs_task_definitions.is_empty());
+        assert!(!no_ecs_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.contains("ecs")));
+    }
+
+    #[test]
+    fn prune_ecs_failure_keeps_checkpoint_emits_error_and_still_cleans_others() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new("ecs-a", "ministack-ecs-web-0-web", true, "running", None),
+            ContainerStatus::new("ecs-b", "ministack-ecs-web-0-web", true, "running", None),
+        ]);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_ecs_delete_error("cluster:cluster-a", "cluster delete failed");
+        let record_a = prune_record("sbx-a", "cluster-a", "available");
+        let record_b = prune_record("sbx-b", "cluster-b", "available");
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![record_a.clone(), record_b]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+        let result = block_on(
+            PruneUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        );
+        let error = result.expect_err("prune fails for sbx-a");
+        assert!(
+            error.to_string().contains("cluster delete failed"),
+            "{error}"
+        );
+        let events_list = events.events();
+        assert_eq!(
+            events_list
+                .iter()
+                .filter(|event| event.sandbox_id.as_str() == "sbx-a"
+                    && event.kind == LifecycleEventKind::SandboxError)
+                .count(),
+            1
+        );
+        assert!(!events_list
+            .iter()
+            .any(|event| event.sandbox_id.as_str() == "sbx-a"
+                && event.kind == LifecycleEventKind::SandboxPruned));
+        assert!(events_list
+            .iter()
+            .any(|event| event.sandbox_id.as_str() == "sbx-b"
+                && event.kind == LifecycleEventKind::EcsCleaned));
+        assert!(events_list
+            .iter()
+            .any(|event| event.sandbox_id.as_str() == "sbx-b"
+                && event.kind == LifecycleEventKind::SandboxPruned));
+        let remaining = repository.list().expect("list");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id.as_str(), "sbx-a");
+        assert_eq!(
+            remaining[0].ecs.cluster.as_ref().map(|c| c.status.as_str()),
+            Some("available")
+        );
+        let logged = calls.snapshot();
+        assert!(logged.contains(&"cloud.delete_ecs_cluster:cluster-a".to_string()));
+        assert!(logged.contains(&"cloud.delete_ecs_cluster:cluster-b".to_string()));
+        assert!(logged
+            .contains(&"runtime.stop_and_remove_container:ministack-ecs-web-0-web".to_string()));
+
+        let sweep_calls = CallLog::new();
+        let sweep_runtime = RecordingRuntime::new(sweep_calls.clone())
+            .with_list_containers(vec![ContainerStatus::new(
+                "ecs-a",
+                "ministack-ecs-web-0-web",
+                true,
+                "running",
+                None,
+            )])
+            .with_list_error_on_call(0);
+        let sweep_cloud = RecordingCloudProvisioner::new(sweep_calls.clone());
+        let mut sweep_repository =
+            RecordingRepository::new(sweep_calls.clone()).with_records(vec![
+                prune_record("sbx-a", "cluster-a", "available"),
+                prune_record("sbx-b", "cluster-b", "available"),
+            ]);
+        let mut sweep_events = RecordingEventSink::new(sweep_calls.clone());
+        let result = block_on(
+            PruneUseCase::new(
+                Some(&sweep_runtime),
+                &mut sweep_repository,
+                &mut sweep_events,
+                &clock,
+            )
+            .with_cloud(&sweep_cloud)
+            .with_endpoint_url("http://localhost:4566")
+            .execute(PruneScope::All),
+        );
+        assert!(result.is_err());
+        assert!(sweep_events
+            .events()
+            .iter()
+            .any(|event| event.sandbox_id.as_str() == "sbx-a"
+                && event.kind == LifecycleEventKind::SandboxError));
+        assert!(sweep_events
+            .events()
+            .iter()
+            .any(|event| event.sandbox_id.as_str() == "sbx-b"
+                && event.kind == LifecycleEventKind::SandboxPruned));
+        assert_eq!(sweep_repository.list().expect("list").len(), 1);
+        assert_eq!(
+            sweep_repository.list().expect("list")[0].id.as_str(),
+            "sbx-a"
+        );
     }
 }

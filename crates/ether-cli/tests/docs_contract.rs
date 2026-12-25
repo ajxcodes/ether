@@ -431,3 +431,60 @@ fn readme_documents_messaging_resources_and_redaction() {
         assert!(readme.contains(token), "README.md must contain {token:?}");
     }
 }
+
+#[test]
+fn readme_documents_ecs_configuration_operations_and_lifecycle() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "[services.ecs]",
+        "task_definitions",
+        "cluster_name",
+        "subnets",
+        "security_groups",
+        "desired_count",
+        "launch",
+        "network_mode",
+        "awsvpc",
+        "essential",
+        "health_check",
+        "command",
+        "env",
+        "secrets",
+        "valueFrom",
+        "CreateCluster",
+        "DescribeClusters",
+        "DeleteCluster",
+        "RegisterTaskDefinition",
+        "DescribeTaskDefinition",
+        "DeregisterTaskDefinition",
+        "CreateService",
+        "DescribeServices",
+        "UpdateService",
+        "DeleteService",
+        "RunTask",
+        "DescribeTasks",
+        "ListTasks",
+        "StopTask",
+        "ECS_CLUSTER",
+        "ECS_CLUSTER_ARN",
+        "ECS_TASK_DEFINITION_",
+        "ECS_SERVICE_",
+        "ECS_TASK_",
+        "ECS_SERVICE_URL_",
+        "ECS_PROVISIONED",
+        "ECS_CLEANED",
+        "removed_ecs_clusters",
+        "removed_ecs_services",
+        "removed_ecs_tasks",
+        "removed_ecs_task_definitions",
+        "ministack.instance",
+        "ministack-ecs-",
+        "DOCKER_NETWORK",
+        "ether-net-",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+    assert!(!readme.contains("TODO"), "README.md must not contain TODO");
+    assert!(!readme.contains("TBD"), "README.md must not contain TBD");
+    assert!(!readme.contains("..."), "README.md must not contain ...");
+}

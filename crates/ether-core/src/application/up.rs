@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::ecs::{cleanup_ecs, provision_ecs, sweep_ecs_containers};
 use super::lifecycle;
 use super::resources::{cleanup_resources, provision_resources};
 use crate::domain::{
@@ -160,6 +161,17 @@ impl<'a> UpUseCase<'a> {
             }
             _ => None,
         };
+        let ecs_config = manifest
+            .services()
+            .ecs()
+            .filter(|ecs| ecs.enabled())
+            .cloned();
+        if ecs_config.is_some() && !nested.nested_containers() {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].nested_containers must be true when [services.ecs] is enabled"
+                    .to_string(),
+            ));
+        }
         let container_name = ministack_container_name(&id);
         let network_name = sandbox_network_name(&id);
         let port = manifest.ministack().port();
@@ -215,6 +227,9 @@ impl<'a> UpUseCase<'a> {
             || !resources.event_targets().is_empty()
         {
             require_service("eventbridge");
+        }
+        if ecs_config.is_some() {
+            require_service("ecs");
         }
         drop(require_service);
         let mut env = BTreeMap::new();
@@ -540,6 +555,33 @@ impl<'a> UpUseCase<'a> {
             }
         }
         if phase_error.is_none() {
+            if let Some(config) = ecs_config.as_ref() {
+                if let Err(error) = provision_ecs(
+                    self.cloud,
+                    &endpoint,
+                    &id,
+                    config,
+                    &record.resources,
+                    &mut record.ecs,
+                ) {
+                    phase_error = Some(error);
+                } else if let Err(error) = self.repository.save(&record) {
+                    phase_error = Some(error);
+                }
+            }
+        }
+        if phase_error.is_none() && ecs_config.is_some() && !record.ecs.is_empty() {
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::EcsProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                Some(record.ecs.event_detail_json()),
+            ) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() {
             if let Err(error) = self.emit_event(
                 &id,
                 LifecycleEventKind::SeedCompleted,
@@ -680,6 +722,11 @@ impl<'a> UpUseCase<'a> {
         }
         secrets.extend_from_slice(resource_secrets);
         let failure = self.fail_event_redacted(id, start_ms, error, &secrets);
+        if !record.ecs.is_empty() {
+            let _ = cleanup_ecs(self.cloud, endpoint, &mut record.ecs, true);
+            let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
+            record.ecs.mark_failed();
+        }
         if let Some(request) = database_request {
             let _ = self
                 .cloud
@@ -722,7 +769,15 @@ impl<'a> UpUseCase<'a> {
             record.resources.mark_failed();
         }
         let _ = self.runtime.stop_and_remove_container(container_name).await;
+        if !record.ecs.is_empty() {
+            let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
+        }
         let _ = self.runtime.remove_network(network_name).await;
+        if !record.ecs.is_empty() {
+            let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
+            let _ = cleanup_ecs(self.cloud, endpoint, &mut record.ecs, true);
+            record.ecs.mark_failed();
+        }
         record.state = SandboxState::Failed;
         if let Some(database) = record.database.as_mut() {
             database.status = "failed".to_string();
@@ -2452,5 +2507,493 @@ mod tests {
         assert!(!recorded_events.iter().any(|event| event.kind
             == LifecycleEventKind::ResourcesProvisioned
             || event.kind == LifecycleEventKind::SeedCompleted));
+    }
+
+    fn ecs_manifest(
+        services: &[&str],
+        nested: bool,
+        ecs: crate::domain::EcsConfig,
+        with_secret: bool,
+    ) -> EtherManifest {
+        let nested_config = NestedContainerConfig::new(
+            nested, 15432, 16379, 14571, false, false, "local", false, false, false,
+        )
+        .expect("nested");
+        let ministack = MiniStackConfig::new(
+            true,
+            "ministackorg/ministack:latest",
+            i64::from(MINISTACK_CONTAINER_PORT),
+            services.iter().map(|item| (*item).to_string()).collect(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("ministack")
+        .with_nested(nested_config);
+        let resources = if with_secret {
+            crate::domain::ResourcesConfig::new(
+                vec![
+                    crate::domain::SecretConfig::new("app/known", None, "secret-value")
+                        .expect("secret"),
+                ],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("resources")
+        } else {
+            crate::domain::ResourcesConfig::default()
+        };
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox"),
+            CloudConfig::new(ministack),
+            ServicesConfig::new(None, None).with_ecs(Some(ecs)),
+            None,
+        )
+        .with_resources(resources)
+    }
+
+    fn sample_ecs_config() -> crate::domain::EcsConfig {
+        use crate::domain::{
+            EcsConfig, EcsContainerConfig, EcsHealthCheckConfig, EcsTaskDefinitionConfig,
+        };
+        let mut env = BTreeMap::new();
+        env.insert("B".to_string(), "2".to_string());
+        env.insert("A".to_string(), "1".to_string());
+        let mut secrets = BTreeMap::new();
+        secrets.insert("KNOWN".to_string(), "app/known".to_string());
+        let alpha_container = EcsContainerConfig::from_parts(
+            "worker",
+            "redis:7-alpine",
+            vec![
+                "redis-server".to_string(),
+                "--save".to_string(),
+                String::new(),
+            ],
+            env,
+            secrets,
+            vec![18081, 6379],
+            true,
+            Some(
+                EcsHealthCheckConfig::new(
+                    vec!["CMD-SHELL".to_string(), "true".to_string()],
+                    Some(10),
+                    Some(2),
+                    Some(4),
+                    Some(1),
+                )
+                .expect("health"),
+            ),
+        )
+        .expect("alpha container");
+        let beta_container = EcsContainerConfig::from_parts(
+            "web",
+            "redis:7-alpine",
+            Vec::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![18080],
+            true,
+            None,
+        )
+        .expect("beta container");
+        let alpha = EcsTaskDefinitionConfig::from_parts(
+            "alpha",
+            Some("run".to_string()),
+            Some(1),
+            None,
+            Some(256),
+            Some(512),
+            vec![alpha_container],
+        )
+        .expect("alpha");
+        let beta = EcsTaskDefinitionConfig::from_parts(
+            "beta",
+            Some("service".to_string()),
+            Some(1),
+            None,
+            None,
+            None,
+            vec![beta_container],
+        )
+        .expect("beta");
+        EcsConfig::new(true, None, Vec::new(), Vec::new(), vec![beta, alpha]).expect("ecs config")
+    }
+
+    #[test]
+    fn up_provisions_ecs_in_deterministic_order_and_emits_ecs_provisioned() {
+        use crate::domain::{EcsContainerDefinitionRequest, EcsLaunchRequest};
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = ecs_manifest(&["s3", "dynamodb"], true, sample_ecs_config(), true);
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds with ecs");
+
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let resources_position = position("events.emit:RESOURCES_PROVISIONED");
+        let cluster_position = position("cloud.ensure_ecs_cluster:ether-sbx-1");
+        let alpha_td_position = position("cloud.ensure_ecs_task_definition:alpha");
+        let beta_td_position = position("cloud.ensure_ecs_task_definition:beta");
+        let alpha_run_position = position("cloud.run_ecs_tasks:alpha:1");
+        let alpha_wait_position = position("cloud.wait_until_ecs_tasks_running:ether-sbx-1:1");
+        let beta_service_position = position("cloud.ensure_ecs_service:beta:1");
+        let beta_wait_position = position("cloud.wait_until_ecs_service_ready:ether-sbx-1:beta:1");
+        let ecs_event_position = position("events.emit:ECS_PROVISIONED");
+        let seed_position = position("events.emit:SEED_COMPLETED");
+        assert!(resources_position < cluster_position, "{logged:?}");
+        assert!(cluster_position < alpha_td_position, "{logged:?}");
+        assert!(alpha_td_position < beta_td_position, "{logged:?}");
+        assert!(beta_td_position < alpha_run_position, "{logged:?}");
+        assert!(alpha_run_position < alpha_wait_position, "{logged:?}");
+        assert!(alpha_wait_position < beta_service_position, "{logged:?}");
+        assert!(beta_service_position < beta_wait_position, "{logged:?}");
+        assert!(beta_wait_position < ecs_event_position, "{logged:?}");
+        assert!(ecs_event_position < seed_position, "{logged:?}");
+
+        let spec = runtime.captured_spec().expect("spec");
+        assert_eq!(
+            spec.env.get("SERVICES").map(String::as_str),
+            Some("s3,dynamodb,secretsmanager,ecs")
+        );
+        let requests = cloud.captured_ecs_task_definition_requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|item| item.family.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        let alpha = &requests[0];
+        assert_eq!(alpha.cpu, Some(256));
+        assert_eq!(alpha.memory, Some(512));
+        let container: &EcsContainerDefinitionRequest = &alpha.containers[0];
+        assert_eq!(
+            container.secrets,
+            vec![(
+                "KNOWN".to_string(),
+                "arn:aws:secretsmanager:us-east-1:000000000000:secret:app/known".to_string()
+            )]
+        );
+        assert_eq!(
+            container.environment,
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string())
+            ]
+        );
+        assert_eq!(container.ports, vec![6379, 18081]);
+        let health = container.health_check.as_ref().expect("health");
+        assert_eq!(health.interval_seconds, 10);
+        assert_eq!(health.timeout_seconds, 2);
+        assert_eq!(health.retries, 4);
+        assert_eq!(health.start_period_seconds, 1);
+        let launch_requests: Vec<EcsLaunchRequest> = cloud.captured_ecs_launch_requests();
+        assert_eq!(launch_requests.len(), 2);
+        for launch in &launch_requests {
+            assert_eq!(launch.cluster, "ether-sbx-1");
+            assert_eq!(launch.subnets, vec!["subnet-ether-sbx-1".to_string()]);
+            assert_eq!(launch.security_groups, vec!["sg-ether-sbx-1".to_string()]);
+            assert_eq!(launch.desired_count, 1);
+        }
+        assert_eq!(
+            launch_requests[0].task_definition,
+            "arn:aws:ecs:us-east-1:000000000000:task-definition/alpha:1"
+        );
+        assert_eq!(
+            launch_requests[1].task_definition,
+            "arn:aws:ecs:us-east-1:000000000000:task-definition/beta:1"
+        );
+        assert!(launch_requests[1].service_name.is_some());
+
+        assert_eq!(
+            record.ecs.cluster.as_ref().map(|c| c.name.as_str()),
+            Some("ether-sbx-1")
+        );
+        assert_eq!(
+            record
+                .ecs
+                .task_definitions
+                .iter()
+                .map(|item| item.family.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(record.ecs.services.len(), 1);
+        assert_eq!(record.ecs.services[0].name, "beta");
+        assert_eq!(record.ecs.tasks.len(), 2);
+        assert_eq!(record.ecs.tasks[0].family, "alpha");
+        assert_eq!(record.ecs.tasks[1].family, "beta");
+        assert!(record.ecs.tasks[0].service_arn.is_none());
+        assert!(record.ecs.tasks[1].service_arn.is_some());
+        assert_eq!(
+            record.ecs.tasks[0].containers[0].ports[1].url.as_deref(),
+            Some("http://127.0.0.1:18081")
+        );
+        assert_eq!(
+            record.ecs.tasks[1].containers[0].ports[0].url.as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+        let recorded_events = events.events();
+        let ecs_event = recorded_events
+            .iter()
+            .find(|event| event.kind == LifecycleEventKind::EcsProvisioned)
+            .expect("ecs event");
+        assert_eq!(
+            ecs_event.detail.as_deref(),
+            Some(record.ecs.event_detail_json().as_str())
+        );
+        let kinds: Vec<LifecycleEventKind> =
+            recorded_events.iter().map(|event| event.kind).collect();
+        assert!(
+            kinds
+                .iter()
+                .position(|kind| *kind == LifecycleEventKind::ResourcesProvisioned)
+                < kinds
+                    .iter()
+                    .position(|kind| *kind == LifecycleEventKind::EcsProvisioned)
+        );
+        assert!(
+            kinds
+                .iter()
+                .position(|kind| *kind == LifecycleEventKind::EcsProvisioned)
+                < kinds
+                    .iter()
+                    .position(|kind| *kind == LifecycleEventKind::SeedCompleted)
+        );
+        let checkpoint_raw = format!("{:?}", record.ecs);
+        assert!(!checkpoint_raw.contains("secret-value"), "{checkpoint_raw}");
+        assert!(!format!("{:?}", recorded_events).contains("secret-value"));
+        let saved = repository
+            .load(&SandboxId::new("sbx-1").expect("id"))
+            .expect("load")
+            .expect("saved");
+        assert!(!saved.ecs.is_empty());
+    }
+
+    #[test]
+    fn up_ecs_failure_cleans_partial_resources_and_sweeps_task_containers() {
+        use crate::domain::{
+            ContainerStatus, EcsConfig, EcsContainerConfig, EcsTaskDefinitionConfig,
+        };
+        let calls = CallLog::new();
+        let mut task_labels = BTreeMap::new();
+        task_labels.insert("ministack".to_string(), "ecs".to_string());
+        task_labels.insert("ministack.instance".to_string(), "sbx-1:4566".to_string());
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "ecs-1",
+                "ministack-ecs-alpha-0-worker",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new("ecs-2", "ministack-ecs-created", false, "created", None)
+                .with_labels(task_labels),
+            ContainerStatus::new("other", "unrelated", true, "running", None),
+        ]);
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_ecs_wait_error("wait failed secret-value")
+            .with_ecs_delete_error("cluster:ether-sbx-1", "cluster delete failed");
+        let config = EcsConfig::new(
+            true,
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![EcsTaskDefinitionConfig::from_parts(
+                "alpha",
+                Some("run".to_string()),
+                Some(1),
+                None,
+                None,
+                None,
+                vec![EcsContainerConfig::from_parts(
+                    "worker",
+                    "redis:7-alpine",
+                    Vec::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    vec![18081],
+                    true,
+                    None,
+                )
+                .expect("container")],
+            )
+            .expect("task def")],
+        )
+        .expect("ecs");
+        let manifest = ecs_manifest(&["s3", "dynamodb"], true, config, true);
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        let error = result.expect_err("ecs launch fails");
+        assert!(!error.to_string().contains("secret-value"), "{error}");
+        let logged = calls.snapshot();
+        assert!(logged.contains(&"cloud.stop_ecs_task:ether-sbx-1:arn:aws:ecs:us-east-1:000000000000:task/ether-sbx-1/alpha-0".to_string()));
+        assert!(logged.contains(&"cloud.deregister_ecs_task_definition:arn:aws:ecs:us-east-1:000000000000:task-definition/alpha:1".to_string()));
+        assert!(logged.contains(&"cloud.delete_ecs_cluster:ether-sbx-1".to_string()));
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ministack-ecs-alpha-0-worker".to_string()
+        ));
+        assert!(
+            logged.contains(&"runtime.stop_and_remove_container:ministack-ecs-created".to_string())
+        );
+        assert!(!logged.contains(&"runtime.stop_and_remove_container:unrelated".to_string()));
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string()
+        ));
+        assert!(logged.contains(&"runtime.remove_network:ether-net-sbx-1".to_string()));
+        let recorded_events = events.events();
+        assert_eq!(
+            recorded_events
+                .iter()
+                .filter(|event| event.kind == LifecycleEventKind::SandboxError)
+                .count(),
+            1
+        );
+        assert!(!recorded_events
+            .iter()
+            .any(|event| event.kind == LifecycleEventKind::EcsProvisioned
+                || event.kind == LifecycleEventKind::SeedCompleted));
+        assert!(!format!("{:?}", recorded_events).contains("secret-value"));
+        let saved = repository
+            .load(&SandboxId::new("sbx-1").expect("id"))
+            .expect("load")
+            .expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        assert_eq!(
+            saved.ecs.cluster.as_ref().map(|c| c.status.as_str()),
+            Some("failed")
+        );
+        assert!(saved
+            .ecs
+            .task_definitions
+            .iter()
+            .all(|item| item.status == "deleted"));
+        assert!(saved.ecs.tasks.iter().all(|item| item.status == "deleted"));
+    }
+
+    #[test]
+    fn up_ecs_requires_nested_containers_and_auto_adds_ecs_service_once() {
+        use crate::domain::{EcsConfig, EcsContainerConfig, EcsTaskDefinitionConfig};
+        let ecs = |enabled: bool| {
+            EcsConfig::new(
+                enabled,
+                None,
+                Vec::new(),
+                Vec::new(),
+                vec![EcsTaskDefinitionConfig::from_parts(
+                    "alpha",
+                    Some("run".to_string()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    vec![EcsContainerConfig::from_parts(
+                        "c",
+                        "redis:7-alpine",
+                        Vec::new(),
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                        Vec::new(),
+                        true,
+                        None,
+                    )
+                    .expect("container")],
+                )
+                .expect("task def")],
+            )
+            .expect("ecs")
+        };
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = ecs_manifest(&["s3", "dynamodb"], false, ecs(true), false);
+        let result = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        );
+        let error = result.expect_err("nested required");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains("[cloud.ministack].nested_containers"),
+            "{message}"
+        );
+        assert!(message.contains("[services.ecs]"), "{message}");
+        assert!(calls.snapshot().is_empty());
+
+        for (services, expected) in [
+            (vec!["s3", "dynamodb"], "s3,dynamodb,secretsmanager,ecs"),
+            (vec!["s3", "ecs"], "s3,ecs,secretsmanager"),
+        ] {
+            let calls = CallLog::new();
+            let runtime = RecordingRuntime::new(calls.clone());
+            let mut repository = RecordingRepository::new(calls.clone());
+            let mut events = RecordingEventSink::new(calls.clone());
+            let cloud = RecordingCloudProvisioner::new(calls.clone());
+            let manifest = ecs_manifest(&services, true, ecs(true), true);
+            block_on(
+                UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                    .execute(&manifest),
+            )
+            .expect("up succeeds");
+            let spec = runtime.captured_spec().expect("spec");
+            let actual = spec
+                .env
+                .get("SERVICES")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if services.contains(&"ecs") {
+                assert_eq!(actual.matches("ecs").count(), 1, "{actual}");
+                assert_eq!(actual, "s3,ecs,secretsmanager");
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = ecs_manifest(&["s3", "dynamodb"], true, ecs(false), false);
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("disabled ecs succeeds");
+        assert!(record.ecs.is_empty());
+        let spec = runtime.captured_spec().expect("spec");
+        assert_eq!(
+            spec.env.get("SERVICES").map(String::as_str),
+            Some("s3,dynamodb")
+        );
+        assert!(!calls.snapshot().iter().any(|call| call.contains("ecs")));
+        assert!(!events.events().iter().any(|event| matches!(
+            event.kind,
+            LifecycleEventKind::EcsProvisioned | LifecycleEventKind::EcsCleaned
+        )));
     }
 }
