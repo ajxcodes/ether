@@ -69,29 +69,39 @@ Feature flags and build constraints:
    statements), optional ElastiCache provisioning (`ensure_cache_instance`,
    `wait_until_cache_available`, nested published-port discovery, endpoint
    resolution), `SandboxStateRepository::save`, and `EventSink::emit`.
-4. `DownUseCase` deletes any RDS instance through `DeleteDBInstance` and any
-   cache instances through `DeleteCacheCluster` or `DeleteReplicationGroup`,
-   verifies nested RDS and `ministack-elasticache` containers are gone,
-   stops/removes the container and network, marks checkpoint database/cache
-   records `deleted`, saves a `STOPPED` checkpoint, and emits
-   `SANDBOX_STOPPED`.
+4. `DownUseCase` deletes cloud resources in reverse order (API Gateway,
+   Lambda, OpenSearch, ECS, resources, cache, database) while collecting
+   failures, runs the shared nested cleanup sweep, stops/removes the sandbox
+   container and network, verifies nested cleanup after MiniStack stop
+   (containers, networks, owned volumes), marks checkpoint service records
+   `deleted`, saves a `STOPPED` checkpoint, and emits cleaned events,
+   `NESTED_CLEANUP_VERIFIED`, and `SANDBOX_STOPPED`. A reachable MiniStack
+   delete failure keeps the checkpoint retryable and emits `SANDBOX_ERROR`; a
+   missing/stopped MiniStack falls back to verified runtime cleanup.
 5. `StatusUseCase` inspects the container, probes endpoint health, reconciles
    the checkpoint, describes the optional RDS instance and optional Redis and
    Memcached cache records (`available`, `missing`, `unknown`, or `deleted`)
    without failing status on describe errors, and emits no events.
-6. `PruneUseCase` deletes pending RDS instances via `DeleteDBInstance` and
-   pending cache clusters/replication groups before runtime pruning, removes
-   managed/orphaned containers, nested RDS and ElastiCache containers,
-   networks, and checkpoints, reports `removed_rds_instances` and
-   `removed_cache_instances`, keeps the append-only event file, and emits
-   `SANDBOX_PRUNED` per successful sandbox.
+6. `PruneUseCase` discovers managed sandbox ids from checkpoints and runtime
+   `ether.sandbox`/`ministack.instance` labels, cleans cloud resources in
+   reverse dependency order, runs nested cleanup sweeps, stops/removes
+   managed/orphaned containers and networks, verifies post-stop cleanup and
+   owned volumes, removes successful checkpoints, reports `removed_*` lists,
+   keeps the append-only event file, and emits `SANDBOX_PRUNED` only after
+   verification passes. Failed checkpoints remain retryable with
+   `SANDBOX_ERROR`; unrelated user or other-sandbox resources are preserved.
 
 Event sink: `JsonlSandboxEventSink` appends one compact JSON object per line to
 `.ether/sandboxes/<sandbox-id>.events.jsonl` with key order `schema_version`,
 `sandbox_id`, `kind`, `timestamp`, `duration_ms`, `detail`. Event kinds are
 `SANDBOX_INITIALIZED`, `IMAGE_VERIFIED`, `CONTAINER_STARTED`,
-`HEALTHCHECK_PASSED`, `SEED_COMPLETED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`,
-and `SANDBOX_ERROR`.
+`HEALTHCHECK_PASSED`, `DATABASE_PROVISIONED`, `CACHE_PROVISIONED`,
+`SEED_COMPLETED`, `RESOURCES_PROVISIONED`, `ECS_PROVISIONED`,
+`OPENSEARCH_PROVISIONED`, `LAMBDA_PROVISIONED`, `API_GATEWAY_PROVISIONED`,
+`API_GATEWAY_CLEANED`, `LAMBDA_CLEANED`, `OPENSEARCH_CLEANED`, `ECS_CLEANED`,
+`RESOURCES_CLEANED`, `CACHE_CLEANED`, `DATABASE_CLEANED`,
+`NESTED_CLEANUP_VERIFIED`, `SANDBOX_STOPPED`, `SANDBOX_PRUNED`, and
+`SANDBOX_ERROR`.
 
 State repository: `FileSandboxStateRepository` stores checkpoints at
 `.ether/sandboxes/<sandbox-id>.json` with `schema_version = 1`, sandbox state,
@@ -414,15 +424,84 @@ Gateway, Lambda, and OpenSearch in reverse order with container sweeps, emit
 API Gateway/Lambda metadata through; checkpoints store service mesh records
 without Lambda env values or ZIP bytes.
 
+## Nested Cleanup, Reaper Verification, and Ownership
+
+`domain::runtime` defines `NetworkStatus` (`id`, `name`, `labels`) and
+`VolumeStatus` (`name`, `labels`) values, and `ports::ContainerRuntime` exposes
+default-compatible `list_networks`, `list_volumes`, and `remove_volume` methods.
+`SocketContainerRuntime` implements Docker/Podman API `GET /networks`,
+`GET /volumes`, and percent-encoded `DELETE /volumes/<name>` (404 success), and
+removes containers with `?v=1` so anonymous nested volumes are released; `WslcRuntime`
+inherits empty defaults. Pure ownership predicates in `domain::sandbox`
+(`container_owned_by_sandbox_with_identifiers`,
+`network_owned_by_sandbox_with_identifiers`,
+`volume_owned_by_sandbox_with_identifiers`) scope cleanup to a sandbox id using
+`ministack.instance=<sandbox>:4566`, `ether.managed=true` + `ether.sandbox=<id>`,
+exact `ether-net-<id>` names, legacy sandbox name prefixes, and checkpoint
+identifiers (RDS/cache/OpenSearch/ECS/Lambda) matched only on managed resource
+prefixes (`ministack-`, `ether-`, `ether-sandbox-`, `codeloop-sandbox-`) for
+containers/networks/volumes. Default Docker networks (`bridge`, `host`, `none`)
+and unlabeled user resources are never owned, even when their names merely
+contain a service, Lambda, or API identifier token (for example
+`user-echo-helper` or `user-api-service`); an
+`ministack.instance=other:4566` or `ether.sandbox=other` label excludes the
+resource from the current sandbox even when names share service prefixes.
+
+`application::nested_cleanup` builds a `NestedCleanupTarget` from a
+`SandboxRecord`/`SandboxId` and orchestrates the deterministic sweep order:
+cloud API deletes first, runtime nested container sweep (including externally
+killed/exited containers), owned non-sandbox network removal, MiniStack
+container stop/remove, sandbox network removal, post-stop
+`verify_nested_cleanup_after_ministack_stop` re-list/re-remove/verify pass, and
+owned volume sweep/verification. Lists and reports are lexicographically sorted;
+residual owned resources return a retryable `EtherError::Runtime` naming the
+remaining resources instead of over-deleting. Bounded remove retries handle
+transient runtime errors. `up` failure paths share the same cleanup helper so
+failed/partial provisioning leaves zero nested containers, networks, or volumes;
+`down` and `prune` treat a missing/stopped MiniStack with a verified runtime
+sweep as already cleaned, while a reachable MiniStack delete failure keeps
+retryable checkpoints and emits `SANDBOX_ERROR`. All service events and errors
+pass through `application::redaction` (`redact_text`, `redact_error`,
+`redact_detail`) so custom passwords, cache auth tokens, secret values/value_env,
+Lambda env values, and ECS container env values never appear in events, JSON,
+or checkpoints.
+
+## Smoke Fixtures, CI, and Codeloop Consumer Contract
+
+The tracked reference fixture `examples/fullstack-smoke/` (manifest, SQL
+migrations, stdlib-only Python clients, Lambda handler, worker, web page, and
+README) exercises the emitted `ether up --json` env/resources bindings end to
+end: RDS Postgres migrations/read-write, Redis/Memcached, Secrets Manager, S3,
+SQS (+FIFO), SNS→SQS, EventBridge, worker processing, OpenSearch, API Gateway v2
+→ Lambda proxy, direct Lambda invoke, and the ECS task/service binding.
+`scripts/smoke-fullstack.sh` runs the fixture in a temporary sandbox with bounded
+timeouts, teardown via `ether down --json` and `ether prune --all --json`, secret
+leak assertions, and zero-orphan container/network/volume checks by name,
+`ether.managed=true`, and `ministack.instance=fullstack:4566`.
+`scripts/smoke-cleanup-recovery.sh` covers failed/partial `up`, externally killed
+nested containers, MiniStack crashes, and unrelated user sentinel preservation.
+`scripts/smoke-container.sh` keeps the full per-service live matrix and volume/
+label orphan assertions. `.github/workflows/ci.yml` runs `lint`, `test` (oss and
+pro), `smoke` (oss and pro), `container-smoke`, and `fullstack-smoke` (including
+cleanup recovery) on `pull_request` for `main`, `phase/**`, and `feature/**`, and
+`tag.needs` includes all smoke jobs. `docs/codeloop-smoke-hooks.md` documents the
+codeloop (#100) consumer contract for `ether up --json` env bindings, real
+service up/down/prune, migration from live cloud endpoints, `--worktree` and
+sandbox scoping, and stable redacted outputs for codedeck coverage.
+
 ## Release and Versioning
 
-- Workspace version is `0.1.0` in `Cargo.toml` `[workspace.package]`; both crates
+- Workspace version is `0.1.5` in `Cargo.toml` `[workspace.package]`; both crates
   inherit it with `version.workspace = true` and `Cargo.lock` pins `ether-cli`
-  and `ether-core` at `0.1.0`.
-- `.codeloop/phases/phase-1.json` targets `0.1.0` with `tagPrefix = "v"` and
+  and `ether-core` at `0.1.5`. The workspace version in `Cargo.toml`/`Cargo.lock`
+  is the release source of truth.
+- `.codeloop/phases/phase-1-5.json` targets `0.1.5` with `tagPrefix = "v"` and
   `tagPolicy = "required"`, base branch `main`, collector branch
+  `phase/1-5-service-mesh`; `.codeloop/phases/phase-1.json` remains the
+  historical `0.1.0` Phase 1 contract with collector branch
   `phase/1-core-scaffold`.
 - `.github/workflows/ci.yml` runs `lint`, `test` (oss and pro), `smoke` (oss and
-  pro), and `container-smoke`; the `tag` job runs on pushes to `main` after all
-  four gates and uses `ajxcodes/auto-tag` with `default-bump: patch`,
-  `package-json: 'false'`, and `create-release: 'true'` to publish `v0.1.0`.
+  pro), `container-smoke`, and `fullstack-smoke`; the `tag` job runs on pushes to
+  `main` after all five gates and uses `ajxcodes/auto-tag` with
+  `default-bump: patch`, `package-json: 'false'`, and `create-release: 'true'`
+  to publish `v0.1.5`.

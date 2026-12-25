@@ -194,8 +194,8 @@ fn release_version_and_v0_1_0_tag_contract() {
     assert!(
         workspace_package
             .lines()
-            .any(|line| line.trim() == "version = \"0.1.0\""),
-        "workspace package version must be 0.1.0: {workspace_package}"
+            .any(|line| line.trim() == "version = \"0.1.5\""),
+        "workspace package version must be 0.1.5: {workspace_package}"
     );
 
     for manifest_path in [
@@ -211,10 +211,10 @@ fn release_version_and_v0_1_0_tag_contract() {
 
     let lock = read_repo_file("Cargo.lock");
     for crate_name in ["ether-cli", "ether-core"] {
-        let expected = format!("name = \"{crate_name}\"\nversion = \"0.1.0\"");
+        let expected = format!("name = \"{crate_name}\"\nversion = \"0.1.5\"");
         assert!(
             lock.contains(&expected),
-            "Cargo.lock must pin {crate_name} to 0.1.0"
+            "Cargo.lock must pin {crate_name} to 0.1.5"
         );
     }
 
@@ -233,7 +233,7 @@ fn release_version_and_v0_1_0_tag_contract() {
         .map(|(_, section)| section)
         .expect("ci.yml must define tag job");
     for token in [
-        "needs: [lint, test, smoke, container-smoke]",
+        "needs: [lint, test, smoke, container-smoke, fullstack-smoke]",
         "github.ref == 'refs/heads/main'",
         "ajxcodes/auto-tag",
         "create-release: 'true'",
@@ -244,7 +244,13 @@ fn release_version_and_v0_1_0_tag_contract() {
             "tag job must contain {token:?}: {tag_section}"
         );
     }
-    for job in ["lint", "test", "smoke", "container-smoke"] {
+    for job in [
+        "lint",
+        "test",
+        "smoke",
+        "container-smoke",
+        "fullstack-smoke",
+    ] {
         assert!(
             tag_section.contains(job),
             "tag.needs must include {job}: {tag_section}"
@@ -495,6 +501,292 @@ fn container_smoke_covers_opensearch_api_gateway_and_lambda_docker_execution() {
         assert!(
             lambda_smoke.contains(token),
             "scripts/lambda-apigw-smoke.py must contain {token:?}"
+        );
+    }
+}
+
+#[test]
+fn ci_runs_fullstack_smoke_and_gates_tag_release_on_all_smoke_jobs() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for token in [
+        "fullstack-smoke",
+        "scripts/smoke-fullstack.sh",
+        "scripts/smoke-cleanup-recovery.sh",
+        "pull_request:",
+        "branches: [main, 'phase/**', 'feature/**']",
+        "ETHER_REQUIRE_DOCKER: \"1\"",
+    ] {
+        assert!(ci.contains(token), "ci.yml must contain {token:?}");
+    }
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    assert!(
+        tag_section.contains("needs: [lint, test, smoke, container-smoke, fullstack-smoke]"),
+        "tag.needs must include fullstack-smoke and existing jobs: {tag_section}"
+    );
+    for job in [
+        "lint",
+        "test",
+        "smoke",
+        "container-smoke",
+        "fullstack-smoke",
+    ] {
+        assert!(
+            tag_section.contains(job),
+            "tag.needs must include {job}: {tag_section}"
+        );
+    }
+}
+
+#[test]
+fn fullstack_smoke_fixture_and_scripts_cover_full_service_matrix_and_orphan_cleanup() {
+    for path in [
+        "examples/fullstack-smoke/.ether.toml",
+        "examples/fullstack-smoke/README.md",
+        "examples/fullstack-smoke/migrations/001_init.sql",
+        "examples/fullstack-smoke/app/clients.py",
+        "examples/fullstack-smoke/app/api.py",
+        "examples/fullstack-smoke/app/worker.py",
+        "examples/fullstack-smoke/app/run_smoke.py",
+        "examples/fullstack-smoke/web/index.html",
+        "scripts/smoke-fullstack.sh",
+        "scripts/smoke-cleanup-recovery.sh",
+        "docs/codeloop-smoke-hooks.md",
+    ] {
+        assert!(
+            repo_root().join(path).is_file(),
+            "{path} must exist as a tracked fullstack smoke artifact"
+        );
+    }
+
+    let manifest_text = read_repo_file("examples/fullstack-smoke/.ether.toml");
+    let manifest = ether_core::FileManifestLoader::load_ether_manifest(
+        repo_root().join("examples/fullstack-smoke/.ether.toml"),
+    )
+    .expect("fullstack fixture manifest must parse with FileManifestLoader");
+    assert_eq!(manifest.sandbox().name(), "fullstack");
+    assert!(manifest.services().postgres().is_some());
+    assert!(manifest.services().redis().is_some());
+    assert!(manifest.services().memcached().is_some());
+    assert!(manifest.services().opensearch().is_some());
+    assert!(manifest.services().lambda().is_some());
+    assert!(manifest.services().api_gateway().is_some());
+    assert!(manifest.services().ecs().is_some());
+    for token in [
+        "[services.postgres]",
+        "[services.redis]",
+        "[services.memcached]",
+        "[[secrets]]",
+        "[[queues]]",
+        "[[topics]]",
+        "[[event_buses]]",
+        "fullstack-fifo.fifo",
+        "fullstack-search",
+        "fullstack-api",
+        "api_gateway",
+        "ether-fullstack",
+        "18090",
+    ] {
+        assert!(
+            manifest_text.contains(token),
+            "fullstack fixture manifest must contain {token:?}"
+        );
+    }
+
+    let sql = read_repo_file("examples/fullstack-smoke/migrations/001_init.sql");
+    for token in [
+        "CREATE TABLE IF NOT EXISTS",
+        "items",
+        "processed_jobs",
+        "ON CONFLICT",
+    ] {
+        assert!(sql.contains(token), "migration must contain {token:?}");
+    }
+
+    let clients = read_repo_file("examples/fullstack-smoke/app/clients.py");
+    for token in [
+        "secretsmanager",
+        "GetSecretValue",
+        "SendMessage",
+        "ReceiveMessage",
+        "DeleteMessage",
+        "Publish",
+        "PutEvents",
+        "AWS4-HMAC-SHA256",
+        "SCRAM-SHA-256",
+        "RespConnection",
+        "MemcachedConnection",
+        "s3_put_object",
+        "s3_get_object",
+        "SQS",
+        "SNS",
+        "EventBridge",
+    ] {
+        assert!(clients.contains(token), "clients.py must contain {token:?}");
+    }
+
+    let run_smoke = read_repo_file("examples/fullstack-smoke/app/run_smoke.py");
+    for token in [
+        "fullstack smoke ok",
+        "apply_migrations",
+        "check_redis",
+        "check_memcached",
+        "check_secrets",
+        "check_s3",
+        "check_sqs_fifo",
+        "check_sns",
+        "check_eventbridge",
+        "check_worker",
+        "check_api_and_lambda",
+        "check_ecs",
+        "OPENSEARCH_ENDPOINT",
+        "API_BASE_URL",
+        "ECS_SERVICE_URL_CACHE",
+    ] {
+        assert!(
+            run_smoke.contains(token),
+            "run_smoke.py must contain {token:?}"
+        );
+    }
+
+    let fullstack_script = read_repo_file("scripts/smoke-fullstack.sh");
+    for token in [
+        "ETHER_REQUIRE_DOCKER",
+        "examples/fullstack-smoke",
+        "ether up --json",
+        "up.json",
+        "app/run_smoke.py",
+        "down --json",
+        "prune --all --json",
+        "removed_sandboxes",
+        "removed_rds_instances",
+        "removed_cache_instances",
+        "removed_secrets",
+        "removed_ecs_clusters",
+        "removed_opensearch_domains",
+        "removed_api_gateway_apis",
+        "removed_lambda_functions",
+        "fullstack smoke ok",
+        "orphaned",
+        "container",
+        "network",
+        "volume",
+        "ether.managed=true",
+        "ministack.instance=fullstack:4566",
+        "custom-fullstack-smoke-secret",
+    ] {
+        assert!(
+            fullstack_script.contains(token),
+            "scripts/smoke-fullstack.sh must contain {token:?}"
+        );
+    }
+}
+
+#[test]
+fn phase_one_five_release_contract_targets_v0_1_5() {
+    let cargo = read_repo_file("Cargo.toml");
+    let workspace_package = cargo
+        .split_once("[workspace.package]")
+        .map(|(_, section)| section)
+        .expect("Cargo.toml must define [workspace.package]");
+    let workspace_package = workspace_package
+        .split_once("\n[")
+        .map(|(section, _)| section)
+        .unwrap_or(workspace_package);
+    assert!(workspace_package
+        .lines()
+        .any(|line| line.trim() == "version = \"0.1.5\""));
+
+    let lock = read_repo_file("Cargo.lock");
+    for crate_name in ["ether-cli", "ether-core"] {
+        let expected = format!("name = \"{crate_name}\"\nversion = \"0.1.5\"");
+        assert!(
+            lock.contains(&expected),
+            "Cargo.lock must pin {crate_name} to 0.1.5"
+        );
+    }
+
+    let smoke_cli = read_repo_file("scripts/smoke-cli.sh");
+    assert!(
+        smoke_cli.contains("test \"$version\" = \"ether 0.1.5\""),
+        "smoke-cli.sh must expect ether 0.1.5"
+    );
+    let readme = read_repo_file("README.md");
+    assert!(readme.contains("Current version: **0.1.5**"));
+    let architecture = read_repo_file("ARCHITECTURE.md");
+    assert!(architecture.contains("Workspace version is `0.1.5`"));
+    assert!(architecture.contains("publish `v0.1.5`"));
+
+    let phase: serde_json::Value =
+        serde_json::from_str(&read_repo_file(".codeloop/phases/phase-1-5.json"))
+            .expect("valid .codeloop/phases/phase-1-5.json");
+    assert_eq!(phase["collectorBranch"], "phase/1-5-service-mesh");
+    assert_eq!(phase["baseBranch"], "main");
+    assert_eq!(phase["release"]["targetVersion"], "0.1.5");
+    assert_eq!(phase["release"]["tagPrefix"], "v");
+    assert_eq!(phase["release"]["tagPolicy"], "required");
+
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let tag_section = ci
+        .split_once("\n  tag:")
+        .map(|(_, section)| section)
+        .expect("ci.yml must define tag job");
+    for job in [
+        "lint",
+        "test",
+        "smoke",
+        "container-smoke",
+        "fullstack-smoke",
+    ] {
+        assert!(
+            tag_section.contains(job),
+            "tag.needs must include {job}: {tag_section}"
+        );
+    }
+}
+
+#[test]
+fn container_smoke_asserts_zero_orphaned_volumes_and_preserves_managed_label_pruning() {
+    for path in [
+        "scripts/smoke-container.sh",
+        "scripts/smoke-cleanup-recovery.sh",
+    ] {
+        let script = read_repo_file(path);
+        for token in [
+            "ether.managed=true",
+            "ministack.instance",
+            "volume ls",
+            "network ls",
+            "ps -a",
+            "orphaned",
+            "preserved",
+        ] {
+            assert!(script.contains(token), "{path} must contain {token:?}");
+        }
+    }
+    let container_script = read_repo_file("scripts/smoke-container.sh");
+    assert!(container_script.contains("prune --all"));
+    assert!(
+        container_script.contains("unrelated user containers, networks, and volumes are preserved")
+    );
+    let cleanup_script = read_repo_file("scripts/smoke-cleanup-recovery.sh");
+    for token in [
+        "failed/partial up",
+        "externally killed",
+        "MiniStack crash",
+        "other-sandbox",
+        "docker rm -f",
+        "assert_sentinel_intact",
+        "assert_zero_orphans",
+        "ether up --json",
+        "ether down --json",
+        "ether prune --all --json",
+    ] {
+        assert!(
+            cleanup_script.contains(token),
+            "scripts/smoke-cleanup-recovery.sh must contain {token:?}"
         );
     }
 }

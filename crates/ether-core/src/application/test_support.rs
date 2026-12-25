@@ -12,11 +12,11 @@ use crate::domain::{
     EcsTaskInstance, EtherError, EventBusInstance, EventBusRequest, EventRuleInstance,
     EventRuleRequest, EventTargetInstance, EventTargetRequest, ExecuteSqlRequest, ImageInfo,
     LambdaFunctionInstance, LambdaFunctionRequest, LambdaInvokeResult, LifecycleEvent,
-    LifecycleEventKind, NestedContainerSupport, NetworkId, OpensearchDomain,
+    LifecycleEventKind, NestedContainerSupport, NetworkId, NetworkStatus, OpensearchDomain,
     OpensearchProvisionRequest, PruneReport, QueueInstance, QueueRequest, RdsInstance,
     RdsProvisionRequest, RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount,
     RuntimeStatus, SandboxId, SandboxRecord, SecretInstance, SecretRequest, SubscriptionInstance,
-    SubscriptionRequest, TopicInstance, TopicRequest, MINISTACK_SOCKET_TARGET,
+    SubscriptionRequest, TopicInstance, TopicRequest, VolumeStatus, MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -65,12 +65,19 @@ pub struct RecordingRuntime {
     health: RuntimeHealthReport,
     network_id: NetworkId,
     inspect_status: Option<ContainerStatus>,
-    list_statuses: Vec<ContainerStatus>,
+    list_statuses: Arc<Mutex<Vec<ContainerStatus>>>,
+    network_statuses: Arc<Mutex<Vec<NetworkStatus>>>,
+    volume_statuses: Arc<Mutex<Vec<VolumeStatus>>>,
     prune_report: PruneReport,
     prune_network_ids: Vec<NetworkId>,
     nested_support: NestedSupportFixture,
     list_error_call: Option<usize>,
     list_calls: Arc<Mutex<usize>>,
+    list_networks_error: Option<String>,
+    list_volumes_error: Option<String>,
+    remove_container_error: Option<String>,
+    remove_network_error: Option<String>,
+    remove_volume_error: Option<String>,
     captured_spec: Arc<Mutex<Option<ContainerSpec>>>,
     captured_network_labels: Arc<Mutex<Option<BTreeMap<String, String>>>>,
 }
@@ -95,7 +102,9 @@ impl RecordingRuntime {
             health,
             network_id: NetworkId::new("fake-network-id").expect("valid network id"),
             inspect_status: None,
-            list_statuses: Vec::new(),
+            list_statuses: Arc::new(Mutex::new(Vec::new())),
+            network_statuses: Arc::new(Mutex::new(Vec::new())),
+            volume_statuses: Arc::new(Mutex::new(Vec::new())),
             prune_report: PruneReport::new(Vec::new()),
             prune_network_ids: Vec::new(),
             nested_support: NestedSupportFixture::Supported(
@@ -104,6 +113,11 @@ impl RecordingRuntime {
             ),
             list_error_call: None,
             list_calls: Arc::new(Mutex::new(0)),
+            list_networks_error: None,
+            list_volumes_error: None,
+            remove_container_error: None,
+            remove_network_error: None,
+            remove_volume_error: None,
             captured_spec: Arc::new(Mutex::new(None)),
             captured_network_labels: Arc::new(Mutex::new(None)),
         }
@@ -111,6 +125,31 @@ impl RecordingRuntime {
 
     pub fn with_list_error_on_call(mut self, call_index: usize) -> Self {
         self.list_error_call = Some(call_index);
+        self
+    }
+
+    pub fn with_list_networks_error(mut self, error: impl Into<String>) -> Self {
+        self.list_networks_error = Some(error.into());
+        self
+    }
+
+    pub fn with_list_volumes_error(mut self, error: impl Into<String>) -> Self {
+        self.list_volumes_error = Some(error.into());
+        self
+    }
+
+    pub fn with_remove_container_error(mut self, error: impl Into<String>) -> Self {
+        self.remove_container_error = Some(error.into());
+        self
+    }
+
+    pub fn with_remove_network_error(mut self, error: impl Into<String>) -> Self {
+        self.remove_network_error = Some(error.into());
+        self
+    }
+
+    pub fn with_remove_volume_error(mut self, error: impl Into<String>) -> Self {
+        self.remove_volume_error = Some(error.into());
         self
     }
 
@@ -140,7 +179,17 @@ impl RecordingRuntime {
     }
 
     pub fn with_list_containers(mut self, statuses: Vec<ContainerStatus>) -> Self {
-        self.list_statuses = statuses;
+        self.list_statuses = Arc::new(Mutex::new(statuses));
+        self
+    }
+
+    pub fn with_list_networks(mut self, networks: Vec<NetworkStatus>) -> Self {
+        self.network_statuses = Arc::new(Mutex::new(networks));
+        self
+    }
+
+    pub fn with_list_volumes(mut self, volumes: Vec<VolumeStatus>) -> Self {
+        self.volume_statuses = Arc::new(Mutex::new(volumes));
         self
     }
 
@@ -215,6 +264,13 @@ impl ContainerRuntime for RecordingRuntime {
 
     async fn remove_network(&self, name: &str) -> Result<(), EtherError> {
         self.calls.push(format!("runtime.remove_network:{name}"));
+        if let Some(error) = &self.remove_network_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        self.network_statuses
+            .lock()
+            .expect("networks mutex poisoned")
+            .retain(|network| network.name != name && network.id != name);
         Ok(())
     }
 
@@ -249,12 +305,26 @@ impl ContainerRuntime for RecordingRuntime {
         if self.list_error_call == Some(index) {
             return Err(EtherError::Runtime("list containers failed".to_string()));
         }
-        Ok(self.list_statuses.clone())
+        Ok(self
+            .list_statuses
+            .lock()
+            .expect("containers mutex poisoned")
+            .clone())
     }
 
     async fn stop_and_remove_container(&self, name_or_id: &str) -> Result<(), EtherError> {
         self.calls
             .push(format!("runtime.stop_and_remove_container:{name_or_id}"));
+        if let Some(error) = &self.remove_container_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        self.list_statuses
+            .lock()
+            .expect("containers mutex poisoned")
+            .retain(|status| {
+                let normalized = status.name.trim_start_matches('/');
+                normalized != name_or_id.trim_start_matches('/') && status.id != name_or_id
+            });
         Ok(())
     }
 
@@ -271,6 +341,42 @@ impl ContainerRuntime for RecordingRuntime {
         self.calls
             .push(format!("runtime.prune_networks_by_label:{label_filter}"));
         Ok(self.prune_network_ids.clone())
+    }
+
+    async fn list_networks(&self) -> Result<Vec<NetworkStatus>, EtherError> {
+        self.calls.push("runtime.list_networks");
+        if let Some(error) = &self.list_networks_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self
+            .network_statuses
+            .lock()
+            .expect("networks mutex poisoned")
+            .clone())
+    }
+
+    async fn list_volumes(&self) -> Result<Vec<VolumeStatus>, EtherError> {
+        self.calls.push("runtime.list_volumes");
+        if let Some(error) = &self.list_volumes_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self
+            .volume_statuses
+            .lock()
+            .expect("volumes mutex poisoned")
+            .clone())
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), EtherError> {
+        self.calls.push(format!("runtime.remove_volume:{name}"));
+        if let Some(error) = &self.remove_volume_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        self.volume_statuses
+            .lock()
+            .expect("volumes mutex poisoned")
+            .retain(|volume| volume.name != name);
+        Ok(())
     }
 }
 

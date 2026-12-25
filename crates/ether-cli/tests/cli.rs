@@ -136,7 +136,7 @@ fn assert_json_fields_in_order(raw: &str, start_needle: &str, fields: &[&str]) {
 #[test]
 fn version_prints_crate_version() {
     let output = stdout(ether(&["--version"]));
-    assert_eq!(output, "ether 0.1.0\n");
+    assert_eq!(output, "ether 0.1.5\n");
 }
 
 #[test]
@@ -2812,15 +2812,28 @@ mod mock_support {
             return (200, "application/json", b"{\"Id\":\"net-123\"}".to_vec());
         }
         if method == "GET" && base == "/networks" {
-            let sandbox_id = state.lock().expect("state mutex").sandbox_id.clone();
+            let (alive, sandbox_id) = {
+                let guard = state.lock().expect("state mutex");
+                (guard.alive, guard.sandbox_id.clone())
+            };
+            let body = if alive || path.contains("filters=") {
+                format!("[{{\"Id\":\"net-123\",\"Name\":\"ether-net-{sandbox_id}\"}}]")
+            } else {
+                "[]".to_string()
+            };
+            return (200, "application/json", body.into_bytes());
+        }
+        if method == "DELETE" && base.starts_with("/networks/") {
+            return (204, "application/json", Vec::new());
+        }
+        if method == "GET" && base == "/volumes" {
             return (
                 200,
                 "application/json",
-                format!("[{{\"Id\":\"net-123\",\"Name\":\"ether-net-{sandbox_id}\"}}]")
-                    .into_bytes(),
+                b"{\"Volumes\":[],\"Warnings\":null}".to_vec(),
             );
         }
-        if method == "DELETE" && base.starts_with("/networks/") {
+        if method == "DELETE" && base.starts_with("/volumes/") {
             return (204, "application/json", Vec::new());
         }
         if method == "POST" && base == "/containers/create" {
@@ -6387,4 +6400,95 @@ fn status_down_prune_json_report_service_mesh_cleanup_without_changing_no_servic
     assert!(guard.opensearch_domains.is_empty());
     assert!(guard.lambda_functions.is_empty());
     assert!(guard.api_apis.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_redacts_short_passwords_tokens_and_secret_values_including_value_env() {
+    let workspace = TempWorkspace::new("ether-cli-short-redaction");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, _state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        format!(
+            r#"[sandbox]
+name = "ether"
+startup_timeout_ms = 5000
+
+[cloud.ministack]
+port = {port}
+rds_base_port = 15540
+elasticache_base_port = 16550
+services = ["s3", "dynamodb"]
+
+[[secrets]]
+name = "app/short-value"
+value = "abc"
+
+[[secrets]]
+name = "app/short-env"
+value_env = "ETHER_SMOKE_CLI_SHORT_SECRET"
+
+[services.postgres]
+enabled = true
+password = "dbp"
+
+[services.redis]
+enabled = true
+transit_encryption_enabled = true
+auth_token = "rdt"
+"#
+        ),
+    )
+    .expect("write manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [
+        ("ETHER_CONTAINER_SOCKET", socket_string.as_str()),
+        ("ETHER_SMOKE_CLI_SHORT_SECRET", "xyz"),
+    ];
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let short_secrets = ["abc", "dbp", "rdt", "xyz"];
+    for secret in short_secrets {
+        assert!(
+            !raw.contains(secret),
+            "secret {secret} leaked in stdout: {raw}"
+        );
+    }
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    assert_eq!(data["services"]["postgres"]["password"], "<redacted>");
+    assert_eq!(data["services"]["redis"]["auth_token"], "<redacted>");
+    assert_eq!(data["env"]["PGPASSWORD"], "<redacted>");
+    assert_eq!(data["env"]["REDIS_PASSWORD"], "<redacted>");
+    assert_eq!(data["env"]["ETHER_SECRET_APP_SHORT_VALUE"], "<redacted>");
+    assert_eq!(data["env"]["ETHER_SECRET_APP_SHORT_ENV"], "<redacted>");
+    assert!(data["env"]["DATABASE_URL"]
+        .as_str()
+        .expect("database url")
+        .contains("%3Credacted%3E"));
+    assert!(data["env"]["REDIS_URL"]
+        .as_str()
+        .expect("redis url")
+        .contains("%3Credacted%3E"));
+
+    let events = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+        .expect("events");
+    let checkpoint = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    for content in [&events, &checkpoint] {
+        for secret in short_secrets {
+            assert!(
+                !content.contains(secret),
+                "secret {secret} leaked: {content}"
+            );
+        }
+    }
+    assert!(events.contains("DATABASE_PROVISIONED"), "{events}");
+    assert!(events.contains("CACHE_PROVISIONED"), "{events}");
 }

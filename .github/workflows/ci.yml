@@ -66,10 +66,25 @@ jobs:
           ETHER_SMOKE_FULL_IMAGE: "1"
         run: bash scripts/smoke-container.sh
 
+  fullstack-smoke:
+    name: Fullstack Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run fullstack E2E smoke suite
+        env:
+          ETHER_REQUIRE_DOCKER: "1"
+        run: bash scripts/smoke-fullstack.sh
+      - name: Run cleanup recovery smoke suite
+        env:
+          ETHER_REQUIRE_DOCKER: "1"
+        run: bash scripts/smoke-cleanup-recovery.sh
+
   tag:
     name: Auto-Tag & Release
     runs-on: ubuntu-latest
-    needs: [lint, test, smoke, container-smoke]
+    needs: [lint, test, smoke, container-smoke, fullstack-smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write

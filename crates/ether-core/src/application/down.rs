@@ -1,8 +1,13 @@
 use super::api_gateway::cleanup_api_gateway;
-use super::ecs::{cleanup_ecs, sweep_ecs_containers};
-use super::lambda::{cleanup_lambda, sweep_lambda_containers};
+use super::ecs::cleanup_ecs;
+use super::lambda::cleanup_lambda;
 use super::lifecycle;
-use super::opensearch::{cleanup_opensearch, sweep_opensearch_containers};
+use super::nested_cleanup::{
+    sweep_nested_resources, verify_nested_cleanup_after_ministack_stop, NestedCleanupReport,
+    NestedCleanupTarget,
+};
+use super::opensearch::cleanup_opensearch;
+use super::redaction::redact_error;
 use super::resources::{cleanup_resources, resources_cleanup_complete};
 use crate::domain::{
     ministack_container_name, ministack_endpoint_url, sandbox_network_name, ApiGatewayRecord,
@@ -22,6 +27,7 @@ pub struct DownUseCase<'a> {
     opensearch_domain: Option<String>,
     api_gateway_api: Option<String>,
     lambda_functions: Vec<String>,
+    secrets: Vec<String>,
 }
 
 impl<'a> DownUseCase<'a> {
@@ -42,6 +48,7 @@ impl<'a> DownUseCase<'a> {
             opensearch_domain: None,
             api_gateway_api: None,
             lambda_functions: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -75,8 +82,15 @@ impl<'a> DownUseCase<'a> {
         self
     }
 
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     pub async fn execute(&mut self, id: &SandboxId) -> Result<SandboxRecord, EtherError> {
         let start_ms = self.clock.now_unix_millis();
+        let secrets = self.secrets.clone();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let mut existing = self.repository.load(id)?;
         let container_name = existing
             .as_ref()
@@ -150,201 +164,233 @@ impl<'a> DownUseCase<'a> {
         let has_new_services = existing.as_ref().is_some_and(|record| {
             record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
         });
+        let has_ecs = existing
+            .as_ref()
+            .is_some_and(|record| !record.ecs.is_empty());
+        let has_services = existing.as_ref().is_some_and(|record| {
+            record.database.is_some()
+                || record.redis.is_some()
+                || record.memcached.is_some()
+                || record.opensearch.is_some()
+                || record.api_gateway.is_some()
+                || !record.lambda.is_empty()
+                || !record.ecs.is_empty()
+                || !record.resources.is_empty()
+        });
+        let run_nested_cleanup = has_services
+            || existing
+                .as_ref()
+                .is_some_and(|record| record.nested_containers);
+
+        let mut target_record = existing
+            .clone()
+            .unwrap_or_else(|| SandboxRecord::new(id.clone(), SandboxState::Stopped));
+        if target_record.container_name.is_none() {
+            target_record.container_name = Some(container_name.clone());
+        }
+        if target_record.network_name.is_none() {
+            target_record.network_name = Some(network_name.clone());
+        }
+        let mut target = NestedCleanupTarget::from_record(&target_record);
+        if let Some(identifier) = db_identifier.as_ref() {
+            target = target.with_identifier(identifier.clone());
+        }
+        for identifier in &cache_identifiers {
+            target = target.with_identifier(identifier.clone());
+        }
+        if let Some(domain_name) = explicit_opensearch.as_ref() {
+            target = target.with_identifier(domain_name.clone());
+        }
+        if let Some(api_id) = explicit_api_gateway.as_ref() {
+            target = target.with_identifier(api_id.clone());
+        }
+        for name in &explicit_lambda {
+            target = target.with_identifier(name.clone());
+        }
+
+        let ministack_reachable = if run_nested_cleanup {
+            match self.runtime {
+                Some(runtime) => matches!(
+                    runtime.inspect_container(&container_name).await,
+                    Ok(Some(status)) if status.running
+                ),
+                None => false,
+            }
+        } else {
+            false
+        };
+
+        let database_pending = existing
+            .as_ref()
+            .and_then(|record| record.database.as_ref())
+            .map(|database| database.status != "deleted")
+            .unwrap_or(db_identifier.is_some());
+        let mut cache_pending: Vec<(String, bool)> = Vec::new();
+        for identifier in &cache_identifiers {
+            let known = existing.as_ref().and_then(|record| {
+                [record.redis.as_ref(), record.memcached.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|cache| &cache.instance_identifier == identifier)
+                    .map(|cache| cache.status != "deleted")
+            });
+            cache_pending.push((identifier.clone(), known.unwrap_or(true)));
+        }
+
+        let mut cloud_failures: Vec<EtherError> = Vec::new();
         let mut api_gateway_cleaned = false;
         let mut lambda_cleaned = false;
         let mut opensearch_cleaned = false;
+        let mut ecs_cleaned = false;
+        let mut resources_cleaned = false;
+        let mut database_cleaned = false;
+        let mut cleaned_cache_identifiers: Vec<String> = Vec::new();
+
         if has_new_services {
             if let (Some(cloud), Some(record)) = (self.cloud, existing.as_mut()) {
                 if let Some(api_gateway) = record.api_gateway.as_mut() {
                     if api_gateway.status != "deleted" {
-                        if let Err(error) =
-                            cleanup_api_gateway(cloud, &endpoint, api_gateway, false)
-                        {
-                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                            return Err(error);
+                        match cleanup_api_gateway(cloud, &endpoint, api_gateway, true) {
+                            Ok(()) => api_gateway_cleaned = true,
+                            Err(error) => cloud_failures.push(error),
                         }
-                        api_gateway_cleaned = true;
                     }
                 }
                 if !record.lambda.is_empty() && record.lambda.cleanup_pending() {
-                    if let Err(error) = cleanup_lambda(cloud, &endpoint, &mut record.lambda, false)
-                    {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
+                    match cleanup_lambda(cloud, &endpoint, &mut record.lambda, true) {
+                        Ok(()) => lambda_cleaned = true,
+                        Err(error) => cloud_failures.push(error),
                     }
-                    lambda_cleaned = true;
                 }
                 if let Some(opensearch) = record.opensearch.as_mut() {
                     if opensearch.status != "deleted" {
-                        if let Err(error) = cleanup_opensearch(cloud, &endpoint, opensearch, false)
-                        {
-                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                            return Err(error);
+                        match cleanup_opensearch(cloud, &endpoint, opensearch, true) {
+                            Ok(()) => opensearch_cleaned = true,
+                            Err(error) => cloud_failures.push(error),
                         }
-                        opensearch_cleaned = true;
-                    }
-                }
-            }
-            if let Some(runtime) = self.runtime {
-                let domain_names: Vec<String> = existing
-                    .as_ref()
-                    .and_then(|record| record.opensearch.as_ref())
-                    .map(|record| vec![record.domain_name.clone()])
-                    .unwrap_or_default();
-                if let Err(error) = sweep_opensearch_containers(runtime, id, &domain_names).await {
-                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                    return Err(error);
-                }
-                if existing
-                    .as_ref()
-                    .is_some_and(|record| !record.lambda.is_empty())
-                {
-                    if let Err(error) = sweep_lambda_containers(runtime, id).await {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
                     }
                 }
             }
         }
 
-        let has_ecs = existing
-            .as_ref()
-            .is_some_and(|record| !record.ecs.is_empty());
-        let mut ecs_cleaned = false;
         if has_ecs {
             if let Some(record) = existing.as_mut() {
                 if record.ecs.cleanup_pending() {
                     if let Some(cloud) = self.cloud {
-                        if let Err(error) = cleanup_ecs(cloud, &endpoint, &mut record.ecs, false) {
-                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                            return Err(error);
+                        match cleanup_ecs(cloud, &endpoint, &mut record.ecs, true) {
+                            Ok(()) => ecs_cleaned = true,
+                            Err(error) => cloud_failures.push(error),
                         }
-                        ecs_cleaned = true;
-                    }
-                }
-                if let Some(runtime) = self.runtime {
-                    if let Err(error) = sweep_ecs_containers(runtime, id, &record.ecs).await {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
                     }
                 }
             }
         }
 
         if let (Some(cloud), Some(identifier)) = (self.cloud, db_identifier.as_deref()) {
-            if let Err(error) = cloud.delete_db_instance(&endpoint, identifier) {
-                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                return Err(error);
-            }
-            if let Some(runtime) = self.runtime {
-                let statuses = match runtime.list_containers().await {
-                    Ok(statuses) => statuses,
-                    Err(error) => {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
-                    }
-                };
-                let mut nested_error: Option<EtherError> = None;
-                for status in statuses {
-                    if status.name.contains(identifier) {
-                        if let Err(error) = runtime.stop_and_remove_container(&status.name).await {
-                            if nested_error.is_none() {
-                                nested_error = Some(error);
-                            }
-                        }
+            match cloud.delete_db_instance(&endpoint, identifier) {
+                Ok(_) => {
+                    if database_pending {
+                        database_cleaned = true;
                     }
                 }
-                if let Some(error) = nested_error {
-                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                    return Err(error);
-                }
+                Err(error) => cloud_failures.push(error),
             }
         }
 
         if let Some(cloud) = self.cloud {
-            for identifier in &cache_identifiers {
-                if let Err(error) = cloud.delete_cache_instance(&endpoint, identifier) {
-                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                    return Err(error);
-                }
-                if let Some(runtime) = self.runtime {
-                    let statuses = match runtime.list_containers().await {
-                        Ok(statuses) => statuses,
-                        Err(error) => {
-                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                            return Err(error);
-                        }
-                    };
-                    let mut nested_error: Option<EtherError> = None;
-                    for status in statuses {
-                        if status.name.contains(identifier) {
-                            if let Err(error) =
-                                runtime.stop_and_remove_container(&status.name).await
-                            {
-                                if nested_error.is_none() {
-                                    nested_error = Some(error);
-                                }
-                            }
+            for (identifier, pending) in &cache_pending {
+                match cloud.delete_cache_instance(&endpoint, identifier) {
+                    Ok(_) => {
+                        if *pending {
+                            cleaned_cache_identifiers.push(identifier.clone());
                         }
                     }
-                    if let Some(error) = nested_error {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
-                    }
+                    Err(error) => cloud_failures.push(error),
                 }
             }
         }
 
-        let mut resources_cleaned = false;
         if let (Some(cloud), Some(record)) = (self.cloud, existing.as_mut()) {
             if !resources_cleanup_complete(&record.resources) {
-                if let Err(error) =
-                    cleanup_resources(cloud, &endpoint, &mut record.resources, false)
-                {
-                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                    return Err(error);
+                match cleanup_resources(cloud, &endpoint, &mut record.resources, true) {
+                    Ok(()) => resources_cleaned = true,
+                    Err(error) => cloud_failures.push(error),
                 }
-                resources_cleaned = true;
             }
         }
 
+        let mut nested_report = NestedCleanupReport::default();
+        let mut runtime_sweep_ok = true;
         if let Some(runtime) = self.runtime {
-            if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
-                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                return Err(error);
-            }
-            if has_ecs {
-                if let Some(record) = existing.as_ref() {
-                    if let Err(error) = sweep_ecs_containers(runtime, id, &record.ecs).await {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
+            if run_nested_cleanup {
+                match sweep_nested_resources(runtime, &target).await {
+                    Ok(report) => nested_report.merge(report),
+                    Err(error) => {
+                        runtime_sweep_ok = false;
+                        cloud_failures.push(error);
                     }
                 }
+            }
+            if let Err(error) = runtime.stop_and_remove_container(&container_name).await {
+                runtime_sweep_ok = false;
+                cloud_failures.push(error);
             }
             if let Err(error) = runtime.remove_network(&network_name).await {
-                lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                return Err(error);
+                runtime_sweep_ok = false;
+                cloud_failures.push(error);
             }
-            if has_new_services {
-                let domain_names: Vec<String> = existing
-                    .as_ref()
-                    .and_then(|record| record.opensearch.as_ref())
-                    .map(|record| vec![record.domain_name.clone()])
-                    .unwrap_or_default();
-                if let Err(error) = sweep_opensearch_containers(runtime, id, &domain_names).await {
-                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                    return Err(error);
-                }
-                if existing
-                    .as_ref()
-                    .is_some_and(|record| !record.lambda.is_empty())
-                {
-                    if let Err(error) = sweep_lambda_containers(runtime, id).await {
-                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
-                        return Err(error);
+            if run_nested_cleanup {
+                match verify_nested_cleanup_after_ministack_stop(runtime, &target).await {
+                    Ok(report) => nested_report.merge(report),
+                    Err(error) => {
+                        runtime_sweep_ok = false;
+                        cloud_failures.push(error);
                     }
                 }
             }
+        }
+
+        let mut recovered_from_unreachable = false;
+        if !cloud_failures.is_empty()
+            && runtime_sweep_ok
+            && self.runtime.is_some()
+            && !ministack_reachable
+        {
+            cloud_failures.clear();
+            recovered_from_unreachable = true;
+        }
+        if !cloud_failures.is_empty() {
+            let error = redact_error(&cloud_failures.remove(0), &secret_refs);
+            lifecycle::emit_error_redacted(
+                self.events,
+                self.clock,
+                id,
+                start_ms,
+                &error,
+                &secret_refs,
+            )?;
+            return Err(error);
+        }
+        if recovered_from_unreachable {
+            api_gateway_cleaned = existing
+                .as_ref()
+                .is_some_and(|record| record.api_gateway.is_some());
+            lambda_cleaned = existing
+                .as_ref()
+                .is_some_and(|record| !record.lambda.is_empty());
+            opensearch_cleaned = existing
+                .as_ref()
+                .is_some_and(|record| record.opensearch.is_some());
+            ecs_cleaned = has_ecs;
+            resources_cleaned = existing
+                .as_ref()
+                .is_some_and(|record| !record.resources.is_empty());
+            database_cleaned = database_pending;
+            cleaned_cache_identifiers = cache_pending
+                .iter()
+                .filter(|(_, pending)| *pending)
+                .map(|(identifier, _)| identifier.clone())
+                .collect();
         }
 
         let now_secs = self.clock.now_unix_secs();
@@ -380,65 +426,111 @@ impl<'a> DownUseCase<'a> {
         let now_ms = self.clock.now_unix_millis();
         if api_gateway_cleaned {
             if let Some(api_gateway) = record.api_gateway.as_ref() {
-                lifecycle::emit(
+                lifecycle::emit_redacted(
                     self.events,
                     &record.id,
                     LifecycleEventKind::ApiGatewayCleaned,
                     now_ms,
                     Some(now_ms.saturating_sub(start_ms)),
                     Some(api_gateway.event_detail_json()),
+                    &secret_refs,
                 )?;
             }
         }
         if lambda_cleaned {
-            lifecycle::emit(
+            lifecycle::emit_redacted(
                 self.events,
                 &record.id,
                 LifecycleEventKind::LambdaCleaned,
                 now_ms,
                 Some(now_ms.saturating_sub(start_ms)),
                 Some(record.lambda.event_detail_json()),
+                &secret_refs,
             )?;
         }
         if opensearch_cleaned {
             if let Some(opensearch) = record.opensearch.as_ref() {
-                lifecycle::emit(
+                lifecycle::emit_redacted(
                     self.events,
                     &record.id,
                     LifecycleEventKind::OpensearchCleaned,
                     now_ms,
                     Some(now_ms.saturating_sub(start_ms)),
                     Some(opensearch.event_detail_json()),
+                    &secret_refs,
                 )?;
             }
         }
         if ecs_cleaned {
-            lifecycle::emit(
+            lifecycle::emit_redacted(
                 self.events,
                 &record.id,
                 LifecycleEventKind::EcsCleaned,
                 now_ms,
                 Some(now_ms.saturating_sub(start_ms)),
                 Some(record.ecs.event_detail_json()),
+                &secret_refs,
             )?;
         }
         if resources_cleaned {
-            lifecycle::emit(
+            lifecycle::emit_redacted(
                 self.events,
                 &record.id,
                 LifecycleEventKind::ResourcesCleaned,
                 now_ms,
                 Some(now_ms.saturating_sub(start_ms)),
                 Some(record.resources.event_detail_json()),
+                &secret_refs,
             )?;
         }
-        lifecycle::emit(
+        for cache in [record.redis.as_ref(), record.memcached.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if cleaned_cache_identifiers.contains(&cache.instance_identifier) {
+                lifecycle::emit_redacted(
+                    self.events,
+                    &record.id,
+                    LifecycleEventKind::CacheCleaned,
+                    now_ms,
+                    Some(now_ms.saturating_sub(start_ms)),
+                    Some(cache.event_detail_json()),
+                    &secret_refs,
+                )?;
+            }
+        }
+        if database_cleaned {
+            if let Some(database) = record.database.as_ref() {
+                lifecycle::emit_redacted(
+                    self.events,
+                    &record.id,
+                    LifecycleEventKind::DatabaseCleaned,
+                    now_ms,
+                    Some(now_ms.saturating_sub(start_ms)),
+                    Some(database.event_detail_json()),
+                    &secret_refs,
+                )?;
+            }
+        }
+        if has_services || !nested_report.is_empty() {
+            lifecycle::emit_redacted(
+                self.events,
+                &record.id,
+                LifecycleEventKind::NestedCleanupVerified,
+                now_ms,
+                Some(now_ms.saturating_sub(start_ms)),
+                Some(nested_report.event_detail_json()),
+                &secret_refs,
+            )?;
+        }
+        lifecycle::emit_redacted(
             self.events,
             &record.id,
             LifecycleEventKind::SandboxStopped,
             now_ms,
             Some(now_ms.saturating_sub(start_ms)),
             None,
+            &secret_refs,
         )?;
 
         Ok(record)
@@ -556,6 +648,10 @@ mod tests {
     use crate::application::test_support::RecordingCloudProvisioner;
     use crate::domain::{ContainerStatus, DatabaseEngine, RdsInstanceRecord};
 
+    fn running_ministack(id: &SandboxId) -> ContainerStatus {
+        ContainerStatus::new("ctr-1", ministack_container_name(id), true, "running", None)
+    }
+
     fn database_record(identifier: &str, status: &str) -> RdsInstanceRecord {
         RdsInstanceRecord {
             service: "postgres".to_string(),
@@ -608,18 +704,38 @@ mod tests {
         )
         .expect("down succeeds");
 
-        assert_eq!(
-            calls.snapshot(),
-            vec![
-                "cloud.delete_db_instance:ether-sbx-1-postgres".to_string(),
-                "runtime.list_containers".to_string(),
-                "runtime.stop_and_remove_container:ether-rds-ether-sbx-1-postgres".to_string(),
-                "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string(),
-                "runtime.remove_network:ether-net-sbx-1".to_string(),
-                "repo.save".to_string(),
-                "events.emit:SANDBOX_STOPPED".to_string(),
-            ]
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let delete = position("cloud.delete_db_instance:ether-sbx-1-postgres");
+        let stop_nested =
+            position("runtime.stop_and_remove_container:ether-rds-ether-sbx-1-postgres");
+        let stop_ministack =
+            position("runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack");
+        let remove_network = position("runtime.remove_network:ether-net-sbx-1");
+        let save = position("repo.save");
+        assert!(
+            delete < stop_nested
+                && stop_nested < stop_ministack
+                && stop_ministack < remove_network
+                && remove_network < save,
+            "{logged:?}"
         );
+        let kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        assert!(
+            kinds.contains(&LifecycleEventKind::DatabaseCleaned),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&LifecycleEventKind::NestedCleanupVerified),
+            "{kinds:?}"
+        );
+        assert_eq!(kinds.last(), Some(&LifecycleEventKind::SandboxStopped));
         let saved_database = stopped.database.expect("database record");
         assert_eq!(saved_database.status, "deleted");
         let saved = repository.load(&id).expect("load").expect("record");
@@ -668,7 +784,8 @@ mod tests {
             .with_database(Some(database_record("ether-sbx-1-postgres", "available")));
         let mut repository =
             RecordingRepository::new(calls.clone()).with_records(vec![original.clone()]);
-        let runtime = RecordingRuntime::new(calls.clone());
+        let runtime =
+            RecordingRuntime::new(calls.clone()).with_inspect(Some(running_ministack(&id)));
         let cloud = RecordingCloudProvisioner::new(calls.clone())
             .with_rds_delete_error("rds delete failed");
         let mut events = RecordingEventSink::new(calls.clone());
@@ -696,12 +813,12 @@ mod tests {
         assert!(
             recorded_calls.contains(&"cloud.delete_db_instance:ether-sbx-1-postgres".to_string())
         );
-        assert!(!recorded_calls
+        assert!(recorded_calls.contains(
+            &"runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string()
+        ));
+        assert!(recorded_calls
             .iter()
-            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
-        assert!(!recorded_calls
-            .iter()
-            .any(|call| call.starts_with("runtime.remove_network")));
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
         assert!(!recorded_calls.iter().any(|call| call == "repo.save"));
         let persisted = repository.load(&id).expect("load").expect("record");
         assert_eq!(persisted, original);
@@ -793,23 +910,45 @@ mod tests {
                 .execute(&id),
         )
         .expect("down succeeds");
-        assert_eq!(
-            calls.snapshot(),
-            vec![
-                "cloud.delete_cache_instance:ether-sbx-1-redis".to_string(),
-                "runtime.list_containers".to_string(),
-                "runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-redis"
-                    .to_string(),
-                "cloud.delete_cache_instance:ether-sbx-1-memcached".to_string(),
-                "runtime.list_containers".to_string(),
-                "runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-memcached"
-                    .to_string(),
-                "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string(),
-                "runtime.remove_network:ether-net-sbx-1".to_string(),
-                "repo.save".to_string(),
-                "events.emit:SANDBOX_STOPPED".to_string(),
-            ]
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let delete_redis = position("cloud.delete_cache_instance:ether-sbx-1-redis");
+        let delete_memcached = position("cloud.delete_cache_instance:ether-sbx-1-memcached");
+        let stop_redis =
+            position("runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-redis");
+        let stop_memcached = position(
+            "runtime.stop_and_remove_container:ministack-elasticache-ether-sbx-1-memcached",
         );
+        let stop_ministack =
+            position("runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack");
+        let remove_network = position("runtime.remove_network:ether-net-sbx-1");
+        let save = position("repo.save");
+        assert!(
+            delete_redis < delete_memcached
+                && delete_memcached < stop_memcached
+                && stop_memcached < stop_redis
+                && stop_redis < stop_ministack
+                && stop_ministack < remove_network
+                && remove_network < save,
+            "{logged:?}"
+        );
+        let kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == LifecycleEventKind::CacheCleaned)
+                .count(),
+            2,
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&LifecycleEventKind::NestedCleanupVerified));
+        assert_eq!(kinds.last(), Some(&LifecycleEventKind::SandboxStopped));
         assert_eq!(stopped.redis.expect("redis").status, "deleted");
         assert_eq!(stopped.memcached.expect("memcached").status, "deleted");
         let saved = repository.load(&id).expect("load").expect("record");
@@ -837,7 +976,8 @@ mod tests {
             )));
         let mut repository =
             RecordingRepository::new(calls.clone()).with_records(vec![original.clone()]);
-        let runtime = RecordingRuntime::new(calls.clone());
+        let runtime =
+            RecordingRuntime::new(calls.clone()).with_inspect(Some(running_ministack(&id)));
         let cloud = RecordingCloudProvisioner::new(calls.clone())
             .with_cache_delete_error("cache delete failed");
         let mut events = RecordingEventSink::new(calls.clone());
@@ -863,12 +1003,12 @@ mod tests {
         assert!(
             recorded_calls.contains(&"cloud.delete_cache_instance:ether-sbx-1-redis".to_string())
         );
-        assert!(!recorded_calls
+        assert!(recorded_calls.contains(
+            &"runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string()
+        ));
+        assert!(recorded_calls
             .iter()
-            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
-        assert!(!recorded_calls
-            .iter()
-            .any(|call| call.starts_with("runtime.remove_network")));
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
         assert!(!recorded_calls.iter().any(|call| call == "repo.save"));
         let persisted = repository.load(&id).expect("load").expect("record");
         assert_eq!(persisted, original);
@@ -985,24 +1125,52 @@ mod tests {
         )
         .expect("down succeeds");
         let recorded_calls = calls.snapshot();
-        let expected_prefix = vec![
-            "cloud.delete_event_target:bus/rule/b-target".to_string(),
-            "cloud.delete_event_target:bus/rule/a-target".to_string(),
-            "cloud.delete_event_rule:bus/rule".to_string(),
-            "cloud.delete_event_bus:bus".to_string(),
-            "cloud.delete_subscription:arn:aws:sns:us-east-1:0:topic:a-queue".to_string(),
-            "cloud.delete_topic:arn:aws:sns:us-east-1:0:topic".to_string(),
-            "cloud.delete_queue:http://localhost:4566/000000000000/a-queue".to_string(),
-            "cloud.delete_queue:http://localhost:4566/000000000000/z-dlq".to_string(),
-            "cloud.delete_secret:app/env".to_string(),
-            "cloud.delete_secret:app/custom".to_string(),
-            "runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string(),
-            "runtime.remove_network:ether-net-sbx-1".to_string(),
-            "repo.save".to_string(),
-            "events.emit:RESOURCES_CLEANED".to_string(),
-            "events.emit:SANDBOX_STOPPED".to_string(),
-        ];
-        assert_eq!(recorded_calls, expected_prefix);
+        let position = |needle: &str| {
+            recorded_calls
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {recorded_calls:?}"))
+        };
+        let cloud_tail = position("cloud.delete_secret:app/custom");
+        let stop_ministack =
+            position("runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack");
+        let remove_network = position("runtime.remove_network:ether-net-sbx-1");
+        let save = position("repo.save");
+        assert!(
+            cloud_tail < stop_ministack && stop_ministack < remove_network && remove_network < save,
+            "{recorded_calls:?}"
+        );
+        // Deterministic reverse dependency order.
+        assert!(
+            position("cloud.delete_event_target:bus/rule/b-target")
+                < position("cloud.delete_event_target:bus/rule/a-target")
+        );
+        assert!(
+            position("cloud.delete_event_target:bus/rule/a-target")
+                < position("cloud.delete_event_rule:bus/rule")
+        );
+        assert!(
+            position("cloud.delete_event_rule:bus/rule") < position("cloud.delete_event_bus:bus")
+        );
+        assert!(
+            position("cloud.delete_event_bus:bus")
+                < position("cloud.delete_subscription:arn:aws:sns:us-east-1:0:topic:a-queue")
+        );
+        assert!(
+            position("cloud.delete_subscription:arn:aws:sns:us-east-1:0:topic:a-queue")
+                < position("cloud.delete_queue:http://localhost:4566/000000000000/a-queue")
+        );
+        assert!(
+            position("cloud.delete_queue:http://localhost:4566/000000000000/a-queue")
+                < position("cloud.delete_queue:http://localhost:4566/000000000000/z-dlq")
+        );
+        assert!(
+            position("cloud.delete_queue:http://localhost:4566/000000000000/z-dlq")
+                < position("cloud.delete_secret:app/env")
+        );
+        assert!(
+            position("cloud.delete_secret:app/env") < position("cloud.delete_secret:app/custom")
+        );
         assert_eq!(stopped.state, SandboxState::Stopped);
         assert!(stopped
             .resources
@@ -1026,7 +1194,7 @@ mod tests {
             .iter()
             .all(|r| r.status == "deleted"));
         let recorded_events = events.events();
-        assert_eq!(recorded_events.len(), 2);
+        assert_eq!(recorded_events.len(), 3);
         assert_eq!(
             recorded_events[0].kind,
             LifecycleEventKind::ResourcesCleaned
@@ -1035,7 +1203,11 @@ mod tests {
             recorded_events[0].detail.as_deref(),
             Some(stopped.resources.event_detail_json().as_str())
         );
-        assert_eq!(recorded_events[1].kind, LifecycleEventKind::SandboxStopped);
+        assert_eq!(
+            recorded_events[1].kind,
+            LifecycleEventKind::NestedCleanupVerified
+        );
+        assert_eq!(recorded_events[2].kind, LifecycleEventKind::SandboxStopped);
 
         let plain_calls = CallLog::new();
         let plain_id = SandboxId::new("sbx-2").expect("id");
@@ -1144,7 +1316,8 @@ mod tests {
         let error_calls = CallLog::new();
         let mut error_repository =
             RecordingRepository::new(error_calls.clone()).with_records(vec![record.clone()]);
-        let error_runtime = RecordingRuntime::new(error_calls.clone());
+        let error_runtime =
+            RecordingRuntime::new(error_calls.clone()).with_inspect(Some(running_ministack(&id)));
         let error_cloud = RecordingCloudProvisioner::new(error_calls.clone())
             .with_resource_delete_error("event_target:bus/rule/b-target", "delete failed");
         let mut error_events = RecordingEventSink::new(error_calls.clone());
@@ -1172,12 +1345,12 @@ mod tests {
                 || event.kind == LifecycleEventKind::SandboxStopped));
         let recorded_calls = error_calls.snapshot();
         assert!(recorded_calls.contains(&"cloud.delete_event_target:bus/rule/b-target".to_string()));
-        assert!(!recorded_calls
+        assert!(recorded_calls.contains(
+            &"runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string()
+        ));
+        assert!(recorded_calls
             .iter()
-            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
-        assert!(!recorded_calls
-            .iter()
-            .any(|call| call.starts_with("runtime.remove_network")));
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
         assert!(!recorded_calls.iter().any(|call| call == "repo.save"));
         let persisted = error_repository.load(&id).expect("load").expect("record");
         assert_eq!(persisted, record);
@@ -1547,8 +1720,9 @@ mod tests {
         let original = record_with_ecs(&id);
         let mut error_repository =
             RecordingRepository::new(error_calls.clone()).with_records(vec![original.clone()]);
-        let error_runtime =
-            RecordingRuntime::new(error_calls.clone()).with_list_containers(ecs_runtime_fixtures());
+        let error_runtime = RecordingRuntime::new(error_calls.clone())
+            .with_list_containers(ecs_runtime_fixtures())
+            .with_inspect(Some(running_ministack(&id)));
         let error_cloud = RecordingCloudProvisioner::new(error_calls.clone())
             .with_ecs_delete_error("service:cluster:web", "delete failed");
         let mut error_events = RecordingEventSink::new(error_calls.clone());
@@ -1576,12 +1750,12 @@ mod tests {
                 || event.kind == LifecycleEventKind::SandboxStopped));
         let recorded = error_calls.snapshot();
         assert!(recorded.contains(&"cloud.delete_ecs_service:cluster:web".to_string()));
-        assert!(!recorded
+        assert!(recorded.contains(
+            &"runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack".to_string()
+        ));
+        assert!(recorded
             .iter()
-            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
-        assert!(!recorded
-            .iter()
-            .any(|call| call.starts_with("runtime.remove_network")));
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
         assert_eq!(
             error_repository.load(&id).expect("load").expect("record"),
             original
@@ -1616,10 +1790,10 @@ mod tests {
             .iter()
             .any(|event| event.kind == LifecycleEventKind::EcsCleaned
                 || event.kind == LifecycleEventKind::SandboxStopped));
-        assert!(!sweep_calls
+        assert!(sweep_calls
             .snapshot()
             .iter()
-            .any(|call| call.starts_with("runtime.stop_and_remove_container")));
+            .any(|call| call == "runtime.remove_network:ether-net-sbx-1"));
         assert_eq!(
             sweep_repository.load(&id).expect("load").expect("record"),
             sweep_original
@@ -1733,9 +1907,9 @@ mod tests {
         let remove_network = position("runtime.remove_network:ether-net-sbx-1");
         assert!(delete_api < delete_lambda, "{logged:?}");
         assert!(delete_lambda < delete_opensearch, "{logged:?}");
-        assert!(delete_opensearch < stop_os, "{logged:?}");
-        assert!(stop_os < stop_lambda, "{logged:?}");
-        assert!(stop_lambda < stop_ministack, "{logged:?}");
+        assert!(delete_opensearch < stop_lambda, "{logged:?}");
+        assert!(stop_lambda < stop_os, "{logged:?}");
+        assert!(stop_os < stop_ministack, "{logged:?}");
         assert!(stop_ministack < remove_network, "{logged:?}");
 
         let recorded_events = events.events();
@@ -1750,10 +1924,12 @@ mod tests {
         let api_cleaned = index(LifecycleEventKind::ApiGatewayCleaned);
         let lambda_cleaned = index(LifecycleEventKind::LambdaCleaned);
         let opensearch_cleaned = index(LifecycleEventKind::OpensearchCleaned);
+        let nested_verified = index(LifecycleEventKind::NestedCleanupVerified);
         let stopped = index(LifecycleEventKind::SandboxStopped);
         assert!(api_cleaned < lambda_cleaned, "{kinds:?}");
         assert!(lambda_cleaned < opensearch_cleaned, "{kinds:?}");
-        assert!(opensearch_cleaned < stopped, "{kinds:?}");
+        assert!(opensearch_cleaned < nested_verified, "{kinds:?}");
+        assert!(nested_verified < stopped, "{kinds:?}");
 
         let plain_calls = CallLog::new();
         let plain_id = SandboxId::new("plain").expect("id");
@@ -1791,5 +1967,263 @@ mod tests {
                 | LifecycleEventKind::LambdaCleaned
                 | LifecycleEventKind::OpensearchCleaned
         )));
+    }
+
+    #[test]
+    fn down_cleans_nested_volumes_and_verifies_reaper_after_external_container_kill() {
+        use crate::domain::{NetworkStatus, VolumeStatus};
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_nested_runtime(true, Some("/var/run/docker.sock".to_string()))
+            .with_database(Some(database_record("ether-sbx-1-postgres", "available")))
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                16379,
+                "available",
+            )));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let killed_labels = std::collections::BTreeMap::from([
+            ("ministack".to_string(), "rds".to_string()),
+            ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+        ]);
+        let other_labels = std::collections::BTreeMap::from([
+            ("ministack".to_string(), "rds".to_string()),
+            ("ministack.instance".to_string(), "sbx-2:4566".to_string()),
+        ]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_list_containers(vec![
+                ContainerStatus::new(
+                    "killed-rds",
+                    "ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(killed_labels.clone()),
+                ContainerStatus::new(
+                    "killed-cache",
+                    "ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis",
+                    false,
+                    "dead",
+                    Some(137),
+                )
+                .with_labels(killed_labels),
+                ContainerStatus::new(
+                    "other-rds",
+                    "ministack-rds-111111111111-instance-ether-sbx-2-postgres",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(other_labels),
+                ContainerStatus::new("user-container", "user-database", true, "running", None),
+            ])
+            .with_list_networks(vec![
+                NetworkStatus::new("net-1", "ether-net-sbx-1"),
+                NetworkStatus::new("net-2", "ether-net-sbx-2"),
+                NetworkStatus::new("user", "user-network"),
+            ])
+            .with_list_volumes(vec![
+                VolumeStatus::new("ministack-elasticache-ether-sbx-1-redis"),
+                VolumeStatus::new("ministack-rds-ether-sbx-1-postgres"),
+                VolumeStatus::new("ministack-elasticache-ether-sbx-2-redis"),
+                VolumeStatus::new("user-volume"),
+            ])
+            .with_inspect(Some(running_ministack(&id)));
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let stopped = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(Some("ether-sbx-1-postgres".to_string()))
+                .with_cache_instances(vec!["ether-sbx-1-redis".to_string()])
+                .execute(&id),
+        )
+        .expect("down recovers killed nested resources");
+        assert_eq!(stopped.state, SandboxState::Stopped);
+
+        let logged = calls.snapshot();
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres"
+                .to_string()
+        ));
+        assert!(logged.contains(
+            &"runtime.stop_and_remove_container:ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis"
+                .to_string()
+        ));
+        assert!(logged.contains(
+            &"runtime.remove_volume:ministack-elasticache-ether-sbx-1-redis".to_string()
+        ));
+        assert!(logged
+            .contains(&"runtime.remove_volume:ministack-rds-ether-sbx-1-postgres".to_string()));
+        for untouched in [
+            "runtime.stop_and_remove_container:other-rds",
+            "runtime.stop_and_remove_container:user-container",
+            "runtime.remove_volume:ministack-elasticache-ether-sbx-2-redis",
+            "runtime.remove_volume:user-volume",
+            "runtime.remove_network:ether-net-sbx-2",
+            "runtime.remove_network:user-network",
+        ] {
+            assert!(!logged.contains(&untouched.to_string()), "{logged:?}");
+        }
+        let kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        let nested = kinds
+            .iter()
+            .position(|kind| *kind == LifecycleEventKind::NestedCleanupVerified)
+            .expect("nested cleanup verified");
+        let stopped_event = kinds
+            .iter()
+            .position(|kind| *kind == LifecycleEventKind::SandboxStopped)
+            .expect("stopped");
+        assert!(nested < stopped_event, "{kinds:?}");
+    }
+
+    #[test]
+    fn down_recovers_when_ministack_crashed_and_cloud_deletes_fail() {
+        use crate::domain::{NetworkStatus, VolumeStatus};
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_nested_runtime(true, Some("/var/run/docker.sock".to_string()))
+            .with_database(Some(database_record("ether-sbx-1-postgres", "available")))
+            .with_redis(Some(cache_record(
+                "redis",
+                CacheEngine::Redis,
+                "ether-sbx-1-redis",
+                16379,
+                "available",
+            )));
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let labels = std::collections::BTreeMap::from([(
+            "ministack.instance".to_string(),
+            "sbx-1:4566".to_string(),
+        )]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_list_containers(vec![
+                ContainerStatus::new(
+                    "nested-rds",
+                    "ministack-rds-281afe4a44d7-instance-ether-sbx-1-postgres",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(labels.clone()),
+                ContainerStatus::new(
+                    "nested-cache",
+                    "ministack-elasticache-000000000000-us-east-1-ether-sbx-1-redis",
+                    false,
+                    "exited",
+                    Some(137),
+                )
+                .with_labels(labels),
+            ])
+            .with_list_networks(vec![NetworkStatus::new("net-1", "ether-net-sbx-1")])
+            .with_list_volumes(vec![
+                VolumeStatus::new("ministack-rds-ether-sbx-1-postgres"),
+                VolumeStatus::new("ministack-elasticache-ether-sbx-1-redis"),
+            ])
+            .with_inspect(Some(ContainerStatus::new(
+                "ctr-1",
+                ministack_container_name(&id),
+                false,
+                "exited",
+                Some(137),
+            )));
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_delete_error("ministack unreachable")
+            .with_cache_delete_error("ministack unreachable");
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let stopped = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_db_instance(Some("ether-sbx-1-postgres".to_string()))
+                .with_cache_instances(vec!["ether-sbx-1-redis".to_string()])
+                .execute(&id),
+        )
+        .expect("crashed MiniStack down recovers through verified runtime sweep");
+        assert_eq!(stopped.state, SandboxState::Stopped);
+        let logged = calls.snapshot();
+        assert!(logged
+            .contains(&"runtime.remove_volume:ministack-rds-ether-sbx-1-postgres".to_string()));
+        assert!(logged.contains(
+            &"runtime.remove_volume:ministack-elasticache-ether-sbx-1-redis".to_string()
+        ));
+        let kinds: Vec<LifecycleEventKind> =
+            events.events().iter().map(|event| event.kind).collect();
+        assert!(
+            kinds.contains(&LifecycleEventKind::DatabaseCleaned),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&LifecycleEventKind::CacheCleaned),
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&LifecycleEventKind::NestedCleanupVerified));
+        assert!(!kinds.contains(&LifecycleEventKind::SandboxError));
+        assert_eq!(kinds.last(), Some(&LifecycleEventKind::SandboxStopped));
+    }
+    #[test]
+    fn down_redacts_cleanup_errors_with_short_secrets() {
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let original = SandboxRecord::new(id.clone(), SandboxState::Running)
+            .with_container("ctr-1", ministack_container_name(&id))
+            .with_network("net-1", sandbox_network_name(&id))
+            .with_endpoint(
+                ministack_endpoint_url(MINISTACK_CONTAINER_PORT),
+                MINISTACK_CONTAINER_PORT,
+            )
+            .with_database(Some(database_record("ether-sbx-1-postgres", "available")));
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![original.clone()]);
+        let runtime =
+            RecordingRuntime::new(calls.clone()).with_inspect(Some(running_ministack(&id)));
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_rds_delete_error("delete failed for abc token");
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_000);
+
+        let error = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_secrets(vec!["abc".to_string()])
+                .with_db_instance(Some("ether-sbx-1-postgres".to_string()))
+                .execute(&id),
+        )
+        .expect_err("delete failure");
+        let message = error.to_string();
+        assert!(!message.contains("abc"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+        let recorded_events = events.events();
+        let serialized = format!("{recorded_events:?}");
+        assert!(!serialized.contains("abc"), "{serialized}");
+        let last = recorded_events.last().expect("error event");
+        assert_eq!(last.kind, LifecycleEventKind::SandboxError);
+        assert!(last
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("<redacted>") && !detail.contains("abc")));
+        let persisted = repository.load(&id).expect("load").expect("record");
+        assert!(!format!("{persisted:?}").contains("abc"));
     }
 }
