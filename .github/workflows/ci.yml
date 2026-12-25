@@ -93,13 +93,26 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+      - name: Resolve release version from Cargo.toml
+        run: |
+          python3 - <<'PY'
+          import json
+          import tomllib
+          from pathlib import Path
+
+          with Path("Cargo.toml").open("rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["version"]
+          Path(".auto-tag-version.json").write_text(
+              json.dumps({"version": version}) + "\n", encoding="utf-8"
+          )
+          PY
       - name: Run Auto-Tag
         id: auto-tag
         uses: ajxcodes/auto-tag@latest
         with:
           github-token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
           default-bump: patch
-          package-json: 'false'
+          package-json: '.auto-tag-version.json'
           create-release: 'true'
       - name: Update Floating Tags
         if: steps.auto-tag.outputs.bumped == 'true'
