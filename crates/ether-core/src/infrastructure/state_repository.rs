@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EcsClusterRecord,
-    EcsContainerRecord, EcsPortRecord, EcsRecord, EcsServiceRecord, EcsTaskDefinitionRecord,
-    EcsTaskRecord, EtherError, EventBusRecord, EventRuleRecord, EventTargetRecord, QueueRecord,
-    RdsInstanceRecord, ResourcesRecord, SandboxId, SandboxRecord, SandboxState, SecretRecord,
-    SubscriptionRecord, TopicRecord,
+    ApiGatewayRecord, ApiGatewayRouteRecord, CacheEndpoint, CacheEngine, CacheInstanceRecord,
+    DatabaseEngine, EcsClusterRecord, EcsContainerRecord, EcsPortRecord, EcsRecord,
+    EcsServiceRecord, EcsTaskDefinitionRecord, EcsTaskRecord, EtherError, EventBusRecord,
+    EventRuleRecord, EventTargetRecord, LambdaFunctionRecord, LambdaRecord, OpensearchDomainRecord,
+    QueueRecord, RdsInstanceRecord, ResourcesRecord, SandboxId, SandboxRecord, SandboxState,
+    SecretRecord, SubscriptionRecord, TopicRecord,
 };
 use crate::infrastructure::state_paths::sandbox_state_path;
 use crate::ports::SandboxStateRepository;
@@ -46,6 +47,232 @@ struct SandboxRecordDto {
     resources: ResourcesRecordDto,
     #[serde(default, skip_serializing_if = "EcsRecordDto::is_empty")]
     ecs: EcsRecordDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opensearch: Option<OpensearchDomainRecordDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_gateway: Option<ApiGatewayRecordDto>,
+    #[serde(default, skip_serializing_if = "LambdaRecordDto::is_empty")]
+    lambda: LambdaRecordDto,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OpensearchDomainRecordDto {
+    domain_name: String,
+    engine_version: String,
+    instance_type: String,
+    instance_count: u16,
+    endpoint_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dashboards_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dashboard_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arn: Option<String>,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nested_container_name: Option<String>,
+}
+
+impl OpensearchDomainRecordDto {
+    fn from_record(record: &OpensearchDomainRecord) -> Self {
+        Self {
+            domain_name: record.domain_name.clone(),
+            engine_version: record.engine_version.clone(),
+            instance_type: record.instance_type.clone(),
+            instance_count: record.instance_count,
+            endpoint_url: record.endpoint_url.clone(),
+            dashboards_url: record.dashboards_url.clone(),
+            endpoint: record.endpoint.clone(),
+            dashboard_endpoint: record.dashboard_endpoint.clone(),
+            arn: record.arn.clone(),
+            status: record.status.clone(),
+            nested_container_name: record.nested_container_name.clone(),
+        }
+    }
+
+    fn into_record(self) -> OpensearchDomainRecord {
+        OpensearchDomainRecord {
+            domain_name: self.domain_name,
+            engine_version: self.engine_version,
+            instance_type: self.instance_type,
+            instance_count: self.instance_count,
+            endpoint_url: self.endpoint_url,
+            dashboards_url: self.dashboards_url,
+            endpoint: self.endpoint,
+            dashboard_endpoint: self.dashboard_endpoint,
+            arn: self.arn,
+            status: self.status,
+            nested_container_name: self.nested_container_name,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ApiGatewayRouteRecordDto {
+    route_key: String,
+    path: String,
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lambda: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uri: Option<String>,
+    integration_id: String,
+    route_id: String,
+    status: String,
+}
+
+impl ApiGatewayRouteRecordDto {
+    fn from_record(record: &ApiGatewayRouteRecord) -> Self {
+        Self {
+            route_key: record.route_key.clone(),
+            path: record.path.clone(),
+            url: record.url.clone(),
+            lambda: record.lambda.clone(),
+            uri: record.uri.clone(),
+            integration_id: record.integration_id.clone(),
+            route_id: record.route_id.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> ApiGatewayRouteRecord {
+        ApiGatewayRouteRecord {
+            route_key: self.route_key,
+            path: self.path,
+            url: self.url,
+            lambda: self.lambda,
+            uri: self.uri,
+            integration_id: self.integration_id,
+            route_id: self.route_id,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ApiGatewayRecordDto {
+    api_id: String,
+    name: String,
+    stage_name: String,
+    base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_endpoint: Option<String>,
+    #[serde(default)]
+    routes: Vec<ApiGatewayRouteRecordDto>,
+    status: String,
+}
+
+impl ApiGatewayRecordDto {
+    fn from_record(record: &ApiGatewayRecord) -> Self {
+        Self {
+            api_id: record.api_id.clone(),
+            name: record.name.clone(),
+            stage_name: record.stage_name.clone(),
+            base_url: record.base_url.clone(),
+            api_endpoint: record.api_endpoint.clone(),
+            routes: record
+                .routes
+                .iter()
+                .map(ApiGatewayRouteRecordDto::from_record)
+                .collect(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> ApiGatewayRecord {
+        ApiGatewayRecord {
+            api_id: self.api_id,
+            name: self.name,
+            stage_name: self.stage_name,
+            base_url: self.base_url,
+            api_endpoint: self.api_endpoint,
+            routes: self
+                .routes
+                .into_iter()
+                .map(ApiGatewayRouteRecordDto::into_record)
+                .collect(),
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LambdaFunctionRecordDto {
+    name: String,
+    arn: String,
+    package_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handler: Option<String>,
+    memory_mb: u16,
+    timeout_seconds: u16,
+    role_arn: String,
+    status: String,
+}
+
+impl LambdaFunctionRecordDto {
+    fn from_record(record: &LambdaFunctionRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            arn: record.arn.clone(),
+            package_type: record.package_type.clone(),
+            runtime: record.runtime.clone(),
+            handler: record.handler.clone(),
+            memory_mb: record.memory_mb,
+            timeout_seconds: record.timeout_seconds,
+            role_arn: record.role_arn.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> LambdaFunctionRecord {
+        LambdaFunctionRecord {
+            name: self.name,
+            arn: self.arn,
+            package_type: self.package_type,
+            runtime: self.runtime,
+            handler: self.handler,
+            memory_mb: self.memory_mb,
+            timeout_seconds: self.timeout_seconds,
+            role_arn: self.role_arn,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LambdaRecordDto {
+    #[serde(default)]
+    functions: Vec<LambdaFunctionRecordDto>,
+}
+
+impl LambdaRecordDto {
+    fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+    }
+
+    fn from_record(record: &LambdaRecord) -> Self {
+        Self {
+            functions: record
+                .functions
+                .iter()
+                .map(LambdaFunctionRecordDto::from_record)
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> LambdaRecord {
+        LambdaRecord {
+            functions: self
+                .functions
+                .into_iter()
+                .map(LambdaFunctionRecordDto::into_record)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -851,6 +1078,15 @@ impl SandboxRecordDto {
                 .map(CacheInstanceRecordDto::from_record),
             resources: ResourcesRecordDto::from_record(&record.resources),
             ecs: EcsRecordDto::from_record(&record.ecs),
+            opensearch: record
+                .opensearch
+                .as_ref()
+                .map(OpensearchDomainRecordDto::from_record),
+            api_gateway: record
+                .api_gateway
+                .as_ref()
+                .map(ApiGatewayRecordDto::from_record),
+            lambda: LambdaRecordDto::from_record(&record.lambda),
         }
     }
 
@@ -886,6 +1122,9 @@ impl SandboxRecordDto {
         };
         record.resources = self.resources.into_record();
         record.ecs = self.ecs.into_record();
+        record.opensearch = self.opensearch.map(OpensearchDomainRecordDto::into_record);
+        record.api_gateway = self.api_gateway.map(ApiGatewayRecordDto::into_record);
+        record.lambda = self.lambda.into_record();
         Ok(record)
     }
 }
@@ -1496,5 +1735,100 @@ mod tests {
             .expect("load legacy")
             .expect("legacy record");
         assert!(loaded.ecs.is_empty());
+    }
+
+    #[test]
+    fn file_repository_round_trips_service_mesh_records_and_legacy_checkpoint() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let sbx = SandboxId::new("svcmesh").expect("id");
+        let secret_value = "secret-lambda-env-value";
+        let zip_bytes = b"PK\x03\x04zip-bytes-payload";
+        let mut record = SandboxRecord::new(sbx.clone(), SandboxState::Running);
+        record.opensearch = Some(OpensearchDomainRecord {
+            domain_name: "ether-svcmesh-search".to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint_url: "http://127.0.0.1:14771".to_string(),
+            dashboards_url: Some("http://127.0.0.1:15801".to_string()),
+            endpoint: Some("127.0.0.1:9200".to_string()),
+            dashboard_endpoint: Some("127.0.0.1:5601".to_string()),
+            arn: Some("arn:aws:es:us-east-1:000000000000:domain/ether-svcmesh-search".to_string()),
+            status: "available".to_string(),
+            nested_container_name: Some("ministack-opensearch-ether-svcmesh-search".to_string()),
+        });
+        record.api_gateway = Some(ApiGatewayRecord {
+            api_id: "0123abcd".to_string(),
+            name: "ether-svcmesh-api".to_string(),
+            stage_name: "dev".to_string(),
+            base_url: "http://localhost:4566/_aws/execute-api/0123abcd/dev".to_string(),
+            api_endpoint: Some("http://localhost:4566".to_string()),
+            routes: vec![ApiGatewayRouteRecord {
+                route_key: "GET /hello".to_string(),
+                path: "/hello".to_string(),
+                url: "http://localhost:4566/_aws/execute-api/0123abcd/dev/hello".to_string(),
+                lambda: Some("echo".to_string()),
+                uri: None,
+                integration_id: "integ-1".to_string(),
+                route_id: "route-1".to_string(),
+                status: "available".to_string(),
+            }],
+            status: "available".to_string(),
+        });
+        record.lambda = LambdaRecord {
+            functions: vec![LambdaFunctionRecord {
+                name: "echo".to_string(),
+                arn: "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string(),
+                package_type: "Zip".to_string(),
+                runtime: Some("python3.12".to_string()),
+                handler: Some("index.handler".to_string()),
+                memory_mb: 128,
+                timeout_seconds: 3,
+                role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                status: "available".to_string(),
+            }],
+        };
+        repository.save(&record).expect("save");
+        let path = dir.path().join(".ether/sandboxes/svcmesh.json");
+        let raw = fs::read_to_string(&path).expect("read raw");
+        assert!(raw.contains("\"opensearch\":{"), "{raw}");
+        assert!(raw.contains("\"api_gateway\":{"), "{raw}");
+        assert!(raw.contains("\"lambda\":{"), "{raw}");
+        assert!(!raw.contains(secret_value), "{raw}");
+        let zip_text = String::from_utf8_lossy(zip_bytes).into_owned();
+        assert!(!raw.contains(&zip_text), "{raw}");
+        assert!(!raw.contains("zip-bytes-payload"), "{raw}");
+        let loaded = repository.load(&sbx).expect("load").expect("record");
+        assert_eq!(loaded, record);
+
+        let legacy_dir = tempfile::tempdir().expect("legacy dir");
+        let legacy_path = legacy_dir.path().join(".ether/sandboxes/legacy.json");
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("create dir");
+        fs::write(
+            &legacy_path,
+            "{\"schema_version\":1,\"id\":\"legacy\",\"state\":\"STOPPED\",\"container_id\":null,\"container_name\":null,\"network_id\":null,\"network_name\":null,\"endpoint_url\":null,\"port\":null,\"image\":null,\"started_at_unix_secs\":null,\"updated_at_unix_secs\":null,\"seeded_buckets\":[],\"seeded_tables\":[]}",
+        )
+        .expect("write legacy");
+        let legacy_repository = FileSandboxStateRepository::new(legacy_dir.path());
+        let loaded = legacy_repository
+            .load(&SandboxId::new("legacy").expect("legacy id"))
+            .expect("load legacy")
+            .expect("legacy record");
+        assert!(loaded.opensearch.is_none());
+        assert!(loaded.api_gateway.is_none());
+        assert!(loaded.lambda.is_empty());
+
+        let empty_dir = tempfile::tempdir().expect("empty dir");
+        let mut empty_repository = FileSandboxStateRepository::new(empty_dir.path());
+        let empty_id = SandboxId::new("empty").expect("id");
+        empty_repository
+            .save(&SandboxRecord::new(empty_id, SandboxState::Stopped))
+            .expect("save empty");
+        let raw = fs::read_to_string(empty_dir.path().join(".ether/sandboxes/empty.json"))
+            .expect("read empty");
+        assert!(!raw.contains("\"opensearch\""), "{raw}");
+        assert!(!raw.contains("\"api_gateway\""), "{raw}");
+        assert!(!raw.contains("\"lambda\""), "{raw}");
     }
 }

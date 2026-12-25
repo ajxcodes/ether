@@ -3,8 +3,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ministack_endpoint_url, normalize_env_key, CacheEndpoint, CacheEngine, DatabaseEngine,
-    EcsRecord, EtherError, ResourcesRecord, SandboxId, LOCAL_DUMMY_SECRET_VALUE,
+    ministack_endpoint_url, normalize_env_key, ApiGatewayRecord, CacheEndpoint, CacheEngine,
+    DatabaseEngine, EcsRecord, EtherError, LambdaRecord, OpensearchDomainRecord, ResourcesRecord,
+    SandboxId, LOCAL_DUMMY_SECRET_VALUE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +467,40 @@ pub fn ecs_environment_pairs(record: &EcsRecord) -> Vec<(String, String)> {
                 pairs.push((format!("ECS_TASK_URL_{key}"), url));
             }
         }
+    }
+    pairs
+}
+
+pub fn opensearch_environment_pairs(record: &OpensearchDomainRecord) -> Vec<(String, String)> {
+    let mut pairs = vec![(
+        "OPENSEARCH_ENDPOINT".to_string(),
+        record.endpoint_url.clone(),
+    )];
+    if let Some(dashboards_url) = &record.dashboards_url {
+        pairs.push((
+            "OPENSEARCH_DASHBOARDS_URL".to_string(),
+            dashboards_url.clone(),
+        ));
+    }
+    pairs
+}
+
+pub fn api_gateway_environment_pairs(record: &ApiGatewayRecord) -> Vec<(String, String)> {
+    vec![
+        ("API_BASE_URL".to_string(), record.base_url.clone()),
+        ("API_ID".to_string(), record.api_id.clone()),
+        ("API_STAGE".to_string(), record.stage_name.clone()),
+    ]
+}
+
+pub fn lambda_environment_pairs(record: &LambdaRecord) -> Vec<(String, String)> {
+    let mut functions: Vec<_> = record.functions.iter().collect();
+    functions.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut pairs = Vec::new();
+    for function in functions {
+        let key = normalize_env_key(&function.name);
+        pairs.push((format!("LAMBDA_{key}_NAME"), function.name.clone()));
+        pairs.push((format!("LAMBDA_{key}_ARN"), function.arn.clone()));
     }
     pairs
 }
@@ -1009,5 +1044,107 @@ mod tests {
             ]
         );
         assert!(resource_environment_pairs(&ResourcesRecord::default()).is_empty());
+    }
+
+    #[test]
+    fn service_mesh_environment_pairs_are_ordered_and_hide_lambda_env() {
+        let record = OpensearchDomainRecord {
+            domain_name: "ether-sbx-1-search".to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint_url: "http://127.0.0.1:14571".to_string(),
+            dashboards_url: Some("http://127.0.0.1:15601".to_string()),
+            endpoint: Some("opensearch:9200".to_string()),
+            dashboard_endpoint: Some("dashboards:5601".to_string()),
+            arn: Some("arn:aws:es:us-east-1:000000000000:domain/ether-sbx-1-search".to_string()),
+            status: "available".to_string(),
+            nested_container_name: None,
+        };
+        assert_eq!(
+            opensearch_environment_pairs(&record),
+            vec![
+                (
+                    "OPENSEARCH_ENDPOINT".to_string(),
+                    "http://127.0.0.1:14571".to_string()
+                ),
+                (
+                    "OPENSEARCH_DASHBOARDS_URL".to_string(),
+                    "http://127.0.0.1:15601".to_string()
+                ),
+            ]
+        );
+        let mut without_dashboards = record.clone();
+        without_dashboards.dashboards_url = None;
+        assert_eq!(
+            opensearch_environment_pairs(&without_dashboards),
+            vec![(
+                "OPENSEARCH_ENDPOINT".to_string(),
+                "http://127.0.0.1:14571".to_string()
+            )]
+        );
+
+        let api = ApiGatewayRecord {
+            api_id: "0a1b2c3d".to_string(),
+            name: "ether-sbx-1-api".to_string(),
+            stage_name: "dev".to_string(),
+            base_url: "http://localhost:4566/_aws/execute-api/0a1b2c3d/dev".to_string(),
+            api_endpoint: Some("http://localhost:4566".to_string()),
+            routes: Vec::new(),
+            status: "available".to_string(),
+        };
+        assert_eq!(
+            api_gateway_environment_pairs(&api),
+            vec![
+                (
+                    "API_BASE_URL".to_string(),
+                    "http://localhost:4566/_aws/execute-api/0a1b2c3d/dev".to_string()
+                ),
+                ("API_ID".to_string(), "0a1b2c3d".to_string()),
+                ("API_STAGE".to_string(), "dev".to_string()),
+            ]
+        );
+
+        let lambda = LambdaRecord {
+            functions: vec![
+                crate::domain::LambdaFunctionRecord {
+                    name: "zeta".to_string(),
+                    arn: "arn:aws:lambda:us-east-1:000000000000:function:zeta".to_string(),
+                    package_type: "Zip".to_string(),
+                    runtime: Some("python3.12".to_string()),
+                    handler: Some("index.handler".to_string()),
+                    memory_mb: 128,
+                    timeout_seconds: 3,
+                    role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                    status: "available".to_string(),
+                },
+                crate::domain::LambdaFunctionRecord {
+                    name: "echo".to_string(),
+                    arn: "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string(),
+                    package_type: "Zip".to_string(),
+                    runtime: Some("python3.12".to_string()),
+                    handler: Some("index.handler".to_string()),
+                    memory_mb: 128,
+                    timeout_seconds: 3,
+                    role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                    status: "available".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            lambda_environment_pairs(&lambda),
+            vec![
+                ("LAMBDA_ECHO_NAME".to_string(), "echo".to_string()),
+                (
+                    "LAMBDA_ECHO_ARN".to_string(),
+                    "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string()
+                ),
+                ("LAMBDA_ZETA_NAME".to_string(), "zeta".to_string()),
+                (
+                    "LAMBDA_ZETA_ARN".to_string(),
+                    "arn:aws:lambda:us-east-1:000000000000:function:zeta".to_string()
+                ),
+            ]
+        );
     }
 }

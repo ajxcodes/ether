@@ -7,14 +7,16 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::domain::{
-    CloudConfig, EcsConfig, EcsContainerConfig, EcsHealthCheckConfig, EcsTaskDefinitionConfig,
-    EtherError, EtherManifest, EventBusConfig, EventRuleConfig, EventRuleState, EventTargetConfig,
-    Manifest, MemcachedConfig, MiniStackConfig, NestedContainerConfig, PostgresConfig, QueueConfig,
-    RedisConfig, ResourcesConfig, SandboxConfig, SecretConfig, ServicesConfig, SinkConfig,
-    SubscriptionConfig, TopicConfig, DEFAULT_DATABASE_ENGINE, DEFAULT_ELASTICACHE_BASE_PORT,
-    DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE, DEFAULT_MINISTACK_PORT,
-    DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT, DEFAULT_RDS_BASE_PORT,
-    DEFAULT_REDIS_ENGINE, DEFAULT_STARTUP_TIMEOUT_MS,
+    ApiGatewayConfig, ApiGatewayRouteConfig, CloudConfig, EcsConfig, EcsContainerConfig,
+    EcsHealthCheckConfig, EcsTaskDefinitionConfig, EtherError, EtherManifest, EventBusConfig,
+    EventRuleConfig, EventRuleState, EventTargetConfig, LambdaConfig, LambdaFunctionConfig,
+    Manifest, MemcachedConfig, MiniStackConfig, NestedContainerConfig, OpensearchConfig,
+    PostgresConfig, QueueConfig, RedisConfig, ResourcesConfig, SandboxConfig, SecretConfig,
+    ServicesConfig, SinkConfig, SubscriptionConfig, TopicConfig, DEFAULT_DATABASE_ENGINE,
+    DEFAULT_ELASTICACHE_BASE_PORT, DEFAULT_LAMBDA_EXECUTOR, DEFAULT_MINISTACK_IMAGE,
+    DEFAULT_MINISTACK_PORT, DEFAULT_MINISTACK_SERVICES, DEFAULT_OPENSEARCH_BASE_PORT,
+    DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT, DEFAULT_RDS_BASE_PORT, DEFAULT_REDIS_ENGINE,
+    DEFAULT_STARTUP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +179,8 @@ struct MiniStackDto {
     elasticache_base_port: i64,
     #[serde(default = "default_opensearch_base_port")]
     opensearch_base_port: i64,
+    #[serde(default = "default_opensearch_dashboards_base_port")]
+    opensearch_dashboards_base_port: i64,
     #[serde(default)]
     opensearch_dataplane: bool,
     #[serde(default)]
@@ -205,6 +209,7 @@ impl Default for MiniStackDto {
             rds_base_port: default_rds_base_port(),
             elasticache_base_port: default_elasticache_base_port(),
             opensearch_base_port: default_opensearch_base_port(),
+            opensearch_dashboards_base_port: default_opensearch_dashboards_base_port(),
             opensearch_dataplane: false,
             opensearch_dashboards: false,
             lambda_executor: default_lambda_executor(),
@@ -226,6 +231,95 @@ struct ServicesDto {
     memcached: Option<MemcachedDto>,
     #[serde(default)]
     ecs: Option<EcsDto>,
+    #[serde(default)]
+    opensearch: Option<OpenSearchDto>,
+    #[serde(default)]
+    api_gateway: Option<ApiGatewayDto>,
+    #[serde(default)]
+    lambda: Option<LambdaDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenSearchDto {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    domain_name: Option<String>,
+    #[serde(default)]
+    engine_version: Option<String>,
+    #[serde(default)]
+    instance_type: Option<String>,
+    #[serde(default)]
+    instance_count: Option<i64>,
+    #[serde(default)]
+    dashboards: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LambdaDto {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    functions: Vec<LambdaFunctionDto>,
+    #[serde(default)]
+    strict: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LambdaFunctionDto {
+    name: String,
+    #[serde(default)]
+    runtime: Option<String>,
+    #[serde(default)]
+    handler: Option<String>,
+    #[serde(default)]
+    inline_code: Option<String>,
+    #[serde(default)]
+    zip_path: Option<String>,
+    #[serde(default)]
+    image_uri: Option<String>,
+    #[serde(default)]
+    memory_mb: Option<i64>,
+    #[serde(default)]
+    timeout_seconds: Option<i64>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    role_arn: Option<String>,
+    #[serde(default)]
+    warm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiGatewayDto {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    stage_name: Option<String>,
+    #[serde(default)]
+    routes: Vec<ApiGatewayRouteDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiGatewayRouteDto {
+    route_key: String,
+    #[serde(default)]
+    lambda: Option<String>,
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    integration_type: Option<String>,
+    #[serde(default)]
+    integration_method: Option<String>,
+    #[serde(default)]
+    payload_format_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,6 +513,10 @@ fn default_opensearch_base_port() -> i64 {
     i64::from(DEFAULT_OPENSEARCH_BASE_PORT)
 }
 
+fn default_opensearch_dashboards_base_port() -> i64 {
+    i64::from(DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT)
+}
+
 fn default_lambda_executor() -> String {
     DEFAULT_LAMBDA_EXECUTOR.to_string()
 }
@@ -432,7 +530,7 @@ fn default_redis_engine() -> String {
 }
 
 impl EtherManifestDto {
-    fn try_into_domain(self) -> Result<EtherManifest, EtherError> {
+    fn try_into_domain(self, base_root: &Path) -> Result<EtherManifest, EtherError> {
         let sandbox = SandboxConfig::new(
             self.sandbox.name,
             self.sandbox.airgap,
@@ -451,7 +549,8 @@ impl EtherManifestDto {
             ministack_dto.lambda_strict,
             ministack_dto.elasticache_cluster_mode_real,
             ministack_dto.ministack_rds_public_endpoint,
-        )?;
+        )?
+        .with_opensearch_dashboards_base_port(ministack_dto.opensearch_dashboards_base_port)?;
         let image = ministack_dto
             .image
             .unwrap_or_else(|| DEFAULT_MINISTACK_IMAGE.to_string());
@@ -571,6 +670,94 @@ impl EtherManifestDto {
             .with_memcached(memcached)
             .with_ecs(ecs);
 
+        let opensearch = match self.services.opensearch {
+            Some(dto) => Some(OpensearchConfig::from_parts(
+                dto.enabled,
+                dto.domain_name,
+                dto.engine_version,
+                dto.instance_type,
+                dto.instance_count,
+                dto.dashboards,
+            )?),
+            None => None,
+        };
+        let lambda = match self.services.lambda {
+            Some(dto) => {
+                let mut functions = Vec::with_capacity(dto.functions.len());
+                for function in dto.functions {
+                    let zip_bytes = match function.zip_path {
+                        Some(raw) => {
+                            let trimmed = raw.trim().to_string();
+                            if trimmed.is_empty() {
+                                return Err(EtherError::InvalidManifest(format!(
+                                    "[services.lambda].functions[{}].zip_path must not be empty when provided",
+                                    function.name
+                                )));
+                            }
+                            let candidate = Path::new(&trimmed);
+                            let resolved = if candidate.is_absolute() {
+                                candidate.to_path_buf()
+                            } else {
+                                base_root.join(candidate)
+                            };
+                            let bytes = fs::read(&resolved).map_err(|error| {
+                                EtherError::ManifestRead(format!("{}: {error}", resolved.display()))
+                            })?;
+                            if bytes.is_empty() {
+                                return Err(EtherError::InvalidManifest(format!(
+                                    "[services.lambda].functions[{}].zip_path resolved to an empty file",
+                                    function.name
+                                )));
+                            }
+                            Some(bytes)
+                        }
+                        None => None,
+                    };
+                    functions.push(LambdaFunctionConfig::from_parts(
+                        function.name,
+                        function.runtime,
+                        function.handler,
+                        function.inline_code,
+                        zip_bytes,
+                        function.image_uri,
+                        function.memory_mb,
+                        function.timeout_seconds,
+                        function.env,
+                        function.role_arn,
+                        function.warm,
+                    )?);
+                }
+                Some(LambdaConfig::new(dto.enabled, dto.strict, functions)?)
+            }
+            None => None,
+        };
+        let api_gateway = match self.services.api_gateway {
+            Some(dto) => {
+                let mut routes = Vec::with_capacity(dto.routes.len());
+                for route in dto.routes {
+                    routes.push(ApiGatewayRouteConfig::from_parts(
+                        route.route_key,
+                        route.lambda,
+                        route.uri,
+                        route.integration_type,
+                        route.integration_method,
+                        route.payload_format_version,
+                    )?);
+                }
+                Some(ApiGatewayConfig::from_parts(
+                    dto.enabled,
+                    dto.name,
+                    dto.stage_name,
+                    routes,
+                )?)
+            }
+            None => None,
+        };
+        let services = services
+            .with_opensearch(opensearch)
+            .with_lambda(lambda)
+            .with_api_gateway(api_gateway);
+
         let sink = match self.sink {
             Some(dto) => Some(SinkConfig::new(
                 dto.enabled,
@@ -647,6 +834,9 @@ impl EtherManifestDto {
             event_targets,
         )?;
 
+        if let Some(api_gateway) = services.api_gateway() {
+            api_gateway.validate_lambda_references(services.lambda())?;
+        }
         if let Some(ecs) = services.ecs() {
             ecs.validate_secret_references(&resources)?;
         }
@@ -697,10 +887,10 @@ fn secret_config_from_dto(dto: SecretDto) -> Result<SecretConfig, EtherError> {
     }
 }
 
-fn parse_ether_manifest(content: &str) -> Result<EtherManifest, EtherError> {
+fn parse_ether_manifest(content: &str, base_root: &Path) -> Result<EtherManifest, EtherError> {
     let dto: EtherManifestDto =
         toml::from_str(content).map_err(|error| EtherError::ManifestParse(error.to_string()))?;
-    dto.try_into_domain()
+    dto.try_into_domain(base_root)
 }
 
 pub struct FileManifestLoader;
@@ -721,13 +911,18 @@ impl FileManifestLoader {
         let path = path.as_ref();
         let content = fs::read_to_string(path)
             .map_err(|error| EtherError::ManifestRead(format!("{}: {error}", path.display())))?;
-        parse_ether_manifest(&content)
+        let base_root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parse_ether_manifest(&content, base_root)
     }
 
     pub fn load_from_workspace(root: impl AsRef<Path>) -> Result<EtherManifest, EtherError> {
-        let path = root.as_ref().join(".ether.toml");
+        let root = root.as_ref();
+        let path = root.join(".ether.toml");
         match fs::read_to_string(&path) {
-            Ok(content) => parse_ether_manifest(&content),
+            Ok(content) => parse_ether_manifest(&content, root),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(EtherManifest::zero_file_default())
             }
@@ -1474,5 +1669,166 @@ secrets = { MISSING = "app/missing" }
         let manifest = FileManifestLoader::load_ether_manifest(template.path()).expect("template");
         assert_eq!(manifest, EtherManifest::zero_file_default());
         assert!(manifest.services().ecs().is_none());
+    }
+
+    #[test]
+    fn loads_opensearch_api_gateway_and_lambda_sections_and_zip_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_bytes = b"PK\x03\x04zip-payload";
+        fs::write(dir.path().join("function.zip"), zip_bytes).expect("write zip");
+        let manifest_path = dir.path().join(".ether.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[sandbox]
+name = "svcmesh"
+startup_timeout_ms = 30000
+
+[cloud.ministack]
+port = 4566
+services = ["s3"]
+opensearch_base_port = 14771
+opensearch_dashboards_base_port = 15801
+
+[services.opensearch]
+enabled = true
+domain_name = "ether-svcmesh-search"
+engine_version = "OpenSearch_2.15"
+instance_type = "t3.small.search"
+instance_count = 2
+dashboards = true
+
+[services.lambda]
+strict = true
+
+[[services.lambda.functions]]
+name = "zeta"
+runtime = "nodejs20.x"
+handler = "index.handler"
+inline_code = "exports.handler = async () => 'z'"
+warm = true
+
+[[services.lambda.functions]]
+name = "echo"
+runtime = "python3.12"
+handler = "index.handler"
+zip_path = "function.zip"
+memory_mb = 256
+timeout_seconds = 10
+env = { ETHER_SMOKE = "ok" }
+
+[services.api_gateway]
+enabled = true
+name = "ether-svcmesh-api"
+stage_name = "dev"
+
+[[services.api_gateway.routes]]
+route_key = "GET /zeta"
+lambda = "zeta"
+
+[[services.api_gateway.routes]]
+route_key = "POST /echo"
+lambda = "echo"
+
+[[services.api_gateway.routes]]
+route_key = "GET /proxy"
+uri = "https://example.invalid/proxy"
+integration_method = "GET"
+"#,
+        )
+        .expect("write manifest");
+
+        let manifest =
+            FileManifestLoader::load_ether_manifest(&manifest_path).expect("valid manifest");
+        let opensearch = manifest.services().opensearch().expect("opensearch");
+        assert!(opensearch.enabled());
+        assert!(opensearch.dashboards());
+        assert_eq!(opensearch.instance_count(), 2);
+        assert_eq!(
+            manifest
+                .ministack()
+                .nested()
+                .opensearch_dashboards_base_port(),
+            15801
+        );
+        let lambda = manifest.services().lambda().expect("lambda");
+        assert!(lambda.enabled());
+        assert!(lambda.strict());
+        assert_eq!(
+            lambda
+                .functions()
+                .iter()
+                .map(|function| function.name())
+                .collect::<Vec<_>>(),
+            vec!["echo", "zeta"]
+        );
+        let echo = &lambda.functions()[0];
+        assert_eq!(echo.zip_bytes(), Some(zip_bytes.as_slice()));
+        assert_eq!(echo.memory_mb(), 256);
+        assert_eq!(echo.timeout_seconds(), 10);
+        assert_eq!(
+            echo.env().get("ETHER_SMOKE").map(String::as_str),
+            Some("ok")
+        );
+        let api_gateway = manifest.services().api_gateway().expect("api gateway");
+        assert!(api_gateway.enabled());
+        assert_eq!(api_gateway.stage_name(), "dev");
+        assert_eq!(
+            api_gateway
+                .routes()
+                .iter()
+                .map(|route| route.route_key())
+                .collect::<Vec<_>>(),
+            vec!["GET /proxy", "GET /zeta", "POST /echo"]
+        );
+        assert_eq!(api_gateway.routes()[0].integration_type(), "HTTP_PROXY");
+        assert_eq!(api_gateway.routes()[2].integration_type(), "AWS_PROXY");
+
+        for (toml, expected) in [
+            (
+                "[sandbox]\nname=\"d\"\n[services.lambda]\n[[services.lambda.functions]]\nname=\"echo\"\nruntime=\"python3.12\"\nhandler=\"index.handler\"\ninline_code=\"code\"\n[services.api_gateway]\n[[services.api_gateway.routes]]\nroute_key=\"GET /hello\"\nlambda=\"missing\"\n",
+                "undeclared",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.opensearch]\nbogus = true\n",
+                "bogus",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[cloud.ministack]\nopensearch_dashboards_base_port = 70000\n",
+                "port",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.opensearch]\ninstance_count = 0\n",
+                "instance_count",
+            ),
+            (
+                "[sandbox]\nname=\"d\"\n[services.lambda]\n[[services.lambda.functions]]\nname=\"echo\"\nzip_path=\"missing.zip\"\n",
+                "missing.zip",
+            ),
+        ] {
+            let path = dir.path().join("invalid.toml");
+            fs::write(&path, toml).expect("write invalid");
+            let error = FileManifestLoader::load_ether_manifest(&path).expect_err("invalid");
+            assert!(
+                matches!(
+                    error,
+                    EtherError::InvalidManifest(_)
+                        | EtherError::ManifestParse(_)
+                        | EtherError::ManifestRead(_)
+                ),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        fs::write(dir.path().join("empty.zip"), b"").expect("write empty zip");
+        let empty_path = dir.path().join("empty.toml");
+        fs::write(
+            &empty_path,
+            "[sandbox]\nname=\"d\"\n[services.lambda]\n[[services.lambda.functions]]\nname=\"echo\"\nzip_path=\"empty.zip\"\n",
+        )
+        .expect("write empty zip manifest");
+        let error = FileManifestLoader::load_ether_manifest(&empty_path).expect_err("empty zip");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error:?}");
     }
 }

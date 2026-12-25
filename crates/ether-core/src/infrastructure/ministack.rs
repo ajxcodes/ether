@@ -1,17 +1,22 @@
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::{
-    CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest, DatabaseEngine,
-    EcsClusterInstance, EcsContainerDefinitionRequest, EcsContainerInstance, EcsLaunchRequest,
-    EcsNetworkMode, EcsPortBinding, EcsServiceInstance, EcsTaskDefinitionInstance,
-    EcsTaskDefinitionRequest, EcsTaskInstance, EtherError, EventBusInstance, EventBusRequest,
-    EventRuleInstance, EventRuleRequest, EventTargetInstance, EventTargetRequest,
-    ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest,
-    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
-    TopicRequest, DEFAULT_ECS_ASSIGN_PUBLIC_IP, DEFAULT_QUEUE_MAX_RECEIVE_COUNT,
+    ApiGatewayApiInstance, ApiGatewayIntegrationInstance, ApiGatewayIntegrationRequest,
+    ApiGatewayProvisionRequest, ApiGatewayRouteInstance, ApiGatewayRouteRequest,
+    ApiGatewayStageInstance, CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest,
+    DatabaseEngine, EcsClusterInstance, EcsContainerDefinitionRequest, EcsContainerInstance,
+    EcsLaunchRequest, EcsNetworkMode, EcsPortBinding, EcsServiceInstance,
+    EcsTaskDefinitionInstance, EcsTaskDefinitionRequest, EcsTaskInstance, EtherError,
+    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
+    EventTargetRequest, ExecuteSqlRequest, LambdaFunctionInstance, LambdaFunctionRequest,
+    LambdaInvokeResult, OpensearchDomain, OpensearchProvisionRequest, QueueInstance, QueueRequest,
+    RdsInstance, RdsProvisionRequest, SecretInstance, SecretRequest, SubscriptionInstance,
+    SubscriptionRequest, TopicInstance, TopicRequest, DEFAULT_ECS_ASSIGN_PUBLIC_IP,
+    DEFAULT_QUEUE_MAX_RECEIVE_COUNT,
 };
 use crate::infrastructure::socket::decode_response;
 use crate::ports::CloudProvisioner;
@@ -23,6 +28,7 @@ const BACKOFF_CAP_MS: u64 = 500;
 struct HttpResponse {
     status: u16,
     body: String,
+    headers: BTreeMap<String, String>,
 }
 
 fn parse_endpoint(endpoint_url: &str) -> Result<SocketAddr, EtherError> {
@@ -124,9 +130,16 @@ fn exchange_with_timeout(
     let response = decode_response(&raw).map_err(|error| {
         EtherError::Runtime(format!("invalid ministack HTTP response: {error}"))
     })?;
+    let mut headers = BTreeMap::new();
+    for (name, value) in response.headers() {
+        if let Ok(text) = value.to_str() {
+            headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
+        }
+    }
     Ok(HttpResponse {
         status: response.status().as_u16(),
         body: String::from_utf8_lossy(response.body()).into_owned(),
+        headers,
     })
 }
 
@@ -1155,6 +1168,496 @@ pub fn backoff_delays_until_timeout(timeout_ms: u64) -> Vec<u64> {
         attempt += 1;
     }
     delays
+}
+
+const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn rest_json_request(
+    endpoint_url: &str,
+    method: &str,
+    path: &str,
+    payload: Option<&serde_json::Value>,
+    extra_headers: &[(&str, &str)],
+    secrets: &[&str],
+) -> Result<HttpResponse, EtherError> {
+    let body = payload
+        .map(serde_json::Value::to_string)
+        .unwrap_or_default();
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    headers.extend_from_slice(extra_headers);
+    exchange_with_timeout(
+        endpoint_url,
+        method,
+        path,
+        &headers,
+        body.as_bytes(),
+        RDS_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| {
+        EtherError::Runtime(redact_many(
+            &format!("ministack request {method} {path} failed: {error}"),
+            secrets,
+        ))
+    })
+}
+
+fn rest_error_code(response: &HttpResponse) -> Option<String> {
+    if let Some(header) = response.headers.get("x-amzn-errortype") {
+        let trimmed = header.trim();
+        if !trimmed.is_empty() {
+            let first = trimmed
+                .split(',')
+                .next()
+                .unwrap_or(trimmed)
+                .split(':')
+                .next()
+                .unwrap_or(trimmed)
+                .trim();
+            if !first.is_empty() {
+                return Some(first.to_string());
+            }
+        }
+    }
+    json_error_code(&response.body)
+}
+
+fn rest_failure(
+    service: &str,
+    action: &str,
+    response: &HttpResponse,
+    secrets: &[&str],
+) -> EtherError {
+    let code = rest_error_code(response).unwrap_or_default();
+    let message = json_error_message(&response.body).unwrap_or_default();
+    let detail = match (code.is_empty(), message.is_empty()) {
+        (true, true) => format!("HTTP {}", response.status),
+        (false, true) => format!("HTTP {} ({code})", response.status),
+        (true, false) => format!("HTTP {}: {message}", response.status),
+        (false, false) => format!("HTTP {} ({code}): {message}", response.status),
+    };
+    EtherError::Runtime(redact_many(
+        &format!("ministack {service} {action} failed: {detail}"),
+        secrets,
+    ))
+}
+
+fn rest_not_found(response: &HttpResponse, candidates: &[&str]) -> bool {
+    if response.status == 404 {
+        return true;
+    }
+    rest_error_code(response).is_some_and(|code| candidates.contains(&code.as_str()))
+}
+
+fn value_string<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })
+}
+
+fn value_bool(value: &serde_json::Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|key| {
+        value.get(*key).and_then(|raw| {
+            raw.as_bool().or_else(|| {
+                raw.as_str()
+                    .and_then(|text| match text.trim().to_ascii_lowercase().as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    })
+            })
+        })
+    })
+}
+
+fn value_i64(value: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        value.get(*key).and_then(|raw| {
+            raw.as_i64().or_else(|| {
+                raw.as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            })
+        })
+    })
+}
+
+fn list_items<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Vec<&'a serde_json::Value> {
+    if let Some(array) = value.as_array() {
+        return array.iter().collect();
+    }
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_array))
+        .map(|array| array.iter().collect())
+        .unwrap_or_default()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut index = 0;
+    while index < bytes.len() {
+        let first = bytes[index];
+        let second = bytes.get(index + 1).copied();
+        let third = bytes.get(index + 2).copied();
+        out.push(char::from(TABLE[usize::from(first >> 2)]));
+        let second_bits = ((first & 0x03) << 4) | (second.unwrap_or(0) >> 4);
+        out.push(char::from(TABLE[usize::from(second_bits & 0x3f)]));
+        match second {
+            Some(second) => {
+                let third_bits = ((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6);
+                out.push(char::from(TABLE[usize::from(third_bits & 0x3f)]));
+                match third {
+                    Some(third) => {
+                        out.push(char::from(TABLE[usize::from(third & 0x3f)]));
+                    }
+                    None => out.push('='),
+                }
+            }
+            None => {
+                out.push('=');
+                out.push('=');
+            }
+        }
+        index += 3;
+    }
+    out
+}
+
+fn parse_opensearch_domain(value: &serde_json::Value) -> Result<OpensearchDomain, EtherError> {
+    let root = value
+        .get("DomainStatus")
+        .filter(|inner| inner.is_object())
+        .unwrap_or(value);
+    let domain_name = value_string(root, &["DomainName", "DomainId"])
+        .or_else(|| value_string(value, &["DomainName", "DomainId"]))
+        .unwrap_or_default()
+        .to_string();
+    let engine_version = value_string(root, &["EngineVersion"])
+        .unwrap_or_default()
+        .to_string();
+    let cluster = root.get("ClusterConfig");
+    let instance_type = cluster
+        .and_then(|inner| value_string(inner, &["InstanceType"]))
+        .unwrap_or_default()
+        .to_string();
+    let instance_count = cluster
+        .and_then(|inner| value_i64(inner, &["InstanceCount"]))
+        .unwrap_or(0)
+        .max(0) as u16;
+    let endpoint = value_string(root, &["Endpoint", "EndpointUrl"]).map(str::to_string);
+    let dashboard_endpoint = value_string(
+        root,
+        &[
+            "DashboardEndpoint",
+            "DashboardsEndpoint",
+            "DashboardEndpointUrl",
+        ],
+    )
+    .map(str::to_string);
+    let arn = value_string(root, &["ARN", "DomainArn", "DomainARN"]).map(str::to_string);
+    let processing = value_bool(root, &["Processing"]).unwrap_or(false);
+    let domain_processing_status =
+        value_string(root, &["DomainProcessingStatus"]).map(str::to_string);
+    let processing_lower = domain_processing_status
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    let endpoint_ready = endpoint
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    let status = if matches!(processing_lower.as_deref(), Some("failed" | "error")) {
+        "failed".to_string()
+    } else if !processing
+        && processing_lower
+            .as_deref()
+            .map(|value| value == "active")
+            .unwrap_or(true)
+        && endpoint_ready
+    {
+        "available".to_string()
+    } else if let Some(status) = &processing_lower {
+        status.clone()
+    } else {
+        "processing".to_string()
+    };
+    Ok(OpensearchDomain {
+        domain_name,
+        engine_version,
+        instance_type,
+        instance_count,
+        endpoint,
+        dashboard_endpoint,
+        arn,
+        processing,
+        domain_processing_status,
+        status,
+    })
+}
+
+fn evaluate_opensearch_wait(
+    described: Option<OpensearchDomain>,
+    request: &OpensearchProvisionRequest,
+) -> Result<(Option<OpensearchDomain>, String), EtherError> {
+    match described {
+        Some(instance) => {
+            let status = instance.status.clone();
+            if status == "failed" {
+                return Err(EtherError::Runtime(format!(
+                    "OpenSearch domain {} entered status failed",
+                    request.domain_name
+                )));
+            }
+            if status != "available" {
+                let detail = instance.domain_processing_status.clone().unwrap_or(status);
+                return Ok((None, detail));
+            }
+            let endpoint_ready = instance
+                .endpoint
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty());
+            let dashboards_ready = !request.dashboards
+                || instance
+                    .dashboard_endpoint
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty());
+            if endpoint_ready && dashboards_ready {
+                Ok((Some(instance), status))
+            } else {
+                let missing = if !endpoint_ready {
+                    "endpoint"
+                } else {
+                    "dashboard endpoint"
+                };
+                Ok((None, format!("available without {missing}")))
+            }
+        }
+        None => Ok((None, "missing".to_string())),
+    }
+}
+
+fn parse_api_gateway_api(
+    value: &serde_json::Value,
+    fallback_id: &str,
+    fallback_name: &str,
+) -> ApiGatewayApiInstance {
+    ApiGatewayApiInstance {
+        api_id: value_string(value, &["apiId", "ApiId"])
+            .unwrap_or(fallback_id)
+            .to_string(),
+        name: value_string(value, &["name", "Name"])
+            .unwrap_or(fallback_name)
+            .to_string(),
+        api_endpoint: value_string(value, &["apiEndpoint", "ApiEndpoint"]).map(str::to_string),
+        protocol_type: value_string(value, &["protocolType", "ProtocolType"])
+            .unwrap_or("HTTP")
+            .to_string(),
+        status: "available".to_string(),
+    }
+}
+
+fn parse_api_gateway_integration(value: &serde_json::Value) -> ApiGatewayIntegrationInstance {
+    ApiGatewayIntegrationInstance {
+        integration_id: value_string(value, &["integrationId", "IntegrationId"])
+            .unwrap_or_default()
+            .to_string(),
+        integration_type: value_string(value, &["integrationType", "IntegrationType"])
+            .unwrap_or_default()
+            .to_string(),
+        integration_uri: value_string(value, &["integrationUri", "IntegrationUri"])
+            .unwrap_or_default()
+            .to_string(),
+        integration_method: value_string(value, &["integrationMethod", "IntegrationMethod"])
+            .unwrap_or_default()
+            .to_string(),
+        payload_format_version: value_string(
+            value,
+            &["payloadFormatVersion", "PayloadFormatVersion"],
+        )
+        .unwrap_or_default()
+        .to_string(),
+    }
+}
+
+fn parse_api_gateway_route(value: &serde_json::Value) -> ApiGatewayRouteInstance {
+    ApiGatewayRouteInstance {
+        route_id: value_string(value, &["routeId", "RouteId"])
+            .unwrap_or_default()
+            .to_string(),
+        route_key: value_string(value, &["routeKey", "RouteKey"])
+            .unwrap_or_default()
+            .to_string(),
+        target: value_string(value, &["target", "Target"])
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+fn parse_api_gateway_stage(value: &serde_json::Value) -> ApiGatewayStageInstance {
+    ApiGatewayStageInstance {
+        stage_name: value_string(value, &["stageName", "StageName"])
+            .unwrap_or_default()
+            .to_string(),
+        deployment_id: value_string(value, &["deploymentId", "DeploymentId"]).map(str::to_string),
+        status: value_string(value, &["status", "Status"])
+            .unwrap_or("available")
+            .to_string(),
+    }
+}
+
+fn parse_lambda_instance(
+    value: &serde_json::Value,
+    fallback: Option<&LambdaFunctionRequest>,
+) -> LambdaFunctionInstance {
+    let config = value
+        .get("Configuration")
+        .filter(|inner| inner.is_object())
+        .unwrap_or(value);
+    let name = value_string(config, &["FunctionName", "Name"])
+        .or_else(|| fallback.map(|request| request.name.as_str()))
+        .unwrap_or_default()
+        .to_string();
+    let arn = value_string(config, &["FunctionArn", "FunctionARN"])
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"));
+    let package_type = value_string(config, &["PackageType"])
+        .or_else(|| fallback.map(|request| request.package_type.as_str()))
+        .unwrap_or("Zip")
+        .to_string();
+    let runtime = value_string(config, &["Runtime"])
+        .map(str::to_string)
+        .or_else(|| fallback.and_then(|request| request.runtime.clone()));
+    let handler = value_string(config, &["Handler"])
+        .map(str::to_string)
+        .or_else(|| fallback.and_then(|request| request.handler.clone()));
+    let memory_mb = value_i64(config, &["MemorySize"])
+        .map(|value| value.max(0) as u16)
+        .filter(|value| *value > 0)
+        .or_else(|| fallback.map(|request| request.memory_mb))
+        .unwrap_or(0);
+    let timeout_seconds = value_i64(config, &["Timeout"])
+        .map(|value| value.max(0) as u16)
+        .filter(|value| *value > 0)
+        .or_else(|| fallback.map(|request| request.timeout_seconds))
+        .unwrap_or(0);
+    let role_arn = value_string(config, &["Role"])
+        .map(str::to_string)
+        .or_else(|| fallback.map(|request| request.role_arn.clone()));
+    let state = value_string(config, &["State"])
+        .unwrap_or("Active")
+        .to_string();
+    let last_update_status = value_string(config, &["LastUpdateStatus"]).map(str::to_string);
+    let status = if state.eq_ignore_ascii_case("Failed") {
+        "failed".to_string()
+    } else if state.is_empty() || state.eq_ignore_ascii_case("Active") {
+        "available".to_string()
+    } else {
+        "pending".to_string()
+    };
+    LambdaFunctionInstance {
+        name,
+        arn,
+        package_type,
+        runtime,
+        handler,
+        memory_mb,
+        timeout_seconds,
+        role_arn,
+        state,
+        last_update_status,
+        status,
+    }
+}
+
+fn lambda_instance_active(instance: &LambdaFunctionInstance) -> bool {
+    let state_active = instance.state.is_empty() || instance.state.eq_ignore_ascii_case("Active");
+    let not_updating = instance
+        .last_update_status
+        .as_deref()
+        .map(|status| !status.eq_ignore_ascii_case("InProgress"))
+        .unwrap_or(true);
+    state_active && not_updating
+}
+
+fn lambda_instance_failed(instance: &LambdaFunctionInstance) -> bool {
+    instance.state.eq_ignore_ascii_case("Failed")
+        || instance
+            .last_update_status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("Failed"))
+}
+
+fn lambda_create_payload(request: &LambdaFunctionRequest) -> Result<serde_json::Value, EtherError> {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "FunctionName".to_string(),
+        serde_json::Value::String(request.name.clone()),
+    );
+    map.insert(
+        "Role".to_string(),
+        serde_json::Value::String(request.role_arn.clone()),
+    );
+    map.insert(
+        "MemorySize".to_string(),
+        serde_json::Value::from(request.memory_mb),
+    );
+    map.insert(
+        "Timeout".to_string(),
+        serde_json::Value::from(request.timeout_seconds),
+    );
+    map.insert(
+        "PackageType".to_string(),
+        serde_json::Value::String(request.package_type.clone()),
+    );
+    if request.package_type.eq_ignore_ascii_case("Image") {
+        let image_uri = request.image_uri.clone().ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "Lambda image function {} is missing image_uri",
+                request.name
+            ))
+        })?;
+        map.insert(
+            "Code".to_string(),
+            serde_json::json!({"ImageUri": image_uri}),
+        );
+    } else {
+        let runtime = request.runtime.clone().ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "Lambda ZIP function {} is missing runtime",
+                request.name
+            ))
+        })?;
+        let handler = request.handler.clone().ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "Lambda ZIP function {} is missing handler",
+                request.name
+            ))
+        })?;
+        let zip_bytes = request.zip_bytes.as_ref().ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "Lambda ZIP function {} is missing code bytes",
+                request.name
+            ))
+        })?;
+        map.insert("Runtime".to_string(), serde_json::Value::String(runtime));
+        map.insert("Handler".to_string(), serde_json::Value::String(handler));
+        map.insert(
+            "Code".to_string(),
+            serde_json::json!({"ZipFile": base64_encode(zip_bytes)}),
+        );
+    }
+    if !request.env.is_empty() {
+        let mut variables = serde_json::Map::new();
+        for (key, value) in &request.env {
+            variables.insert(key.clone(), serde_json::Value::String(value.clone()));
+        }
+        map.insert(
+            "Environment".to_string(),
+            serde_json::json!({"Variables": variables}),
+        );
+    }
+    Ok(serde_json::Value::Object(map))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -2893,6 +3396,792 @@ impl CloudProvisioner for HttpMinistackClient {
             &response.body,
         ))
     }
+
+    fn ensure_opensearch_domain(
+        &self,
+        endpoint_url: &str,
+        request: &OpensearchProvisionRequest,
+    ) -> Result<OpensearchDomain, EtherError> {
+        if let Some(existing) =
+            self.describe_opensearch_domain(endpoint_url, &request.domain_name)?
+        {
+            return Ok(existing);
+        }
+        let payload = serde_json::json!({
+            "DomainName": request.domain_name,
+            "EngineVersion": request.engine_version,
+            "ClusterConfig": {
+                "InstanceType": request.instance_type,
+                "InstanceCount": request.instance_count,
+            },
+        });
+        let response = rest_json_request(
+            endpoint_url,
+            "POST",
+            "/2021-01-01/opensearch/domain",
+            Some(&payload),
+            &[],
+            &[],
+        )?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack OpenSearch CreateDomain response was not valid JSON".to_string(),
+                )
+            })?;
+            return parse_opensearch_domain(&value);
+        }
+        if response.status == 409
+            || rest_error_code(&response).as_deref() == Some("ResourceAlreadyExistsException")
+        {
+            if let Some(existing) =
+                self.describe_opensearch_domain(endpoint_url, &request.domain_name)?
+            {
+                return Ok(existing);
+            }
+        }
+        Err(rest_failure("OpenSearch", "CreateDomain", &response, &[]))
+    }
+
+    fn wait_until_opensearch_available(
+        &self,
+        endpoint_url: &str,
+        request: &OpensearchProvisionRequest,
+    ) -> Result<OpensearchDomain, EtherError> {
+        let start = Instant::now();
+        let identifier = &request.domain_name;
+        for delay in backoff_delays_until_timeout(request.timeout_ms) {
+            let described = self.describe_opensearch_domain(endpoint_url, identifier)?;
+            let (ready, _status) = evaluate_opensearch_wait(described, request)?;
+            if let Some(instance) = ready {
+                return Ok(instance);
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= request.timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(request.timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        let described = self.describe_opensearch_domain(endpoint_url, identifier)?;
+        let (ready, last_status) = evaluate_opensearch_wait(described, request)?;
+        if let Some(instance) = ready {
+            return Ok(instance);
+        }
+        Err(EtherError::Runtime(format!(
+            "OpenSearch domain {identifier} did not become available within {}ms (last status: {last_status})",
+            request.timeout_ms
+        )))
+    }
+
+    fn describe_opensearch_domain(
+        &self,
+        endpoint_url: &str,
+        domain_name: &str,
+    ) -> Result<Option<OpensearchDomain>, EtherError> {
+        let path = format!("/2021-01-01/opensearch/domain/{domain_name}");
+        let response = rest_json_request(endpoint_url, "GET", &path, None, &[], &[])?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack OpenSearch DescribeDomain response was not valid JSON".to_string(),
+                )
+            })?;
+            return parse_opensearch_domain(&value).map(Some);
+        }
+        if rest_not_found(&response, &["ResourceNotFoundException"]) {
+            return Ok(None);
+        }
+        Err(rest_failure("OpenSearch", "DescribeDomain", &response, &[]))
+    }
+
+    fn wait_until_opensearch_health(
+        &self,
+        health_endpoint_url: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EtherError> {
+        let start = Instant::now();
+        let poll = || -> Result<(bool, String), EtherError> {
+            match exchange_with_timeout(
+                health_endpoint_url,
+                "GET",
+                "/_cluster/health",
+                &[],
+                &[],
+                HEALTH_REQUEST_TIMEOUT,
+            ) {
+                Ok(response) => {
+                    if (200..300).contains(&response.status) {
+                        let status = serde_json::from_str::<serde_json::Value>(&response.body)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("status")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let lower = status.to_ascii_lowercase();
+                        if lower == "failed" {
+                            return Err(EtherError::Runtime(format!(
+                                "OpenSearch health check {health_endpoint_url} reported status {status}"
+                            )));
+                        }
+                        if lower == "green" || lower == "yellow" {
+                            Ok((true, lower))
+                        } else {
+                            Ok((false, lower))
+                        }
+                    } else {
+                        Ok((false, format!("HTTP {}", response.status)))
+                    }
+                }
+                Err(_) => Ok((false, "unreachable".to_string())),
+            }
+        };
+        for delay in backoff_delays_until_timeout(timeout_ms) {
+            let (ready, _status) = poll()?;
+            if ready {
+                return Ok(());
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        let (ready, last_status) = poll()?;
+        if ready {
+            return Ok(());
+        }
+        Err(EtherError::Runtime(format!(
+            "OpenSearch health check {health_endpoint_url} did not become ready within {timeout_ms}ms (last status: {last_status})"
+        )))
+    }
+
+    fn delete_opensearch_domain(
+        &self,
+        endpoint_url: &str,
+        domain_name: &str,
+    ) -> Result<bool, EtherError> {
+        let path = format!("/2021-01-01/opensearch/domain/{domain_name}");
+        let response = rest_json_request(endpoint_url, "DELETE", &path, None, &[], &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if rest_not_found(&response, &["ResourceNotFoundException"]) {
+            return Ok(false);
+        }
+        Err(rest_failure("OpenSearch", "DeleteDomain", &response, &[]))
+    }
+
+    fn ensure_api_gateway_api(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayProvisionRequest,
+    ) -> Result<ApiGatewayApiInstance, EtherError> {
+        let existing = self.find_api_gateway_api(endpoint_url, request)?;
+        if let Some(instance) = existing {
+            return Ok(instance);
+        }
+        let payload = serde_json::json!({
+            "name": request.name,
+            "protocolType": "HTTP",
+            "tags": {"ms-custom-id": request.api_id},
+        });
+        let response =
+            rest_json_request(endpoint_url, "POST", "/v2/apis", Some(&payload), &[], &[])?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack API Gateway CreateApi response was not valid JSON".to_string(),
+                )
+            })?;
+            return Ok(parse_api_gateway_api(
+                &value,
+                &request.api_id,
+                &request.name,
+            ));
+        }
+        if response.status == 409
+            || matches!(
+                rest_error_code(&response).as_deref(),
+                Some("ConflictException" | "ResourceConflictException")
+            )
+        {
+            if let Some(instance) = self.find_api_gateway_api(endpoint_url, request)? {
+                return Ok(instance);
+            }
+        }
+        Err(rest_failure("API Gateway", "CreateApi", &response, &[]))
+    }
+
+    fn ensure_api_gateway_integration(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayIntegrationRequest,
+    ) -> Result<ApiGatewayIntegrationInstance, EtherError> {
+        if let Some(existing) = self.find_api_gateway_integration(endpoint_url, request)? {
+            return Ok(existing);
+        }
+        let path = format!("/v2/apis/{}/integrations", request.api_id);
+        let payload = serde_json::json!({
+            "integrationType": request.integration_type,
+            "integrationUri": request.integration_uri,
+            "integrationMethod": request.integration_method,
+            "payloadFormatVersion": request.payload_format_version,
+        });
+        let response = rest_json_request(endpoint_url, "POST", &path, Some(&payload), &[], &[])?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack API Gateway CreateIntegration response was not valid JSON"
+                        .to_string(),
+                )
+            })?;
+            let instance = parse_api_gateway_integration(&value);
+            if instance.integration_id.is_empty() {
+                return Err(EtherError::Runtime(
+                    "ministack API Gateway CreateIntegration response missing integrationId"
+                        .to_string(),
+                ));
+            }
+            return Ok(instance);
+        }
+        if response.status == 409
+            || matches!(
+                rest_error_code(&response).as_deref(),
+                Some("ConflictException" | "ResourceConflictException")
+            )
+        {
+            if let Some(existing) = self.find_api_gateway_integration(endpoint_url, request)? {
+                return Ok(existing);
+            }
+        }
+        Err(rest_failure(
+            "API Gateway",
+            "CreateIntegration",
+            &response,
+            &[],
+        ))
+    }
+
+    fn ensure_api_gateway_route(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayRouteRequest,
+    ) -> Result<ApiGatewayRouteInstance, EtherError> {
+        if let Some(existing) = self.find_api_gateway_route(endpoint_url, request)? {
+            return Ok(existing);
+        }
+        let path = format!("/v2/apis/{}/routes", request.api_id);
+        let payload = serde_json::json!({
+            "routeKey": request.route_key,
+            "target": request.target,
+        });
+        let response = rest_json_request(endpoint_url, "POST", &path, Some(&payload), &[], &[])?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack API Gateway CreateRoute response was not valid JSON".to_string(),
+                )
+            })?;
+            return Ok(parse_api_gateway_route(&value));
+        }
+        if response.status == 409
+            || matches!(
+                rest_error_code(&response).as_deref(),
+                Some("ConflictException" | "ResourceConflictException")
+            )
+        {
+            if let Some(existing) = self.find_api_gateway_route(endpoint_url, request)? {
+                return Ok(existing);
+            }
+        }
+        Err(rest_failure("API Gateway", "CreateRoute", &response, &[]))
+    }
+
+    fn ensure_api_gateway_stage(
+        &self,
+        endpoint_url: &str,
+        api_id: &str,
+        stage_name: &str,
+    ) -> Result<ApiGatewayStageInstance, EtherError> {
+        let get_path = format!("/v2/apis/{api_id}/stages/{stage_name}");
+        let get_response = rest_json_request(endpoint_url, "GET", &get_path, None, &[], &[])?;
+        if (200..300).contains(&get_response.status) {
+            let value: serde_json::Value =
+                serde_json::from_str(&get_response.body).map_err(|_| {
+                    EtherError::Runtime(
+                        "ministack API Gateway GetStage response was not valid JSON".to_string(),
+                    )
+                })?;
+            let mut stage = parse_api_gateway_stage(&value);
+            if stage.stage_name.is_empty() {
+                stage.stage_name = stage_name.to_string();
+            }
+            return Ok(stage);
+        }
+        if !rest_not_found(&get_response, &["NotFoundException"]) {
+            return Err(rest_failure("API Gateway", "GetStage", &get_response, &[]));
+        }
+        let path = format!("/v2/apis/{api_id}/stages");
+        let payload = serde_json::json!({"stageName": stage_name, "autoDeploy": true});
+        let response = rest_json_request(endpoint_url, "POST", &path, Some(&payload), &[], &[])?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack API Gateway CreateStage response was not valid JSON".to_string(),
+                )
+            })?;
+            let mut stage = parse_api_gateway_stage(&value);
+            if stage.stage_name.is_empty() {
+                stage.stage_name = stage_name.to_string();
+            }
+            return Ok(stage);
+        }
+        if response.status == 409
+            || matches!(
+                rest_error_code(&response).as_deref(),
+                Some("ConflictException" | "ResourceConflictException")
+            )
+        {
+            let retry = rest_json_request(endpoint_url, "GET", &get_path, None, &[], &[])?;
+            if (200..300).contains(&retry.status) {
+                let value: serde_json::Value = serde_json::from_str(&retry.body).map_err(|_| {
+                    EtherError::Runtime(
+                        "ministack API Gateway GetStage response was not valid JSON".to_string(),
+                    )
+                })?;
+                let mut stage = parse_api_gateway_stage(&value);
+                if stage.stage_name.is_empty() {
+                    stage.stage_name = stage_name.to_string();
+                }
+                return Ok(stage);
+            }
+        }
+        Err(rest_failure("API Gateway", "CreateStage", &response, &[]))
+    }
+
+    fn wait_until_api_gateway_ready(
+        &self,
+        endpoint_url: &str,
+        api_id: &str,
+        stage_name: &str,
+        timeout_ms: u64,
+    ) -> Result<ApiGatewayStageInstance, EtherError> {
+        let deployment_path = format!("/v2/apis/{api_id}/deployments");
+        let deployment_payload = serde_json::json!({"stageName": stage_name});
+        let deployment = rest_json_request(
+            endpoint_url,
+            "POST",
+            &deployment_path,
+            Some(&deployment_payload),
+            &[],
+            &[],
+        )?;
+        let mut deployment_id: Option<String> = None;
+        if (200..300).contains(&deployment.status) {
+            let value: serde_json::Value =
+                serde_json::from_str(&deployment.body).unwrap_or_else(|_| serde_json::json!({}));
+            if value_string(&value, &["deploymentStatus", "Status", "status"])
+                .is_some_and(|status| status.eq_ignore_ascii_case("FAILED"))
+            {
+                return Err(EtherError::Runtime(format!(
+                    "ministack API Gateway deployment for {api_id} entered status FAILED"
+                )));
+            }
+            deployment_id =
+                value_string(&value, &["deploymentId", "DeploymentId"]).map(str::to_string);
+        } else if deployment.status != 409
+            && !matches!(
+                rest_error_code(&deployment).as_deref(),
+                Some("ConflictException" | "ResourceConflictException")
+            )
+        {
+            return Err(rest_failure(
+                "API Gateway",
+                "CreateDeployment",
+                &deployment,
+                &[],
+            ));
+        }
+        let mut stage = self.ensure_api_gateway_stage(endpoint_url, api_id, stage_name)?;
+        if stage.deployment_id.is_none() {
+            stage.deployment_id = deployment_id;
+        }
+        let probe_path = format!("/_aws/execute-api/{api_id}/{stage_name}");
+        let start = Instant::now();
+        for delay in backoff_delays_until_timeout(timeout_ms) {
+            if exchange_with_timeout(
+                endpoint_url,
+                "GET",
+                &probe_path,
+                &[],
+                &[],
+                HEALTH_REQUEST_TIMEOUT,
+            )
+            .is_ok()
+            {
+                stage.status = "available".to_string();
+                return Ok(stage);
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        match exchange_with_timeout(
+            endpoint_url,
+            "GET",
+            &probe_path,
+            &[],
+            &[],
+            HEALTH_REQUEST_TIMEOUT,
+        ) {
+            Ok(_) => {
+                stage.status = "available".to_string();
+                Ok(stage)
+            }
+            Err(error) => {
+                let last_error = error.to_string();
+                Err(EtherError::Runtime(format!(
+                    "ministack API Gateway {api_id} stage {stage_name} did not become reachable within {timeout_ms}ms (last error: {last_error})"
+                )))
+            }
+        }
+    }
+
+    fn delete_api_gateway_api(&self, endpoint_url: &str, api_id: &str) -> Result<bool, EtherError> {
+        let path = format!("/v2/apis/{api_id}");
+        let response = rest_json_request(endpoint_url, "DELETE", &path, None, &[], &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if rest_not_found(&response, &["NotFoundException"]) {
+            return Ok(false);
+        }
+        Err(rest_failure("API Gateway", "DeleteApi", &response, &[]))
+    }
+
+    fn ensure_lambda_function(
+        &self,
+        endpoint_url: &str,
+        request: &LambdaFunctionRequest,
+    ) -> Result<LambdaFunctionInstance, EtherError> {
+        let secrets: Vec<&str> = request
+            .env
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let describe_path = format!("/2015-03-31/functions/{}/configuration", request.name);
+        let describe = rest_json_request(endpoint_url, "GET", &describe_path, None, &[], &secrets)?;
+        if (200..300).contains(&describe.status) {
+            let value: serde_json::Value = serde_json::from_str(&describe.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack Lambda GetFunctionConfiguration response was not valid JSON"
+                        .to_string(),
+                )
+            })?;
+            return Ok(parse_lambda_instance(&value, Some(request)));
+        }
+        if !rest_not_found(&describe, &["ResourceNotFoundException"]) {
+            return Err(rest_failure(
+                "Lambda",
+                "GetFunctionConfiguration",
+                &describe,
+                &secrets,
+            ));
+        }
+        let payload = lambda_create_payload(request)?;
+        let response = rest_json_request(
+            endpoint_url,
+            "POST",
+            "/2015-03-31/functions",
+            Some(&payload),
+            &[],
+            &secrets,
+        )?;
+        if (200..300).contains(&response.status) {
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack Lambda CreateFunction response was not valid JSON".to_string(),
+                )
+            })?;
+            return Ok(parse_lambda_instance(&value, Some(request)));
+        }
+        if response.status == 409
+            || matches!(
+                rest_error_code(&response).as_deref(),
+                Some(
+                    "ResourceConflictException"
+                        | "ResourceAlreadyExistsException"
+                        | "ConflictException"
+                )
+            )
+        {
+            let retry =
+                rest_json_request(endpoint_url, "GET", &describe_path, None, &[], &secrets)?;
+            if (200..300).contains(&retry.status) {
+                let value: serde_json::Value = serde_json::from_str(&retry.body).map_err(|_| {
+                    EtherError::Runtime(
+                        "ministack Lambda GetFunctionConfiguration response was not valid JSON"
+                            .to_string(),
+                    )
+                })?;
+                return Ok(parse_lambda_instance(&value, Some(request)));
+            }
+        }
+        Err(rest_failure(
+            "Lambda",
+            "CreateFunction",
+            &response,
+            &secrets,
+        ))
+    }
+
+    fn wait_until_lambda_active(
+        &self,
+        endpoint_url: &str,
+        function_name: &str,
+        timeout_ms: u64,
+    ) -> Result<LambdaFunctionInstance, EtherError> {
+        let path = format!("/2015-03-31/functions/{function_name}/configuration");
+        let start = Instant::now();
+        let mut last_state = String::from("Unknown");
+        let mut last_update = String::from("Unknown");
+        let poll = || -> Result<Option<LambdaFunctionInstance>, EtherError> {
+            let response = rest_json_request(endpoint_url, "GET", &path, None, &[], &[])?;
+            if !(200..300).contains(&response.status) {
+                return Err(rest_failure(
+                    "Lambda",
+                    "GetFunctionConfiguration",
+                    &response,
+                    &[],
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack Lambda GetFunctionConfiguration response was not valid JSON"
+                        .to_string(),
+                )
+            })?;
+            Ok(Some(parse_lambda_instance(&value, None)))
+        };
+        for delay in backoff_delays_until_timeout(timeout_ms) {
+            if let Some(instance) = poll()? {
+                last_state = instance.state.clone();
+                last_update = instance
+                    .last_update_status
+                    .clone()
+                    .unwrap_or_else(|| "None".to_string());
+                if lambda_instance_failed(&instance) {
+                    return Err(EtherError::Runtime(format!(
+                        "Lambda function {function_name} failed (state: {last_state}, last update: {last_update})"
+                    )));
+                }
+                if lambda_instance_active(&instance) {
+                    let mut ready = instance;
+                    ready.status = "available".to_string();
+                    return Ok(ready);
+                }
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        if let Some(instance) = poll()? {
+            last_state = instance.state.clone();
+            last_update = instance
+                .last_update_status
+                .clone()
+                .unwrap_or_else(|| "None".to_string());
+            if lambda_instance_failed(&instance) {
+                return Err(EtherError::Runtime(format!(
+                    "Lambda function {function_name} failed (state: {last_state}, last update: {last_update})"
+                )));
+            }
+            if lambda_instance_active(&instance) {
+                let mut ready = instance;
+                ready.status = "available".to_string();
+                return Ok(ready);
+            }
+        }
+        Err(EtherError::Runtime(format!(
+            "Lambda function {function_name} did not become Active within {timeout_ms}ms (last state: {last_state}, last update: {last_update})"
+        )))
+    }
+
+    fn invoke_lambda_function(
+        &self,
+        endpoint_url: &str,
+        function_name: &str,
+        payload: &str,
+    ) -> Result<LambdaInvokeResult, EtherError> {
+        let path = format!("/2015-03-31/functions/{function_name}/invocations");
+        let response = exchange_with_timeout(
+            endpoint_url,
+            "POST",
+            &path,
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Amz-Invocation-Type", "RequestResponse"),
+            ],
+            payload.as_bytes(),
+            RDS_REQUEST_TIMEOUT,
+        )
+        .map_err(|error| {
+            EtherError::Runtime(format!(
+                "ministack Lambda Invoke {function_name} request failed: {error}"
+            ))
+        })?;
+        if (200..300).contains(&response.status) {
+            return Ok(LambdaInvokeResult {
+                status_code: response.status,
+                payload: response.body,
+                function_error: response.headers.get("x-amz-function-error").cloned(),
+            });
+        }
+        Err(rest_failure("Lambda", "Invoke", &response, &[]))
+    }
+
+    fn delete_lambda_function(
+        &self,
+        endpoint_url: &str,
+        function_name: &str,
+    ) -> Result<bool, EtherError> {
+        let path = format!("/2015-03-31/functions/{function_name}");
+        let response = rest_json_request(endpoint_url, "DELETE", &path, None, &[], &[])?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if rest_not_found(&response, &["ResourceNotFoundException"]) {
+            return Ok(false);
+        }
+        Err(rest_failure("Lambda", "DeleteFunction", &response, &[]))
+    }
+}
+
+impl HttpMinistackClient {
+    fn find_api_gateway_api(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayProvisionRequest,
+    ) -> Result<Option<ApiGatewayApiInstance>, EtherError> {
+        let response = rest_json_request(endpoint_url, "GET", "/v2/apis", None, &[], &[])?;
+        if !(200..300).contains(&response.status) {
+            if rest_not_found(&response, &["NotFoundException"]) {
+                return Ok(None);
+            }
+            return Err(rest_failure("API Gateway", "GetApis", &response, &[]));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            EtherError::Runtime(
+                "ministack API Gateway GetApis response was not valid JSON".to_string(),
+            )
+        })?;
+        for item in list_items(&value, &["items", "Items"]) {
+            let api_id = value_string(item, &["apiId", "ApiId"]).unwrap_or_default();
+            let name = value_string(item, &["name", "Name"]).unwrap_or_default();
+            let tag_match = item
+                .get("tags")
+                .and_then(|tags| value_string(tags, &["ms-custom-id", "Ms-Custom-Id"]))
+                .map(|tag| tag == request.api_id)
+                .unwrap_or(false);
+            if api_id == request.api_id
+                || tag_match
+                || (!request.name.is_empty() && name == request.name)
+            {
+                return Ok(Some(parse_api_gateway_api(
+                    item,
+                    &request.api_id,
+                    &request.name,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_api_gateway_integration(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayIntegrationRequest,
+    ) -> Result<Option<ApiGatewayIntegrationInstance>, EtherError> {
+        let path = format!("/v2/apis/{}/integrations", request.api_id);
+        let response = rest_json_request(endpoint_url, "GET", &path, None, &[], &[])?;
+        if !(200..300).contains(&response.status) {
+            if rest_not_found(&response, &["NotFoundException"]) {
+                return Ok(None);
+            }
+            return Err(rest_failure(
+                "API Gateway",
+                "GetIntegrations",
+                &response,
+                &[],
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            EtherError::Runtime(
+                "ministack API Gateway GetIntegrations response was not valid JSON".to_string(),
+            )
+        })?;
+        for item in list_items(&value, &["items", "Items"]) {
+            let instance = parse_api_gateway_integration(item);
+            if instance
+                .integration_type
+                .eq_ignore_ascii_case(&request.integration_type)
+                && instance.integration_uri == request.integration_uri
+                && instance
+                    .integration_method
+                    .eq_ignore_ascii_case(&request.integration_method)
+                && instance.payload_format_version == request.payload_format_version
+            {
+                return Ok(Some(instance));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_api_gateway_route(
+        &self,
+        endpoint_url: &str,
+        request: &ApiGatewayRouteRequest,
+    ) -> Result<Option<ApiGatewayRouteInstance>, EtherError> {
+        let path = format!("/v2/apis/{}/routes", request.api_id);
+        let response = rest_json_request(endpoint_url, "GET", &path, None, &[], &[])?;
+        if !(200..300).contains(&response.status) {
+            if rest_not_found(&response, &["NotFoundException"]) {
+                return Ok(None);
+            }
+            return Err(rest_failure("API Gateway", "GetRoutes", &response, &[]));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            EtherError::Runtime(
+                "ministack API Gateway GetRoutes response was not valid JSON".to_string(),
+            )
+        })?;
+        for item in list_items(&value, &["items", "Items"]) {
+            let instance = parse_api_gateway_route(item);
+            if instance.route_key == request.route_key {
+                return Ok(Some(instance));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn ecs_call(
@@ -3876,25 +5165,22 @@ mod tests {
         })
     }
 
-    fn write_http_response(stream: &mut TcpStream, status: u16, body: &str) {
-        let reason = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            409 => "Conflict",
-            503 => "Service Unavailable",
-            _ => "OK",
-        };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-    }
-
     fn spawn_server<F>(handler: F) -> (u16, Arc<Mutex<Vec<RecordedHttpRequest>>>)
     where
         F: Fn(&RecordedHttpRequest, usize) -> (u16, String) + Send + Sync + 'static,
+    {
+        spawn_server_with_headers(move |request, index| {
+            let (status, body) = handler(request, index);
+            (status, Vec::new(), body)
+        })
+    }
+
+    fn spawn_server_with_headers<F>(handler: F) -> (u16, Arc<Mutex<Vec<RecordedHttpRequest>>>)
+    where
+        F: Fn(&RecordedHttpRequest, usize) -> (u16, Vec<(String, String)>, String)
+            + Send
+            + Sync
+            + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         let port = listener.local_addr().expect("local addr").port();
@@ -3912,8 +5198,31 @@ mod tests {
                     guard.push(request.clone());
                     guard.len() - 1
                 };
-                let (status, body) = handler(&request, index);
-                write_http_response(&mut stream, status, &body);
+                let (status, headers, body) = handler(&request, index);
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    204 => "No Content",
+                    400 => "Bad Request",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "OK",
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                if status != 204 {
+                    let _ = stream.write_all(body.as_bytes());
+                }
+                let _ = stream.flush();
             }
         });
         (port, requests)
@@ -6638,5 +7947,676 @@ mod tests {
             })
             .expect("delete service request");
         assert!(delete_request.body.contains("\"force\":true"));
+    }
+
+    #[test]
+    fn ministack_opensearch_creates_describes_waits_health_and_delete_is_idempotent() {
+        let created = Arc::new(Mutex::new(false));
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let created_flag = created.clone();
+        let describe_counter = describe_calls.clone();
+        let health_counter = health_calls.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            let method = request.method.as_str();
+            let path = request.path.as_str();
+            if method == "POST" && path == "/2021-01-01/opensearch/domain" {
+                *created_flag.lock().expect("created mutex") = true;
+                return (
+                    200,
+                    serde_json::json!({
+                        "DomainStatus": {
+                            "DomainName": "ether-test-search",
+                            "EngineVersion": "OpenSearch_2.15",
+                            "ClusterConfig": {"InstanceType": "t3.small.search", "InstanceCount": 1},
+                            "Processing": true,
+                            "DomainProcessingStatus": "Creating"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/2021-01-01/opensearch/domain/ether-test-search" {
+                let poll = describe_counter.fetch_add(1, Ordering::SeqCst);
+                let exists = *created_flag.lock().expect("created mutex");
+                if !exists {
+                    return (
+                        404,
+                        serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"})
+                            .to_string(),
+                    );
+                }
+                if poll < 3 {
+                    return (
+                        200,
+                        serde_json::json!({
+                            "DomainStatus": {
+                                "DomainName": "ether-test-search",
+                                "EngineVersion": "OpenSearch_2.15",
+                                "ClusterConfig": {"InstanceType": "t3.small.search", "InstanceCount": 1},
+                                "Processing": true,
+                                "DomainProcessingStatus": "Processing"
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "DomainStatus": {
+                            "DomainName": "ether-test-search",
+                            "EngineVersion": "OpenSearch_2.15",
+                            "ClusterConfig": {"InstanceType": "t3.small.search", "InstanceCount": 1},
+                            "Endpoint": "127.0.0.1:9200",
+                            "DashboardEndpoint": "127.0.0.1:5601",
+                            "Processing": false,
+                            "DomainProcessingStatus": "Active",
+                            "ARN": "arn:aws:es:us-east-1:000000000000:domain/ether-test-search"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/_cluster/health" {
+                let count = health_counter.fetch_add(1, Ordering::SeqCst);
+                let status = if count == 0 { "red" } else { "green" };
+                return (200, format!("{{\"status\":\"{status}\"}}"));
+            }
+            if method == "DELETE" && path == "/2021-01-01/opensearch/domain/ether-test-search" {
+                let mut flag = created_flag.lock().expect("created mutex");
+                if *flag {
+                    *flag = false;
+                    return (200, "{}".to_string());
+                }
+                return (
+                    404,
+                    serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"})
+                        .to_string(),
+                );
+            }
+            (404, serde_json::json!({"message": "unhandled"}).to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let request = OpensearchProvisionRequest {
+            domain_name: "ether-test-search".to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            dashboards: true,
+            timeout_ms: 2000,
+        };
+        let created = client
+            .ensure_opensearch_domain(&endpoint, &request)
+            .expect("ensure");
+        assert!(created.processing);
+        let ready = client
+            .wait_until_opensearch_available(&endpoint, &request)
+            .expect("wait available");
+        assert!(ready.is_available(), "{ready:?}");
+        assert_eq!(ready.dashboard_endpoint.as_deref(), Some("127.0.0.1:5601"));
+        client
+            .wait_until_opensearch_health(&endpoint, 2000)
+            .expect("wait health");
+        assert!(client
+            .delete_opensearch_domain(&endpoint, "ether-test-search")
+            .expect("delete"));
+        assert!(!client
+            .delete_opensearch_domain(&endpoint, "ether-test-search")
+            .expect("delete idempotent"));
+        assert!(describe_calls.load(Ordering::SeqCst) >= 3);
+        assert!(health_calls.load(Ordering::SeqCst) >= 2);
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        let create_request = recorded
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/2021-01-01/opensearch/domain"
+            })
+            .expect("create request");
+        let create_body: serde_json::Value =
+            serde_json::from_str(&create_request.body).expect("create body");
+        assert_eq!(create_body["DomainName"], "ether-test-search");
+        assert_eq!(create_body["EngineVersion"], "OpenSearch_2.15");
+        assert_eq!(
+            create_body["ClusterConfig"]["InstanceType"],
+            "t3.small.search"
+        );
+        assert_eq!(create_body["ClusterConfig"]["InstanceCount"], 1);
+        assert!(recorded.iter().any(|request| {
+            request.method == "GET"
+                && request.path == "/2021-01-01/opensearch/domain/ether-test-search"
+        }));
+        assert!(recorded
+            .iter()
+            .any(|request| request.method == "GET" && request.path == "/_cluster/health"));
+    }
+
+    #[test]
+    fn ministack_apigateway_v2_creates_deploys_probes_and_deletes_idempotently() {
+        let api_created = Arc::new(Mutex::new(false));
+        let integration_created = Arc::new(Mutex::new(false));
+        let route_created = Arc::new(Mutex::new(false));
+        let stage_created = Arc::new(Mutex::new(false));
+        let deployment_created = Arc::new(Mutex::new(false));
+        let api_flag = api_created.clone();
+        let integration_flag = integration_created.clone();
+        let route_flag = route_created.clone();
+        let stage_flag = stage_created.clone();
+        let deployment_flag = deployment_created.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            let method = request.method.as_str();
+            let path = request.path.as_str();
+            if method == "GET" && path == "/v2/apis" {
+                let items = if *api_flag.lock().expect("api mutex") {
+                    serde_json::json!([{"apiId": "0a1b2c3d", "name": "ether-test-api", "apiEndpoint": "http://localhost:4566"}])
+                } else {
+                    serde_json::json!([])
+                };
+                return (200, serde_json::json!({"items": items}).to_string());
+            }
+            if method == "POST" && path == "/v2/apis" {
+                *api_flag.lock().expect("api mutex") = true;
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                let api_id = body["tags"]["ms-custom-id"].as_str().unwrap_or("0a1b2c3d");
+                return (
+                    200,
+                    serde_json::json!({"apiId": api_id, "name": body["name"], "apiEndpoint": "http://localhost:4566", "protocolType": "HTTP"}).to_string(),
+                );
+            }
+            if method == "GET" && path == "/v2/apis/0a1b2c3d/integrations" {
+                let items = if *integration_flag.lock().expect("integration mutex") {
+                    serde_json::json!([{
+                        "integrationId": "integ-1",
+                        "integrationType": "AWS_PROXY",
+                        "integrationUri": "arn:aws:lambda:us-east-1:000000000000:function:echo",
+                        "integrationMethod": "POST",
+                        "payloadFormatVersion": "2.0"
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                return (200, serde_json::json!({"items": items}).to_string());
+            }
+            if method == "POST" && path == "/v2/apis/0a1b2c3d/integrations" {
+                *integration_flag.lock().expect("integration mutex") = true;
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                return (
+                    200,
+                    serde_json::json!({
+                        "integrationId": "integ-1",
+                        "integrationType": body["integrationType"],
+                        "integrationUri": body["integrationUri"],
+                        "integrationMethod": body["integrationMethod"],
+                        "payloadFormatVersion": body["payloadFormatVersion"]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/v2/apis/0a1b2c3d/routes" {
+                let items = if *route_flag.lock().expect("route mutex") {
+                    serde_json::json!([{"routeId": "route-1", "routeKey": "GET /hello", "target": "integrations/integ-1"}])
+                } else {
+                    serde_json::json!([])
+                };
+                return (200, serde_json::json!({"items": items}).to_string());
+            }
+            if method == "POST" && path == "/v2/apis/0a1b2c3d/routes" {
+                *route_flag.lock().expect("route mutex") = true;
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                return (
+                    200,
+                    serde_json::json!({"routeId": "route-1", "routeKey": body["routeKey"], "target": body["target"]}).to_string(),
+                );
+            }
+            if method == "GET" && path == "/v2/apis/0a1b2c3d/stages/dev" {
+                if *stage_flag.lock().expect("stage mutex") {
+                    return (200, serde_json::json!({"stageName": "dev", "deploymentId": "dep-1", "status": "available"}).to_string());
+                }
+                return (
+                    404,
+                    serde_json::json!({"__type": "NotFoundException", "message": "missing"})
+                        .to_string(),
+                );
+            }
+            if method == "POST" && path == "/v2/apis/0a1b2c3d/stages" {
+                *stage_flag.lock().expect("stage mutex") = true;
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                return (
+                    200,
+                    serde_json::json!({"stageName": body["stageName"], "autoDeploy": body["autoDeploy"]}).to_string(),
+                );
+            }
+            if method == "POST" && path == "/v2/apis/0a1b2c3d/deployments" {
+                *deployment_flag.lock().expect("deployment mutex") = true;
+                return (
+                    200,
+                    serde_json::json!({"deploymentId": "dep-1", "deploymentStatus": "DEPLOYED"})
+                        .to_string(),
+                );
+            }
+            if method == "GET" && path == "/_aws/execute-api/0a1b2c3d/dev" {
+                return (404, "{}".to_string());
+            }
+            if method == "DELETE" && path == "/v2/apis/0a1b2c3d" {
+                let mut api = api_flag.lock().expect("api mutex");
+                if *api {
+                    *api = false;
+                    return (204, String::new());
+                }
+                return (
+                    404,
+                    serde_json::json!({"__type": "NotFoundException", "message": "missing"})
+                        .to_string(),
+                );
+            }
+            (404, serde_json::json!({"message": "unhandled"}).to_string())
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let api_request = ApiGatewayProvisionRequest {
+            api_id: "0a1b2c3d".to_string(),
+            name: "ether-test-api".to_string(),
+        };
+        let api = client
+            .ensure_api_gateway_api(&endpoint, &api_request)
+            .expect("ensure api");
+        assert_eq!(api.api_id, "0a1b2c3d");
+        let api_again = client
+            .ensure_api_gateway_api(&endpoint, &api_request)
+            .expect("idempotent api");
+        assert_eq!(api_again.api_id, "0a1b2c3d");
+
+        let integration_request = ApiGatewayIntegrationRequest {
+            api_id: "0a1b2c3d".to_string(),
+            integration_type: "AWS_PROXY".to_string(),
+            integration_uri: "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string(),
+            integration_method: "POST".to_string(),
+            payload_format_version: "2.0".to_string(),
+        };
+        let integration = client
+            .ensure_api_gateway_integration(&endpoint, &integration_request)
+            .expect("ensure integration");
+        assert_eq!(integration.integration_id, "integ-1");
+        client
+            .ensure_api_gateway_integration(&endpoint, &integration_request)
+            .expect("idempotent integration");
+
+        let route_request = ApiGatewayRouteRequest {
+            api_id: "0a1b2c3d".to_string(),
+            route_key: "GET /hello".to_string(),
+            target: "integrations/integ-1".to_string(),
+        };
+        let route = client
+            .ensure_api_gateway_route(&endpoint, &route_request)
+            .expect("ensure route");
+        assert_eq!(route.route_id, "route-1");
+        client
+            .ensure_api_gateway_route(&endpoint, &route_request)
+            .expect("idempotent route");
+
+        let stage = client
+            .ensure_api_gateway_stage(&endpoint, "0a1b2c3d", "dev")
+            .expect("ensure stage");
+        assert_eq!(stage.stage_name, "dev");
+        client
+            .ensure_api_gateway_stage(&endpoint, "0a1b2c3d", "dev")
+            .expect("idempotent stage");
+        let ready = client
+            .wait_until_api_gateway_ready(&endpoint, "0a1b2c3d", "dev", 1000)
+            .expect("ready");
+        assert_eq!(ready.status, "available");
+        assert_eq!(ready.deployment_id.as_deref(), Some("dep-1"));
+        assert!(client
+            .delete_api_gateway_api(&endpoint, "0a1b2c3d")
+            .expect("delete"));
+        assert!(!client
+            .delete_api_gateway_api(&endpoint, "0a1b2c3d")
+            .expect("delete idempotent"));
+        assert!(*deployment_created.lock().expect("deployment mutex"));
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        let create_api_requests: Vec<_> = recorded
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v2/apis")
+            .collect();
+        assert_eq!(create_api_requests.len(), 1);
+        let create_api_body: serde_json::Value =
+            serde_json::from_str(&create_api_requests[0].body).expect("create api body");
+        assert_eq!(create_api_body["tags"]["ms-custom-id"], "0a1b2c3d");
+        assert_eq!(create_api_body["protocolType"], "HTTP");
+        let create_integration: Vec<_> = recorded
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/v2/apis/0a1b2c3d/integrations"
+            })
+            .collect();
+        assert_eq!(create_integration.len(), 1);
+        let integration_body: serde_json::Value =
+            serde_json::from_str(&create_integration[0].body).expect("integration body");
+        assert_eq!(integration_body["integrationType"], "AWS_PROXY");
+        assert_eq!(integration_body["integrationMethod"], "POST");
+        assert_eq!(integration_body["payloadFormatVersion"], "2.0");
+        let create_route: Vec<_> = recorded
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/v2/apis/0a1b2c3d/routes"
+            })
+            .collect();
+        assert_eq!(create_route.len(), 1);
+        let route_body: serde_json::Value =
+            serde_json::from_str(&create_route[0].body).expect("route body");
+        assert_eq!(route_body["routeKey"], "GET /hello");
+        assert_eq!(route_body["target"], "integrations/integ-1");
+        let create_stage: Vec<_> = recorded
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/v2/apis/0a1b2c3d/stages"
+            })
+            .collect();
+        assert_eq!(create_stage.len(), 1);
+        let stage_body: serde_json::Value =
+            serde_json::from_str(&create_stage[0].body).expect("stage body");
+        assert_eq!(stage_body["stageName"], "dev");
+        assert_eq!(stage_body["autoDeploy"], true);
+        assert!(recorded.iter().any(|request| {
+            request.method == "POST" && request.path == "/v2/apis/0a1b2c3d/deployments"
+        }));
+        assert!(recorded.iter().any(|request| {
+            request.method == "GET" && request.path == "/_aws/execute-api/0a1b2c3d/dev"
+        }));
+    }
+
+    fn decode_base64(text: &str) -> Vec<u8> {
+        let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = text.as_bytes();
+        let value = |byte: u8| -> u8 {
+            table
+                .iter()
+                .position(|candidate| *candidate == byte)
+                .unwrap_or(0) as u8
+        };
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index + 3 < bytes.len() {
+            let first = value(bytes[index]);
+            let second = value(bytes[index + 1]);
+            let third = if bytes[index + 2] == b'=' {
+                0
+            } else {
+                value(bytes[index + 2])
+            };
+            let fourth = if bytes[index + 3] == b'=' {
+                0
+            } else {
+                value(bytes[index + 3])
+            };
+            out.push((first << 2) | (second >> 4));
+            if bytes[index + 2] != b'=' {
+                out.push((second << 4) | (third >> 2));
+            }
+            if bytes[index + 3] != b'=' {
+                out.push((third << 6) | fourth);
+            }
+            index += 4;
+        }
+        out
+    }
+
+    #[test]
+    fn ministack_lambda_creates_zip_and_image_functions_invokes_and_deletes() {
+        let functions = Arc::new(Mutex::new(std::collections::BTreeMap::<
+            String,
+            serde_json::Value,
+        >::new()));
+        let polls = Arc::new(Mutex::new(std::collections::BTreeMap::<String, u32>::new()));
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let functions_state = functions.clone();
+        let polls_state = polls.clone();
+        let invocation_state = invocations.clone();
+        let (port, requests) = spawn_server_with_headers(move |request, _| {
+            let method = request.method.as_str();
+            let path = request.path.as_str();
+            if method == "GET"
+                && path.starts_with("/2015-03-31/functions/")
+                && path.ends_with("/configuration")
+            {
+                let name = path
+                    .trim_start_matches("/2015-03-31/functions/")
+                    .trim_end_matches("/configuration");
+                let exists = functions_state
+                    .lock()
+                    .expect("functions mutex")
+                    .get(name)
+                    .cloned();
+                let Some(create_body) = exists else {
+                    return (
+                        404,
+                        Vec::new(),
+                        serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}).to_string(),
+                    );
+                };
+                let poll = {
+                    let mut guard = polls_state.lock().expect("polls mutex");
+                    let entry = guard.entry(name.to_string()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let active = poll >= 2;
+                let package_type = create_body["PackageType"].as_str().unwrap_or("Zip");
+                let mut response = serde_json::json!({
+                    "FunctionName": name,
+                    "FunctionArn": format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+                    "PackageType": package_type,
+                    "MemorySize": create_body["MemorySize"],
+                    "Timeout": create_body["Timeout"],
+                    "Role": create_body["Role"],
+                    "State": if active { "Active" } else { "Pending" },
+                    "LastUpdateStatus": if active { "Successful" } else { "InProgress" },
+                });
+                if let Some(runtime) = create_body.get("Runtime") {
+                    response["Runtime"] = runtime.clone();
+                }
+                if let Some(handler) = create_body.get("Handler") {
+                    response["Handler"] = handler.clone();
+                }
+                return (200, Vec::new(), response.to_string());
+            }
+            if method == "POST" && path == "/2015-03-31/functions" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                let name = body["FunctionName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                functions_state
+                    .lock()
+                    .expect("functions mutex")
+                    .insert(name.clone(), body.clone());
+                let mut response = serde_json::json!({
+                    "FunctionName": name,
+                    "FunctionArn": format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+                    "PackageType": body["PackageType"],
+                    "MemorySize": body["MemorySize"],
+                    "Timeout": body["Timeout"],
+                    "Role": body["Role"],
+                    "State": "Pending",
+                    "LastUpdateStatus": "InProgress"
+                });
+                if let Some(runtime) = body.get("Runtime") {
+                    response["Runtime"] = runtime.clone();
+                }
+                if let Some(handler) = body.get("Handler") {
+                    response["Handler"] = handler.clone();
+                }
+                return (200, Vec::new(), response.to_string());
+            }
+            if method == "POST" && path.ends_with("/invocations") {
+                let count = invocation_state.fetch_add(1, Ordering::SeqCst) + 1;
+                let headers = if count == 2 {
+                    vec![("X-Amz-Function-Error".to_string(), "Unhandled".to_string())]
+                } else {
+                    Vec::new()
+                };
+                return (
+                    200,
+                    headers,
+                    if count == 1 {
+                        "{\"ok\":true}".to_string()
+                    } else {
+                        "{\"errorMessage\":\"boom\"}".to_string()
+                    },
+                );
+            }
+            if method == "DELETE" && path.starts_with("/2015-03-31/functions/") {
+                let name = path.trim_start_matches("/2015-03-31/functions/");
+                let removed = functions_state
+                    .lock()
+                    .expect("functions mutex")
+                    .remove(name)
+                    .is_some();
+                if removed {
+                    return (204, Vec::new(), String::new());
+                }
+                return (
+                    404,
+                    Vec::new(),
+                    serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}).to_string(),
+                );
+            }
+            (
+                404,
+                Vec::new(),
+                serde_json::json!({"message": "unhandled"}).to_string(),
+            )
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let zip_function = LambdaFunctionRequest {
+            name: "zip-fn".to_string(),
+            runtime: Some("python3.12".to_string()),
+            handler: Some("index.handler".to_string()),
+            role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+            package_type: "Zip".to_string(),
+            memory_mb: 256,
+            timeout_seconds: 10,
+            env: vec![("ETHER_SMOKE".to_string(), "secret-value".to_string())],
+            zip_bytes: Some(b"PK\x03\x04data".to_vec()),
+            image_uri: None,
+        };
+        let created = client
+            .ensure_lambda_function(&endpoint, &zip_function)
+            .expect("ensure zip");
+        assert_eq!(created.state, "Pending");
+        let active = client
+            .wait_until_lambda_active(&endpoint, "zip-fn", 1000)
+            .expect("wait active");
+        assert_eq!(active.state, "Active");
+        assert_eq!(active.status, "available");
+
+        let image_function = LambdaFunctionRequest {
+            name: "image-fn".to_string(),
+            runtime: None,
+            handler: None,
+            role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+            package_type: "Image".to_string(),
+            memory_mb: 512,
+            timeout_seconds: 5,
+            env: Vec::new(),
+            zip_bytes: None,
+            image_uri: Some("public.ecr.aws/lambda/python:3.12".to_string()),
+        };
+        let image = client
+            .ensure_lambda_function(&endpoint, &image_function)
+            .expect("ensure image");
+        assert_eq!(image.package_type, "Image");
+
+        let invoke = client
+            .invoke_lambda_function(&endpoint, "zip-fn", "{\"ping\":1}")
+            .expect("invoke");
+        assert_eq!(invoke.status_code, 200);
+        assert_eq!(invoke.payload, "{\"ok\":true}");
+        assert_eq!(invoke.function_error, None);
+        let failed_invoke = client
+            .invoke_lambda_function(&endpoint, "zip-fn", "{\"ping\":1}")
+            .expect("invoke error header");
+        assert_eq!(failed_invoke.function_error.as_deref(), Some("Unhandled"));
+
+        assert!(client
+            .delete_lambda_function(&endpoint, "zip-fn")
+            .expect("delete"));
+        assert!(!client
+            .delete_lambda_function(&endpoint, "zip-fn")
+            .expect("delete idempotent"));
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        let create_requests: Vec<_> = recorded
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/2015-03-31/functions")
+            .collect();
+        assert_eq!(create_requests.len(), 2);
+        let zip_body: serde_json::Value =
+            serde_json::from_str(&create_requests[0].body).expect("zip body");
+        assert_eq!(zip_body["FunctionName"], "zip-fn");
+        assert_eq!(zip_body["Runtime"], "python3.12");
+        assert_eq!(zip_body["Handler"], "index.handler");
+        assert_eq!(zip_body["PackageType"], "Zip");
+        assert_eq!(zip_body["MemorySize"], 256);
+        assert_eq!(zip_body["Timeout"], 10);
+        assert_eq!(
+            zip_body["Environment"]["Variables"]["ETHER_SMOKE"],
+            "secret-value"
+        );
+        let encoded_zip = zip_body["Code"]["ZipFile"].as_str().expect("zip base64");
+        let decoded_zip = decode_base64(encoded_zip);
+        assert!(decoded_zip.starts_with(b"PK\x03\x04"), "{decoded_zip:?}");
+        let image_body: serde_json::Value =
+            serde_json::from_str(&create_requests[1].body).expect("image body");
+        assert_eq!(image_body["FunctionName"], "image-fn");
+        assert_eq!(image_body["PackageType"], "Image");
+        assert_eq!(
+            image_body["Code"]["ImageUri"],
+            "public.ecr.aws/lambda/python:3.12"
+        );
+        assert!(image_body.get("Runtime").is_none());
+        assert!(image_body.get("Handler").is_none());
+        let invoke_requests: Vec<_> = recorded
+            .iter()
+            .filter(|request| request.path == "/2015-03-31/functions/zip-fn/invocations")
+            .collect();
+        assert_eq!(invoke_requests.len(), 2);
+        assert_eq!(
+            invoke_requests[0]
+                .headers
+                .get("x-amz-invocation-type")
+                .map(String::as_str),
+            Some("RequestResponse")
+        );
+        assert_eq!(invoke_requests[0].body, "{\"ping\":1}");
+
+        let (error_port, _) = spawn_server(move |request, _| {
+            if request.method == "GET" {
+                return (
+                    404,
+                    serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}).to_string(),
+                );
+            }
+            (
+                500,
+                serde_json::json!({"__type": "InvalidParameterValueException", "message": "bad secret-value in env"}).to_string(),
+            )
+        });
+        let error_endpoint = format!("http://localhost:{error_port}");
+        let error = client
+            .ensure_lambda_function(&error_endpoint, &zip_function)
+            .expect_err("create fails");
+        let message = error.to_string();
+        assert!(!message.contains("secret-value"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
     }
 }

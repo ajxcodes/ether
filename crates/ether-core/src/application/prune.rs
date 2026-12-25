@@ -1,13 +1,17 @@
 use std::collections::BTreeSet;
 
+use super::api_gateway::cleanup_api_gateway;
 use super::ecs::{cleanup_ecs, sweep_ecs_containers};
+use super::lambda::{cleanup_lambda, sweep_lambda_containers};
 use super::lifecycle;
+use super::opensearch::{cleanup_opensearch, sweep_opensearch_containers};
 use super::resources::{cleanup_resources, pending_resources_exist};
 use crate::domain::{
     is_sandbox_container_name, ministack_container_name, ministack_endpoint_url,
-    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, EcsRecord,
-    EtherError, LifecycleEventKind, NetworkId, PruneReport, ResourcesRecord, SandboxId,
-    MANAGED_LABEL, MINISTACK_CONTAINER_PORT,
+    sandbox_id_from_container_name, sandbox_label_filter, sandbox_network_name, ApiGatewayRecord,
+    EcsRecord, EtherError, LambdaFunctionRecord, LambdaRecord, LifecycleEventKind, NetworkId,
+    OpensearchDomainRecord, PruneReport, ResourcesRecord, SandboxId, MANAGED_LABEL,
+    MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -48,6 +52,32 @@ struct EcsCleanupTask {
     pending: bool,
 }
 
+#[derive(Debug, Clone)]
+struct OpenSearchCleanupTask {
+    identifier: String,
+    sandbox_id: Option<SandboxId>,
+    endpoint: String,
+    record: OpensearchDomainRecord,
+    pending: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ApiGatewayCleanupTask {
+    identifier: String,
+    sandbox_id: Option<SandboxId>,
+    endpoint: String,
+    record: ApiGatewayRecord,
+    pending: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LambdaCleanupTask {
+    sandbox_id: Option<SandboxId>,
+    endpoint: String,
+    lambda: LambdaRecord,
+    pending: bool,
+}
+
 pub struct PruneUseCase<'a> {
     runtime: Option<&'a dyn ContainerRuntime>,
     repository: &'a mut dyn SandboxStateRepository,
@@ -57,6 +87,9 @@ pub struct PruneUseCase<'a> {
     db_instance_identifiers: Vec<String>,
     cache_instance_identifiers: Vec<String>,
     endpoint_url: Option<String>,
+    opensearch_domains: Vec<String>,
+    api_gateway_apis: Vec<String>,
+    lambda_functions: Vec<String>,
 }
 
 impl<'a> PruneUseCase<'a> {
@@ -75,6 +108,9 @@ impl<'a> PruneUseCase<'a> {
             db_instance_identifiers: Vec::new(),
             cache_instance_identifiers: Vec::new(),
             endpoint_url: None,
+            opensearch_domains: Vec::new(),
+            api_gateway_apis: Vec::new(),
+            lambda_functions: Vec::new(),
         }
     }
 
@@ -95,6 +131,21 @@ impl<'a> PruneUseCase<'a> {
 
     pub fn with_endpoint_url(mut self, endpoint_url: impl Into<String>) -> Self {
         self.endpoint_url = Some(endpoint_url.into());
+        self
+    }
+
+    pub fn with_opensearch_domains(mut self, identifiers: Vec<String>) -> Self {
+        self.opensearch_domains = identifiers;
+        self
+    }
+
+    pub fn with_api_gateway_apis(mut self, identifiers: Vec<String>) -> Self {
+        self.api_gateway_apis = identifiers;
+        self
+    }
+
+    pub fn with_lambda_functions(mut self, names: Vec<String>) -> Self {
+        self.lambda_functions = names;
         self
     }
 
@@ -253,15 +304,283 @@ impl<'a> PruneUseCase<'a> {
                 .then_with(|| left.endpoint.cmp(&right.endpoint))
         });
 
+        let mut opensearch_tasks: Vec<OpenSearchCleanupTask> = Vec::new();
+        let mut seen_opensearch: BTreeSet<String> = BTreeSet::new();
+        for record in &records {
+            let Some(opensearch) = record.opensearch.as_ref() else {
+                continue;
+            };
+            if let PruneScope::Sandbox(id) = &scope {
+                if &record.id != id {
+                    continue;
+                }
+            }
+            let endpoint = record
+                .endpoint_url
+                .clone()
+                .or_else(|| record.port.map(ministack_endpoint_url))
+                .or_else(|| self.endpoint_url.clone())
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            if seen_opensearch.insert(opensearch.domain_name.clone()) {
+                opensearch_tasks.push(OpenSearchCleanupTask {
+                    identifier: opensearch.domain_name.clone(),
+                    sandbox_id: Some(record.id.clone()),
+                    endpoint,
+                    record: opensearch.clone(),
+                    pending: opensearch.status != "deleted",
+                });
+            }
+        }
+        for identifier in &self.opensearch_domains {
+            if seen_opensearch.contains(identifier) {
+                continue;
+            }
+            let endpoint = self
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            let record = fallback_opensearch_record(identifier);
+            let pending = true;
+            opensearch_tasks.push(OpenSearchCleanupTask {
+                identifier: identifier.clone(),
+                sandbox_id: None,
+                endpoint,
+                record,
+                pending,
+            });
+            seen_opensearch.insert(identifier.clone());
+        }
+        opensearch_tasks.sort_by(|left, right| left.identifier.cmp(&right.identifier));
+        let mut active_opensearch_tasks: Vec<OpenSearchCleanupTask> = match &scope {
+            PruneScope::All => opensearch_tasks,
+            PruneScope::Sandbox(id) => opensearch_tasks
+                .into_iter()
+                .filter(|task| task.sandbox_id.as_ref() == Some(id) || task.sandbox_id.is_none())
+                .collect(),
+        };
+
+        let mut api_gateway_tasks: Vec<ApiGatewayCleanupTask> = Vec::new();
+        let mut seen_api_gateway: BTreeSet<String> = BTreeSet::new();
+        for record in &records {
+            let Some(api_gateway) = record.api_gateway.as_ref() else {
+                continue;
+            };
+            if let PruneScope::Sandbox(id) = &scope {
+                if &record.id != id {
+                    continue;
+                }
+            }
+            let endpoint = record
+                .endpoint_url
+                .clone()
+                .or_else(|| record.port.map(ministack_endpoint_url))
+                .or_else(|| self.endpoint_url.clone())
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            if seen_api_gateway.insert(api_gateway.api_id.clone()) {
+                api_gateway_tasks.push(ApiGatewayCleanupTask {
+                    identifier: api_gateway.api_id.clone(),
+                    sandbox_id: Some(record.id.clone()),
+                    endpoint,
+                    record: api_gateway.clone(),
+                    pending: api_gateway.status != "deleted",
+                });
+            }
+        }
+        for identifier in &self.api_gateway_apis {
+            if seen_api_gateway.contains(identifier) {
+                continue;
+            }
+            let endpoint = self
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            let record = fallback_api_gateway_record(identifier);
+            api_gateway_tasks.push(ApiGatewayCleanupTask {
+                identifier: identifier.clone(),
+                sandbox_id: None,
+                endpoint,
+                record,
+                pending: true,
+            });
+            seen_api_gateway.insert(identifier.clone());
+        }
+        api_gateway_tasks.sort_by(|left, right| left.identifier.cmp(&right.identifier));
+        let mut active_api_gateway_tasks: Vec<ApiGatewayCleanupTask> = match &scope {
+            PruneScope::All => api_gateway_tasks,
+            PruneScope::Sandbox(id) => api_gateway_tasks
+                .into_iter()
+                .filter(|task| task.sandbox_id.as_ref() == Some(id) || task.sandbox_id.is_none())
+                .collect(),
+        };
+
+        let mut lambda_tasks: Vec<LambdaCleanupTask> = Vec::new();
+        let mut seen_lambda_names: BTreeSet<String> = BTreeSet::new();
+        for record in &records {
+            if record.lambda.is_empty() {
+                continue;
+            }
+            if let PruneScope::Sandbox(id) = &scope {
+                if &record.id != id {
+                    continue;
+                }
+            }
+            let endpoint = record
+                .endpoint_url
+                .clone()
+                .or_else(|| record.port.map(ministack_endpoint_url))
+                .or_else(|| self.endpoint_url.clone())
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            for function in &record.lambda.functions {
+                seen_lambda_names.insert(function.name.clone());
+            }
+            lambda_tasks.push(LambdaCleanupTask {
+                sandbox_id: Some(record.id.clone()),
+                endpoint,
+                pending: record.lambda.cleanup_pending(),
+                lambda: record.lambda.clone(),
+            });
+        }
+        let explicit_lambda: Vec<String> = self
+            .lambda_functions
+            .iter()
+            .filter(|name| !seen_lambda_names.contains(*name))
+            .cloned()
+            .collect();
+        if !explicit_lambda.is_empty() {
+            let endpoint = self
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+            lambda_tasks.push(LambdaCleanupTask {
+                sandbox_id: None,
+                endpoint,
+                lambda: fallback_lambda_record(&explicit_lambda),
+                pending: true,
+            });
+        }
+        lambda_tasks.sort_by(|left, right| {
+            let left_key = left
+                .sandbox_id
+                .as_ref()
+                .map(|id| id.as_str())
+                .unwrap_or_default();
+            let right_key = right
+                .sandbox_id
+                .as_ref()
+                .map(|id| id.as_str())
+                .unwrap_or_default();
+            left_key.cmp(right_key).then_with(|| {
+                let left_name = left
+                    .lambda
+                    .functions
+                    .first()
+                    .map(|function| function.name.as_str())
+                    .unwrap_or_default();
+                let right_name = right
+                    .lambda
+                    .functions
+                    .first()
+                    .map(|function| function.name.as_str())
+                    .unwrap_or_default();
+                left_name.cmp(right_name)
+            })
+        });
+        let mut active_lambda_tasks: Vec<LambdaCleanupTask> = match &scope {
+            PruneScope::All => lambda_tasks,
+            PruneScope::Sandbox(id) => lambda_tasks
+                .into_iter()
+                .filter(|task| task.sandbox_id.as_ref() == Some(id) || task.sandbox_id.is_none())
+                .collect(),
+        };
+
         let mut failed_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut failed_rds_identifiers: BTreeSet<String> = BTreeSet::new();
         let mut failed_cache_identifiers: BTreeSet<String> = BTreeSet::new();
+        let mut failed_opensearch_domains: BTreeSet<String> = BTreeSet::new();
+        let mut failed_api_gateway_apis: BTreeSet<String> = BTreeSet::new();
         let mut error_emitted: BTreeSet<SandboxId> = BTreeSet::new();
         let mut first_error: Option<EtherError> = None;
         let mut cleaned_resource_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
         let mut cleaned_ecs_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut cleaned_opensearch_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut cleaned_api_gateway_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
+        let mut cleaned_lambda_sandboxes: BTreeSet<SandboxId> = BTreeSet::new();
 
         if let Some(cloud) = self.cloud {
+            for task in &mut active_api_gateway_tasks {
+                if !task.pending {
+                    continue;
+                }
+                match cleanup_api_gateway(cloud, &task.endpoint, &mut task.record, true) {
+                    Ok(()) => {
+                        if let Some(id) = task.sandbox_id.as_ref() {
+                            cleaned_api_gateway_sandboxes.insert(id.clone());
+                        }
+                    }
+                    Err(error) => {
+                        failed_api_gateway_apis.insert(task.identifier.clone());
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            task.sandbox_id.as_ref(),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                        );
+                    }
+                }
+            }
+            for task in &mut active_lambda_tasks {
+                if !task.pending {
+                    continue;
+                }
+                match cleanup_lambda(cloud, &task.endpoint, &mut task.lambda, true) {
+                    Ok(()) => {
+                        if let Some(id) = task.sandbox_id.as_ref() {
+                            cleaned_lambda_sandboxes.insert(id.clone());
+                        }
+                    }
+                    Err(error) => {
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            task.sandbox_id.as_ref(),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                        );
+                    }
+                }
+            }
+            for task in &mut active_opensearch_tasks {
+                if !task.pending {
+                    continue;
+                }
+                match cleanup_opensearch(cloud, &task.endpoint, &mut task.record, true) {
+                    Ok(()) => {
+                        if let Some(id) = task.sandbox_id.as_ref() {
+                            cleaned_opensearch_sandboxes.insert(id.clone());
+                        }
+                    }
+                    Err(error) => {
+                        failed_opensearch_domains.insert(task.identifier.clone());
+                        record_prune_failure(
+                            self.events,
+                            self.clock,
+                            start_ms,
+                            task.sandbox_id.as_ref(),
+                            error,
+                            &mut failed_sandboxes,
+                            &mut error_emitted,
+                            &mut first_error,
+                        );
+                    }
+                }
+            }
             for task in &mut ecs_tasks {
                 if !task.pending {
                     continue;
@@ -353,6 +672,42 @@ impl<'a> PruneUseCase<'a> {
                         self.clock,
                         start_ms,
                         Some(&task.sandbox_id),
+                        error,
+                        &mut failed_sandboxes,
+                        &mut error_emitted,
+                        &mut first_error,
+                    );
+                }
+            }
+            for task in &active_opensearch_tasks {
+                let Some(sandbox_id) = task.sandbox_id.as_ref() else {
+                    continue;
+                };
+                let domains = vec![task.identifier.clone()];
+                if let Err(error) = sweep_opensearch_containers(runtime, sandbox_id, &domains).await
+                {
+                    record_prune_failure(
+                        self.events,
+                        self.clock,
+                        start_ms,
+                        Some(sandbox_id),
+                        error,
+                        &mut failed_sandboxes,
+                        &mut error_emitted,
+                        &mut first_error,
+                    );
+                }
+            }
+            for task in &active_lambda_tasks {
+                let Some(sandbox_id) = task.sandbox_id.as_ref() else {
+                    continue;
+                };
+                if let Err(error) = sweep_lambda_containers(runtime, sandbox_id).await {
+                    record_prune_failure(
+                        self.events,
+                        self.clock,
+                        start_ms,
+                        Some(sandbox_id),
                         error,
                         &mut failed_sandboxes,
                         &mut error_emitted,
@@ -582,6 +937,45 @@ impl<'a> PruneUseCase<'a> {
             }
         }
 
+        if let Some(runtime) = self.runtime {
+            for task in &active_opensearch_tasks {
+                let Some(sandbox_id) = task.sandbox_id.as_ref() else {
+                    continue;
+                };
+                let domains = vec![task.identifier.clone()];
+                if let Err(error) = sweep_opensearch_containers(runtime, sandbox_id, &domains).await
+                {
+                    record_prune_failure(
+                        self.events,
+                        self.clock,
+                        start_ms,
+                        Some(sandbox_id),
+                        error,
+                        &mut failed_sandboxes,
+                        &mut error_emitted,
+                        &mut first_error,
+                    );
+                }
+            }
+            for task in &active_lambda_tasks {
+                let Some(sandbox_id) = task.sandbox_id.as_ref() else {
+                    continue;
+                };
+                if let Err(error) = sweep_lambda_containers(runtime, sandbox_id).await {
+                    record_prune_failure(
+                        self.events,
+                        self.clock,
+                        start_ms,
+                        Some(sandbox_id),
+                        error,
+                        &mut failed_sandboxes,
+                        &mut error_emitted,
+                        &mut first_error,
+                    );
+                }
+            }
+        }
+
         let removed: Vec<SandboxId> = ids
             .into_iter()
             .filter(|id| !failed_sandboxes.contains(id))
@@ -589,6 +983,51 @@ impl<'a> PruneUseCase<'a> {
         for id in &removed {
             self.repository.remove(id)?;
             let now_ms = self.clock.now_unix_millis();
+            if cleaned_api_gateway_sandboxes.contains(id) {
+                if let Some(task) = active_api_gateway_tasks
+                    .iter()
+                    .find(|task| task.sandbox_id.as_ref() == Some(id))
+                {
+                    lifecycle::emit(
+                        self.events,
+                        id,
+                        LifecycleEventKind::ApiGatewayCleaned,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(task.record.event_detail_json()),
+                    )?;
+                }
+            }
+            if cleaned_lambda_sandboxes.contains(id) {
+                if let Some(task) = active_lambda_tasks
+                    .iter()
+                    .find(|task| task.sandbox_id.as_ref() == Some(id))
+                {
+                    lifecycle::emit(
+                        self.events,
+                        id,
+                        LifecycleEventKind::LambdaCleaned,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(task.lambda.event_detail_json()),
+                    )?;
+                }
+            }
+            if cleaned_opensearch_sandboxes.contains(id) {
+                if let Some(task) = active_opensearch_tasks
+                    .iter()
+                    .find(|task| task.sandbox_id.as_ref() == Some(id))
+                {
+                    lifecycle::emit(
+                        self.events,
+                        id,
+                        LifecycleEventKind::OpensearchCleaned,
+                        now_ms,
+                        Some(now_ms.saturating_sub(start_ms)),
+                        Some(task.record.event_detail_json()),
+                    )?;
+                }
+            }
             if cleaned_ecs_sandboxes.contains(id) {
                 if let Some(task) = ecs_tasks.iter().find(|task| &task.sandbox_id == id) {
                     lifecycle::emit(
@@ -715,6 +1154,24 @@ impl<'a> PruneUseCase<'a> {
                 }
             }
         }
+        let removed_opensearch_domains: Vec<String> = active_opensearch_tasks
+            .iter()
+            .map(|task| task.identifier.clone())
+            .filter(|identifier| !failed_opensearch_domains.contains(identifier))
+            .collect();
+        let removed_api_gateway_apis: Vec<String> = active_api_gateway_tasks
+            .iter()
+            .map(|task| task.identifier.clone())
+            .filter(|identifier| !failed_api_gateway_apis.contains(identifier))
+            .collect();
+        let mut removed_lambda_functions: BTreeSet<String> = BTreeSet::new();
+        for task in &active_lambda_tasks {
+            for function in &task.lambda.functions {
+                if function.status == "deleted" {
+                    removed_lambda_functions.insert(function.name.clone());
+                }
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -735,7 +1192,10 @@ impl<'a> PruneUseCase<'a> {
                 removed_ecs_services.into_iter().collect(),
                 removed_ecs_tasks.into_iter().collect(),
                 removed_ecs_task_definitions.into_iter().collect(),
-            ))
+            )
+            .with_removed_opensearch_domains(removed_opensearch_domains)
+            .with_removed_api_gateway_apis(removed_api_gateway_apis)
+            .with_removed_lambda_functions(removed_lambda_functions.into_iter().collect()))
     }
 }
 
@@ -759,6 +1219,53 @@ fn record_prune_failure(
     if first_error.is_none() {
         *first_error = Some(error);
     }
+}
+
+fn fallback_opensearch_record(domain_name: &str) -> OpensearchDomainRecord {
+    OpensearchDomainRecord {
+        domain_name: domain_name.to_string(),
+        engine_version: String::new(),
+        instance_type: String::new(),
+        instance_count: 0,
+        endpoint_url: String::new(),
+        dashboards_url: None,
+        endpoint: None,
+        dashboard_endpoint: None,
+        arn: None,
+        status: "available".to_string(),
+        nested_container_name: None,
+    }
+}
+
+fn fallback_api_gateway_record(api_id: &str) -> ApiGatewayRecord {
+    ApiGatewayRecord {
+        api_id: api_id.to_string(),
+        name: api_id.to_string(),
+        stage_name: String::new(),
+        base_url: String::new(),
+        api_endpoint: None,
+        routes: Vec::new(),
+        status: "available".to_string(),
+    }
+}
+
+fn fallback_lambda_record(names: &[String]) -> LambdaRecord {
+    let mut functions: Vec<LambdaFunctionRecord> = names
+        .iter()
+        .map(|name| LambdaFunctionRecord {
+            name: name.clone(),
+            arn: String::new(),
+            package_type: String::new(),
+            runtime: None,
+            handler: None,
+            memory_mb: 0,
+            timeout_seconds: 0,
+            role_arn: String::new(),
+            status: "available".to_string(),
+        })
+        .collect();
+    functions.sort_by(|left, right| left.name.cmp(&right.name));
+    LambdaRecord { functions }
 }
 
 fn sandbox_id_from_rds_identifier(identifier: &str) -> Option<SandboxId> {
@@ -2178,5 +2685,191 @@ mod tests {
             sweep_repository.list().expect("list")[0].id.as_str(),
             "sbx-a"
         );
+    }
+
+    fn service_mesh_prune_record(
+        id: &str,
+        domain_name: &str,
+        api_id: &str,
+        function_names: &[&str],
+    ) -> SandboxRecord {
+        let mut record = SandboxRecord::new(
+            SandboxId::new(id).expect("sandbox id"),
+            SandboxState::Running,
+        );
+        record.endpoint_url = Some("http://localhost:4566".to_string());
+        record.port = Some(4566);
+        record.opensearch = Some(OpensearchDomainRecord {
+            domain_name: domain_name.to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint_url: "http://127.0.0.1:14571".to_string(),
+            dashboards_url: None,
+            endpoint: Some("127.0.0.1:9200".to_string()),
+            dashboard_endpoint: None,
+            arn: None,
+            status: "available".to_string(),
+            nested_container_name: None,
+        });
+        record.api_gateway = Some(ApiGatewayRecord {
+            api_id: api_id.to_string(),
+            name: format!("ether-{id}-api"),
+            stage_name: "dev".to_string(),
+            base_url: format!("http://localhost:4566/_aws/execute-api/{api_id}/dev"),
+            api_endpoint: Some("http://localhost:4566".to_string()),
+            routes: Vec::new(),
+            status: "available".to_string(),
+        });
+        record.lambda = LambdaRecord {
+            functions: function_names
+                .iter()
+                .map(|name| LambdaFunctionRecord {
+                    name: (*name).to_string(),
+                    arn: format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+                    package_type: "Zip".to_string(),
+                    runtime: Some("python3.12".to_string()),
+                    handler: Some("index.handler".to_string()),
+                    memory_mb: 128,
+                    timeout_seconds: 3,
+                    role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                    status: "available".to_string(),
+                })
+                .collect(),
+        };
+        record.lambda.sort_canonical();
+        record
+    }
+
+    #[test]
+    fn prune_cleans_new_services_reports_removed_lists_and_keeps_failed_checkpoints() {
+        use crate::application::test_support::RecordingCloudProvisioner;
+
+        let calls = CallLog::new();
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let records = vec![
+            service_mesh_prune_record("sbx-a", "ether-sbx-a-search", "aaaaaaaa", &["zeta", "echo"]),
+            service_mesh_prune_record("sbx-b", "ether-sbx-b-search", "bbbbbbbb", &["alpha"]),
+        ];
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(records);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let report = block_on(
+            PruneUseCase::new(None, &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        )
+        .expect("prune succeeds");
+        assert_eq!(
+            report.removed_api_gateway_apis,
+            vec!["aaaaaaaa".to_string(), "bbbbbbbb".to_string()]
+        );
+        assert_eq!(
+            report.removed_lambda_functions,
+            vec!["alpha".to_string(), "echo".to_string(), "zeta".to_string()]
+        );
+        assert_eq!(
+            report.removed_opensearch_domains,
+            vec![
+                "ether-sbx-a-search".to_string(),
+                "ether-sbx-b-search".to_string()
+            ]
+        );
+        assert!(repository.list().expect("list").is_empty());
+
+        let logged = calls.snapshot();
+        let positions = |prefix: &str| -> Vec<usize> {
+            logged
+                .iter()
+                .enumerate()
+                .filter_map(|(index, call)| call.starts_with(prefix).then_some(index))
+                .collect()
+        };
+        let api_positions = positions("cloud.delete_api_gateway_api:");
+        let lambda_positions = positions("cloud.delete_lambda_function:");
+        let opensearch_positions = positions("cloud.delete_opensearch_domain:");
+        assert_eq!(api_positions.len(), 2, "{logged:?}");
+        assert_eq!(lambda_positions.len(), 3, "{logged:?}");
+        assert_eq!(opensearch_positions.len(), 2, "{logged:?}");
+        assert!(api_positions.iter().max().unwrap() < lambda_positions.iter().min().unwrap());
+        assert!(
+            lambda_positions.iter().max().unwrap() < opensearch_positions.iter().min().unwrap()
+        );
+
+        let recorded_events = events.events();
+        let a_events: Vec<LifecycleEventKind> = recorded_events
+            .iter()
+            .filter(|event| event.sandbox_id.as_str() == "sbx-a")
+            .map(|event| event.kind)
+            .collect();
+        let index = |kind: LifecycleEventKind| {
+            a_events
+                .iter()
+                .position(|candidate| *candidate == kind)
+                .unwrap_or_else(|| panic!("missing event {kind:?} in {a_events:?}"))
+        };
+        let api = index(LifecycleEventKind::ApiGatewayCleaned);
+        let lambda = index(LifecycleEventKind::LambdaCleaned);
+        let opensearch = index(LifecycleEventKind::OpensearchCleaned);
+        let pruned = index(LifecycleEventKind::SandboxPruned);
+        assert!(
+            api < lambda && lambda < opensearch && opensearch < pruned,
+            "{a_events:?}"
+        );
+
+        let failure_calls = CallLog::new();
+        let failure_cloud = RecordingCloudProvisioner::new(failure_calls.clone())
+            .with_api_gateway_delete_error("api delete failed");
+        let failure_records = vec![service_mesh_prune_record(
+            "sbx-fail",
+            "ether-sbx-fail-search",
+            "cccccccc",
+            &["echo"],
+        )];
+        let mut failure_repository =
+            RecordingRepository::new(failure_calls.clone()).with_records(failure_records);
+        let mut failure_events = RecordingEventSink::new(failure_calls.clone());
+        let result = block_on(
+            PruneUseCase::new(None, &mut failure_repository, &mut failure_events, &clock)
+                .with_cloud(&failure_cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        );
+        assert!(result.is_err());
+        assert!(failure_events.events().iter().any(|event| {
+            event.sandbox_id.as_str() == "sbx-fail"
+                && event.kind == LifecycleEventKind::SandboxError
+        }));
+        let remaining = failure_repository.list().expect("list");
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].id.as_str(), "sbx-fail");
+
+        let empty_calls = CallLog::new();
+        let empty_cloud = RecordingCloudProvisioner::new(empty_calls.clone());
+        let mut empty_repository = RecordingRepository::new(empty_calls.clone());
+        let mut empty_events = RecordingEventSink::new(empty_calls.clone());
+        let report = block_on(
+            PruneUseCase::new(None, &mut empty_repository, &mut empty_events, &clock)
+                .with_cloud(&empty_cloud)
+                .with_endpoint_url("http://localhost:4566")
+                .execute(PruneScope::All),
+        )
+        .expect("empty prune");
+        assert!(report.removed_opensearch_domains.is_empty());
+        assert!(report.removed_api_gateway_apis.is_empty());
+        assert!(report.removed_lambda_functions.is_empty());
+        let empty_logged = empty_calls.snapshot();
+        for prefix in [
+            "cloud.delete_api_gateway_api",
+            "cloud.delete_lambda_function",
+            "cloud.delete_opensearch_domain",
+        ] {
+            assert!(
+                !empty_logged.iter().any(|call| call.starts_with(prefix)),
+                "{empty_logged:?}"
+            );
+        }
+        assert!(empty_events.events().is_empty());
     }
 }

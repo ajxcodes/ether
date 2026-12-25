@@ -377,6 +377,43 @@ without extra cloud calls, and `prune` reports sorted `removed_ecs_clusters`,
 `removed_ecs_services`, `removed_ecs_tasks`, and
 `removed_ecs_task_definitions` while keeping failed checkpoints retryable.
 
+## OpenSearch, Lambda Docker, and API Gateway v2 Flow
+
+`domain::opensearch`, `domain::lambda`, and `domain::api_gateway` are pure
+validated configuration/request/instance/record modules. OpenSearch chooses
+deterministic domain names (`ether-<sandbox>-search`, truncated with an FNV-1a
+suffix) and validates engine version, instance type/count, and dashboards;
+Lambda builds deterministic stored ZIP archives in pure Rust with CRC32 and
+validates inline, zip bytes, or image sources plus runtime, handler, memory,
+timeout, env keys, and sorted unique names; API Gateway validates route keys,
+Lambda/URI integration exclusivity, integration types, payload formats, sorted
+routes, deterministic 8-hex `api_gateway_id` values, and Lambda references.
+
+`infrastructure::manifest` maps `[services.opensearch]`,
+`[services.api_gateway]`, and `[services.lambda]`, resolves `zip_path` relative
+to the manifest root, and validates API Gateway Lambda references.
+`CloudProvisioner` adds default `NotImplemented` OpenSearch
+(`CreateDomain`/`DescribeDomain`/`DeleteDomain`), API Gateway v2
+(`CreateApi`/`CreateIntegration`/`CreateRoute`/`CreateStage`/deployments with
+`ms-custom-id`), and Lambda (`CreateFunction`/`Invoke`/`DeleteFunction`) methods
+implemented by `HttpMinistackClient` over REST-JSON, including base64 ZIP
+uploads, header-aware `LambdaInvokeResult`, readiness polling, `_cluster/health`
+checks, and idempotent not-found deletes. Lambda env values are redacted from
+error detail and never serialized to checkpoints, events, or JSON output.
+
+`application::up` requires nested containers for OpenSearch and Lambda,
+auto-adds `opensearch`, `lambda`, and `apigateway` services, sets effective
+`OPENSEARCH_DATAPLANE`, `OPENSEARCH_DASHBOARDS`, `OPENSEARCH_DASHBOARDS_BASE_PORT`,
+`LAMBDA_EXECUTOR`, and `LAMBDA_STRICT` env knobs, and provisions in order
+OpenSearch `OPENSEARCH_PROVISIONED`, Lambda `LAMBDA_PROVISIONED`, API Gateway
+`API_GATEWAY_PROVISIONED` before `SEED_COMPLETED`. `down`/`prune` clean API
+Gateway, Lambda, and OpenSearch in reverse order with container sweeps, emit
+`API_GATEWAY_CLEANED`, `LAMBDA_CLEANED`, and `OPENSEARCH_CLEANED`, and report
+`removed_opensearch_domains`, `removed_api_gateway_apis`, and
+`removed_lambda_functions`. `status` reconciles OpenSearch tolerantly and passes
+API Gateway/Lambda metadata through; checkpoints store service mesh records
+without Lambda env values or ZIP bytes.
+
 ## Release and Versioning
 
 - Workspace version is `0.1.0` in `Cargo.toml` `[workspace.package]`; both crates

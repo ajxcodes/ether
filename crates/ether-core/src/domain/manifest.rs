@@ -2,9 +2,8 @@ use super::cache::CacheEngine;
 use super::database::{
     validate_instance_identifier, validate_instance_identifier_for, DatabaseEngine,
 };
-use super::EcsConfig;
 use super::ResourcesConfig;
-use super::{EtherError, SandboxId};
+use super::{ApiGatewayConfig, EcsConfig, EtherError, LambdaConfig, OpensearchConfig, SandboxId};
 
 pub const DEFAULT_SANDBOX_NAME: &str = "ether";
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 15_000;
@@ -16,6 +15,7 @@ pub const DEFAULT_MINISTACK_SERVICES: [&str; 5] =
 pub const DEFAULT_RDS_BASE_PORT: u16 = 15432;
 pub const DEFAULT_ELASTICACHE_BASE_PORT: u16 = 16379;
 pub const DEFAULT_OPENSEARCH_BASE_PORT: u16 = 14571;
+pub const DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT: u16 = 15601;
 pub const DEFAULT_LAMBDA_EXECUTOR: &str = "local";
 pub const DEFAULT_DATABASE_ENGINE: &str = "postgres";
 pub const DEFAULT_DATABASE_NAME: &str = "ether";
@@ -157,6 +157,9 @@ impl EtherManifest {
                 redis: None,
                 memcached: None,
                 ecs: None,
+                opensearch: None,
+                api_gateway: None,
+                lambda: None,
             },
             sink: None,
             resources: ResourcesConfig::default(),
@@ -172,6 +175,42 @@ impl EtherManifest {
                 .services
                 .redis()
                 .is_some_and(|redis| redis.enabled() && redis.cluster_mode())
+    }
+
+    pub fn effective_opensearch_dataplane(&self) -> bool {
+        self.cloud.ministack().nested().opensearch_dataplane()
+            || self
+                .services
+                .opensearch()
+                .is_some_and(|opensearch| opensearch.enabled())
+    }
+
+    pub fn effective_opensearch_dashboards(&self) -> bool {
+        self.cloud.ministack().nested().opensearch_dashboards()
+            || self
+                .services
+                .opensearch()
+                .is_some_and(|opensearch| opensearch.enabled() && opensearch.dashboards())
+    }
+
+    pub fn effective_lambda_executor(&self) -> LambdaExecutor {
+        if self
+            .services
+            .lambda()
+            .is_some_and(|lambda| lambda.enabled() && !lambda.functions().is_empty())
+        {
+            LambdaExecutor::Docker
+        } else {
+            self.cloud.ministack().nested().lambda_executor()
+        }
+    }
+
+    pub fn effective_lambda_strict(&self) -> bool {
+        self.cloud.ministack().nested().lambda_strict()
+            || self
+                .services
+                .lambda()
+                .is_some_and(|lambda| lambda.enabled() && lambda.strict())
     }
 
     pub fn sandbox(&self) -> &SandboxConfig {
@@ -291,6 +330,7 @@ pub struct NestedContainerConfig {
     rds_base_port: u16,
     elasticache_base_port: u16,
     opensearch_base_port: u16,
+    opensearch_dashboards_base_port: u16,
     opensearch_dataplane: bool,
     opensearch_dashboards: bool,
     lambda_executor: LambdaExecutor,
@@ -306,6 +346,7 @@ impl Default for NestedContainerConfig {
             rds_base_port: DEFAULT_RDS_BASE_PORT,
             elasticache_base_port: DEFAULT_ELASTICACHE_BASE_PORT,
             opensearch_base_port: DEFAULT_OPENSEARCH_BASE_PORT,
+            opensearch_dashboards_base_port: DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT,
             opensearch_dataplane: false,
             opensearch_dashboards: false,
             lambda_executor: LambdaExecutor::Local,
@@ -339,9 +380,13 @@ impl NestedContainerConfig {
             "[cloud.ministack].opensearch_base_port",
             opensearch_base_port,
         )?;
+        let opensearch_dashboards_base_port = DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT;
         if rds_base_port == elasticache_base_port
             || rds_base_port == opensearch_base_port
+            || rds_base_port == opensearch_dashboards_base_port
             || elasticache_base_port == opensearch_base_port
+            || elasticache_base_port == opensearch_dashboards_base_port
+            || opensearch_base_port == opensearch_dashboards_base_port
         {
             return Err(EtherError::InvalidManifest(
                 "[cloud.ministack] nested base ports must be distinct".to_string(),
@@ -366,6 +411,7 @@ impl NestedContainerConfig {
             rds_base_port,
             elasticache_base_port,
             opensearch_base_port,
+            opensearch_dashboards_base_port,
             opensearch_dataplane,
             opensearch_dashboards,
             lambda_executor,
@@ -373,6 +419,20 @@ impl NestedContainerConfig {
             elasticache_cluster_mode_real,
             ministack_rds_public_endpoint,
         })
+    }
+
+    pub fn with_opensearch_dashboards_base_port(mut self, port: i64) -> Result<Self, EtherError> {
+        let port = validate_port("[cloud.ministack].opensearch_dashboards_base_port", port)?;
+        if port == self.rds_base_port
+            || port == self.elasticache_base_port
+            || port == self.opensearch_base_port
+        {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack] nested base ports must be distinct".to_string(),
+            ));
+        }
+        self.opensearch_dashboards_base_port = port;
+        Ok(self)
     }
 
     pub fn nested_containers(&self) -> bool {
@@ -389,6 +449,10 @@ impl NestedContainerConfig {
 
     pub fn opensearch_base_port(&self) -> u16 {
         self.opensearch_base_port
+    }
+
+    pub fn opensearch_dashboards_base_port(&self) -> u16 {
+        self.opensearch_dashboards_base_port
     }
 
     pub fn opensearch_dataplane(&self) -> bool {
@@ -516,6 +580,9 @@ pub struct ServicesConfig {
     redis: Option<RedisConfig>,
     memcached: Option<MemcachedConfig>,
     ecs: Option<EcsConfig>,
+    opensearch: Option<OpensearchConfig>,
+    api_gateway: Option<ApiGatewayConfig>,
+    lambda: Option<LambdaConfig>,
 }
 
 impl ServicesConfig {
@@ -525,6 +592,9 @@ impl ServicesConfig {
             redis,
             memcached: None,
             ecs: None,
+            opensearch: None,
+            api_gateway: None,
+            lambda: None,
         }
     }
 
@@ -535,6 +605,21 @@ impl ServicesConfig {
 
     pub fn with_ecs(mut self, ecs: Option<EcsConfig>) -> Self {
         self.ecs = ecs;
+        self
+    }
+
+    pub fn with_opensearch(mut self, opensearch: Option<OpensearchConfig>) -> Self {
+        self.opensearch = opensearch;
+        self
+    }
+
+    pub fn with_api_gateway(mut self, api_gateway: Option<ApiGatewayConfig>) -> Self {
+        self.api_gateway = api_gateway;
+        self
+    }
+
+    pub fn with_lambda(mut self, lambda: Option<LambdaConfig>) -> Self {
+        self.lambda = lambda;
         self
     }
 
@@ -552,6 +637,18 @@ impl ServicesConfig {
 
     pub fn ecs(&self) -> Option<&EcsConfig> {
         self.ecs.as_ref()
+    }
+
+    pub fn opensearch(&self) -> Option<&OpensearchConfig> {
+        self.opensearch.as_ref()
+    }
+
+    pub fn api_gateway(&self) -> Option<&ApiGatewayConfig> {
+        self.api_gateway.as_ref()
+    }
+
+    pub fn lambda(&self) -> Option<&LambdaConfig> {
+        self.lambda.as_ref()
     }
 }
 
@@ -2056,5 +2153,106 @@ mod tests {
         assert_eq!(services.memcached(), Some(&defaults));
         let two_arg = ServicesConfig::new(None, None);
         assert!(two_arg.memcached().is_none());
+    }
+
+    #[test]
+    fn manifest_effective_opensearch_and_lambda_flags_and_dashboards_port() {
+        use std::collections::BTreeMap;
+
+        use crate::domain::LambdaFunctionConfig;
+
+        let nested_default = NestedContainerConfig::default();
+        assert_eq!(nested_default.opensearch_dashboards_base_port(), 15601);
+        assert_eq!(DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT, 15601);
+        assert_eq!(
+            nested_default
+                .clone()
+                .with_opensearch_dashboards_base_port(16601)
+                .expect("dashboards port")
+                .opensearch_dashboards_base_port(),
+            16601
+        );
+        for conflict in [15432, 16379, 14571, 70000] {
+            assert!(
+                nested_default
+                    .clone()
+                    .with_opensearch_dashboards_base_port(conflict)
+                    .is_err(),
+                "port {conflict} must be rejected"
+            );
+        }
+        assert!(NestedContainerConfig::new(
+            true, 15432, 16379, 15601, false, false, "local", false, false, false
+        )
+        .is_err());
+
+        let ministack = MiniStackConfig::new(
+            true,
+            "ministackorg/ministack:latest",
+            4566,
+            vec!["s3".to_string()],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("ministack")
+        .with_nested(nested_default.clone());
+        let opensearch = OpensearchConfig::from_parts(
+            true,
+            Some("ether-sbx-1-search".to_string()),
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("opensearch");
+        let function = LambdaFunctionConfig::from_parts(
+            "echo",
+            Some("python3.12".to_string()),
+            Some("index.handler".to_string()),
+            Some("def handler(event, context):\n    return 'ok'\n".to_string()),
+            None,
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+            false,
+        )
+        .expect("function");
+        let lambda = LambdaConfig::new(true, true, vec![function]).expect("lambda");
+        let services = ServicesConfig::new(None, None)
+            .with_opensearch(Some(opensearch.clone()))
+            .with_lambda(Some(lambda.clone()));
+        let manifest = EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox"),
+            CloudConfig::new(ministack),
+            services,
+            None,
+        );
+        assert!(manifest.effective_opensearch_dataplane());
+        assert!(manifest.effective_opensearch_dashboards());
+        assert_eq!(manifest.effective_lambda_executor().as_str(), "docker");
+        assert!(manifest.effective_lambda_strict());
+        assert_eq!(manifest.services().opensearch(), Some(&opensearch));
+        assert_eq!(manifest.services().lambda(), Some(&lambda));
+
+        let default_manifest = EtherManifest::zero_file_default();
+        assert!(!default_manifest.effective_opensearch_dataplane());
+        assert!(!default_manifest.effective_opensearch_dashboards());
+        assert_eq!(
+            default_manifest.effective_lambda_executor().as_str(),
+            "local"
+        );
+        assert!(!default_manifest.effective_lambda_strict());
+        assert_eq!(
+            default_manifest
+                .ministack()
+                .nested()
+                .opensearch_dashboards_base_port(),
+            15601
+        );
+        assert!(default_manifest.services().opensearch().is_none());
+        assert!(default_manifest.services().api_gateway().is_none());
+        assert!(default_manifest.services().lambda().is_none());
     }
 }

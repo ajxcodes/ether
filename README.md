@@ -121,7 +121,7 @@ appends `MEMCACHED_SERVERS`, `MEMCACHED_HOST`, `MEMCACHED_PORT`. The `nested` ob
 `ministack_rds_public_endpoint`:
 
 ```json
-{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15432,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[]},"error":null}
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":["smoke-bucket"],"seeded_tables":["smoke-table"],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15432,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dashboards_base_port":15601,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[]},"error":null}
 ```
 
 With `[services.postgres] enabled = true` the `up --json` payload additionally
@@ -134,7 +134,7 @@ password is emitted as `<redacted>`, its env binding is `<redacted>`, and its
 URL password segment is percent-encoded `%3Credacted%3E`. Example:
 
 ```json
-{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":[],"seeded_tables":[],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether","DATABASE_URL":"postgres://ether:ether-local@127.0.0.1:15532/ether","PGHOST":"127.0.0.1","PGPORT":"15532","PGUSER":"ether","PGPASSWORD":"ether-local","PGDATABASE":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15532,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[],"services":{"postgres":{"engine":"postgres","engine_version":"16","instance_class":"db.t3.micro","allocated_storage":20,"instance_identifier":"ether-ether-postgres","host":"127.0.0.1","port":15532,"database":"ether","user":"ether","password":"ether-local","local_dummy_credentials":true,"status":"available","available":true,"extensions":[],"init_sql_applied":false}}},"error":null}
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":[],"seeded_tables":[],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether","DATABASE_URL":"postgres://ether:ether-local@127.0.0.1:15532/ether","PGHOST":"127.0.0.1","PGPORT":"15532","PGUSER":"ether","PGPASSWORD":"ether-local","PGDATABASE":"ether"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,dynamodb,sqs,eventbridge,lambda","rds_base_port":15532,"elasticache_base_port":16379,"opensearch_base_port":14571,"opensearch_dashboards_base_port":15601,"opensearch_dataplane":false,"opensearch_dashboards":false,"lambda_executor":"local","lambda_strict":false,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[],"services":{"postgres":{"engine":"postgres","engine_version":"16","instance_class":"db.t3.micro","allocated_storage":20,"instance_identifier":"ether-ether-postgres","host":"127.0.0.1","port":15532,"database":"ether","user":"ether","password":"ether-local","local_dummy_credentials":true,"status":"available","available":true,"extensions":[],"init_sql_applied":false}}},"error":null}
 ```
 
 With `[services.redis]` enabled, `up --json` appends `services.redis` with fixed
@@ -243,6 +243,7 @@ nested_containers = true
 rds_base_port = 15432
 elasticache_base_port = 16379
 opensearch_base_port = 14571
+opensearch_dashboards_base_port = 15601
 opensearch_dataplane = false
 opensearch_dashboards = false
 lambda_executor = "local"
@@ -773,6 +774,103 @@ Example `up --json` ECS payload and env bindings:
 ```json
 {"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"ecs":{"cluster":{"name":"demo-ecs","arn":"arn:aws:ecs:us-east-1:000000000000:cluster/demo-ecs","status":"available","available":true},"task_definitions":[{"family":"web","revision":1,"arn":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","status":"available","available":true}],"services":[{"family":"web","name":"web","arn":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","task_definition":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","desired_count":1,"running_count":1,"pending_count":0,"status":"available","available":true}],"tasks":[{"family":"web","arn":"arn:aws:ecs:us-east-1:000000000000:task/demo-ecs/web-0","task_definition":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","service_arn":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","last_status":"RUNNING","desired_status":"RUNNING","status":"available","available":true,"containers":[{"name":"web","image":"redis:7-alpine","arn":null,"runtime_id":null,"last_status":"RUNNING","health_status":"UNKNOWN","exit_code":null,"private_ip":null,"ports":[{"container_port":18080,"host_port":18080,"url":"http://127.0.0.1:18080"}],"available":true}]}]},"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","ECS_CLUSTER":"demo-ecs","ECS_CLUSTER_ARN":"arn:aws:ecs:us-east-1:000000000000:cluster/demo-ecs","ECS_TASK_DEFINITION_WEB":"arn:aws:ecs:us-east-1:000000000000:task-definition/web:1","ECS_SERVICE_WEB":"web","ECS_SERVICE_WEB_ARN":"arn:aws:ecs:us-east-1:000000000000:service/demo-ecs/web","ECS_TASK_WEB_ARN":"arn:aws:ecs:us-east-1:000000000000:task/demo-ecs/web-0","ECS_SERVICE_URL_WEB":"http://127.0.0.1:18080"}},"error":null}
 ```
+
+## OpenSearch, Lambda Docker Execution, and API Gateway v2
+
+`[services.opensearch]` is optional. When `enabled = true`, `ether up` requires
+`nested_containers = true`, auto-adds `opensearch` to the MiniStack `SERVICES`
+list, sets `OPENSEARCH_DATAPLANE=1`, `OPENSEARCH_DASHBOARDS=1` when
+`dashboards = true`, plus `OPENSEARCH_BASE_PORT` and
+`OPENSEARCH_DASHBOARDS_BASE_PORT`. The MiniStack OpenSearch REST-JSON control
+plane uses `CreateDomain`, `DescribeDomain`, and `DeleteDomain` under
+`/2021-01-01/opensearch/domain`, polling `DescribeDomain` until processing
+finishes, then waiting for the real dataplane `_cluster/health` endpoint
+(`green` or `yellow`). Records carry deterministic `domain_name`,
+`endpoint_url`, `dashboards_url`, `status`, and `available`; `up --json` exposes
+`OPENSEARCH_ENDPOINT` and optional `OPENSEARCH_DASHBOARDS_URL` in `env`, and
+emits `OPENSEARCH_PROVISIONED` before `SEED_COMPLETED`.
+`scripts/opensearch-smoke.py` checks `_cluster/health`, creates an index, writes
+a document with `refresh=true`, and verifies `_search`. `down` and `prune`
+delete the domain (`DeleteDomain`), sweep `ministack-opensearch` and
+`ministack-opensearch-dashboards` containers by name or domain labels, report
+`removed_opensearch_domains`, and emit `OPENSEARCH_CLEANED`.
+
+`[services.lambda]` is optional. Functions are sorted by `name` and support
+inline code, a `zip_path` resolved relative to the manifest root, or
+`image_uri`; ZIP functions use supported Python and Node.js runtimes, while
+image functions reject `runtime` and `handler`. Lambda env values are sent only
+to `CreateFunction` and never emitted in JSON, events, checkpoints, or error
+detail. `ether up` sets `LAMBDA_EXECUTOR=docker` and `LAMBDA_STRICT=1` when
+configured, calls `CreateFunction`, polls function configuration until Active,
+optionally invokes a warm smoke request, exposes deterministic function ARNs
+and `LAMBDA_<KEY>_NAME` / `LAMBDA_<KEY>_ARN` bindings, and emits
+`LAMBDA_PROVISIONED`. `DeleteFunction` cleans functions and `prune` reports
+`removed_lambda_functions`; container sweeps remove `ministack=lambda`
+containers for the sandbox instance.
+
+`[services.api_gateway]` is optional. HTTP API routes accept either a Lambda
+function name or an HTTP URI, deriving `AWS_PROXY` or `HTTP_PROXY` integrations
+with deterministic payload format defaults. `ether up` auto-adds `apigateway`,
+calls `CreateApi` with the deterministic 8-hex API id pinned through the
+MiniStack `ms-custom-id` tag, then `CreateIntegration`, `CreateRoute`,
+`CreateStage`, and a deployment probe of `/_aws/execute-api/<api-id>/<stage>`.
+`up --json` exposes `API_BASE_URL`, `API_ID`, and `API_STAGE`, plus
+deterministic route URLs, and emits `API_GATEWAY_PROVISIONED` after
+`LAMBDA_PROVISIONED` and before `SEED_COMPLETED`. `DeleteApi` cleans APIs on
+`down`/`prune`; `prune` reports `removed_api_gateway_apis` and
+`down`/`prune` emit `API_GATEWAY_CLEANED` in reverse cleanup order
+(API Gateway, Lambda, OpenSearch).
+
+Example service mesh manifest:
+
+```toml
+[sandbox]
+name = "ether"
+
+[cloud.ministack]
+port = 4566
+services = ["s3"]
+opensearch_base_port = 14771
+opensearch_dashboards_base_port = 15801
+
+[services.opensearch]
+enabled = true
+domain_name = "ether-demo-search"
+dashboards = true
+
+[services.lambda]
+strict = true
+
+[[services.lambda.functions]]
+name = "echo"
+runtime = "python3.12"
+handler = "index.handler"
+inline_code = "import os\ndef handler(event, context):\n    return {'statusCode': 200, 'body': os.environ.get('ETHER_SMOKE', 'missing')}\n"
+env = { ETHER_SMOKE = "docker-ok" }
+warm = true
+
+[services.api_gateway]
+name = "ether-demo-api"
+stage_name = "dev"
+
+[[services.api_gateway.routes]]
+route_key = "GET /hello"
+lambda = "echo"
+```
+
+Example `up --json` service mesh output:
+
+```json
+{"ok":true,"command":"up","sandbox_id":"ether","timestamp":null,"data":{"status":"RUNNING","worktree":null,"edition":"oss","manifest_source":"file","container_id":"ctr-123","container_name":"ether-sandbox-ether-ministack","network_name":"ether-net-ether","endpoint_url":"http://localhost:4566","port":4566,"seeded_buckets":[],"seeded_tables":[],"env":{"AWS_ENDPOINT_URL":"http://localhost:4566","AWS_DEFAULT_REGION":"us-east-1","AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"ether-local","AWS_SECRET_ACCESS_KEY":"ether-local","ETHER_SANDBOX_ID":"ether","OPENSEARCH_ENDPOINT":"http://127.0.0.1:14771","OPENSEARCH_DASHBOARDS_URL":"http://127.0.0.1:15801","API_BASE_URL":"http://localhost:4566/_aws/execute-api/0123abcd/dev","API_ID":"0123abcd","API_STAGE":"dev","LAMBDA_ECHO_NAME":"echo","LAMBDA_ECHO_ARN":"arn:aws:lambda:us-east-1:000000000000:function:echo"},"image":"ministackorg/ministack:latest","nested":{"enabled":true,"runtime_socket":"/var/run/docker.sock","full_image":false,"image":"ministackorg/ministack:latest","docker_network":"ether-net-ether","ministack_hostname":"ether","services":"s3,opensearch,lambda,apigateway","rds_base_port":15432,"elasticache_base_port":16379,"opensearch_base_port":14771,"opensearch_dashboards_base_port":15801,"opensearch_dataplane":true,"opensearch_dashboards":true,"lambda_executor":"docker","lambda_strict":true,"elasticache_cluster_mode_real":false,"ministack_rds_public_endpoint":false},"warnings":[],"services":{"opensearch":{"domain_name":"ether-demo-search","engine_version":"OpenSearch_2.15","instance_type":"t3.small.search","instance_count":1,"endpoint_url":"http://127.0.0.1:14771","dashboards_url":"http://127.0.0.1:15801","endpoint":"127.0.0.1:9200","dashboard_endpoint":"127.0.0.1:5601","arn":"arn:aws:es:us-east-1:000000000000:domain/ether-demo-search","status":"available","available":true},"api_gateway":{"api_id":"0123abcd","name":"ether-demo-api","stage_name":"dev","base_url":"http://localhost:4566/_aws/execute-api/0123abcd/dev","api_endpoint":"http://localhost:4566","routes":[{"route_key":"GET /hello","path":"/hello","url":"http://localhost:4566/_aws/execute-api/0123abcd/dev/hello","lambda":"echo","uri":null,"integration_id":"integ-1","route_id":"route-1","status":"available"}],"status":"available","available":true},"lambda":{"functions":[{"name":"echo","arn":"arn:aws:lambda:us-east-1:000000000000:function:echo","package_type":"Zip","runtime":"python3.12","handler":"index.handler","memory_mb":128,"timeout_seconds":3,"role_arn":"arn:aws:iam::000000000000:role/ether-lambda","status":"available","available":true}]}}},"error":null}
+```
+
+`down` and `prune` report service mesh cleanup through
+`removed_opensearch_domains`, `removed_api_gateway_apis`, and
+`removed_lambda_functions`, and lifecycle events include
+`OPENSEARCH_PROVISIONED`, `OPENSEARCH_CLEANED`, `LAMBDA_PROVISIONED`,
+`LAMBDA_CLEANED`, `API_GATEWAY_PROVISIONED`, and `API_GATEWAY_CLEANED`.
+`scripts/lambda-apigw-smoke.py` verifies direct Lambda invocation and the API
+Gateway Lambda proxy route against the deterministic base URL.
 
 ## Runtime State and Telemetry
 

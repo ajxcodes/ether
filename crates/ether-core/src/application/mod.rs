@@ -1,8 +1,11 @@
+mod api_gateway;
 mod doctor;
 mod down;
 mod ecs;
 mod init;
+mod lambda;
 mod lifecycle;
+mod opensearch;
 mod prune;
 mod resources;
 mod status;

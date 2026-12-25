@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
+use super::api_gateway::{cleanup_api_gateway, provision_api_gateway};
 use super::ecs::{cleanup_ecs, provision_ecs, sweep_ecs_containers};
+use super::lambda::{cleanup_lambda, provision_lambda, sweep_lambda_containers};
 use super::lifecycle;
+use super::opensearch::{cleanup_opensearch, provision_opensearch, sweep_opensearch_containers};
 use super::resources::{cleanup_resources, provision_resources};
 use crate::domain::{
     managed_labels, memcached_instance_identifier, ministack_container_name,
@@ -172,6 +175,47 @@ impl<'a> UpUseCase<'a> {
                     .to_string(),
             ));
         }
+        let opensearch_config = manifest
+            .services()
+            .opensearch()
+            .filter(|opensearch| opensearch.enabled())
+            .cloned();
+        if opensearch_config.is_some() && !nested.nested_containers() {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].nested_containers must be true when [services.opensearch] is enabled"
+                    .to_string(),
+            ));
+        }
+        let lambda_config = manifest
+            .services()
+            .lambda()
+            .filter(|lambda| lambda.enabled())
+            .cloned();
+        if lambda_config.is_some() && !nested.nested_containers() {
+            return Err(EtherError::InvalidManifest(
+                "[cloud.ministack].nested_containers must be true when [services.lambda] is enabled"
+                    .to_string(),
+            ));
+        }
+        let api_gateway_config = manifest
+            .services()
+            .api_gateway()
+            .filter(|api_gateway| api_gateway.enabled())
+            .cloned();
+        if let Some(api_gateway) = api_gateway_config.as_ref() {
+            if api_gateway
+                .routes()
+                .iter()
+                .any(|route| route.lambda().is_some())
+                && !nested.nested_containers()
+            {
+                return Err(EtherError::InvalidManifest(
+                    "[cloud.ministack].nested_containers must be true when [services.api_gateway] has Lambda proxy routes"
+                        .to_string(),
+                ));
+            }
+            api_gateway.validate_lambda_references(manifest.services().lambda())?;
+        }
         let container_name = ministack_container_name(&id);
         let network_name = sandbox_network_name(&id);
         let port = manifest.ministack().port();
@@ -231,6 +275,15 @@ impl<'a> UpUseCase<'a> {
         if ecs_config.is_some() {
             require_service("ecs");
         }
+        if opensearch_config.is_some() {
+            require_service("opensearch");
+        }
+        if lambda_config.is_some() {
+            require_service("lambda");
+        }
+        if api_gateway_config.is_some() {
+            require_service("apigateway");
+        }
         drop(require_service);
         let mut env = BTreeMap::new();
         if !enabled_services.is_empty() {
@@ -274,20 +327,24 @@ impl<'a> UpUseCase<'a> {
                         nested.opensearch_base_port().to_string(),
                     );
                     env.insert(
+                        "OPENSEARCH_DASHBOARDS_BASE_PORT".to_string(),
+                        nested.opensearch_dashboards_base_port().to_string(),
+                    );
+                    env.insert(
                         "OPENSEARCH_DATAPLANE".to_string(),
-                        flag_str(nested.opensearch_dataplane()),
+                        flag_str(manifest.effective_opensearch_dataplane()),
                     );
                     env.insert(
                         "OPENSEARCH_DASHBOARDS".to_string(),
-                        flag_str(nested.opensearch_dashboards()),
+                        flag_str(manifest.effective_opensearch_dashboards()),
                     );
                     env.insert(
                         "LAMBDA_EXECUTOR".to_string(),
-                        nested.lambda_executor().as_str().to_string(),
+                        manifest.effective_lambda_executor().as_str().to_string(),
                     );
                     env.insert(
                         "LAMBDA_STRICT".to_string(),
-                        flag_str(nested.lambda_strict()),
+                        flag_str(manifest.effective_lambda_strict()),
                     );
                     env.insert(
                         "ELASTICACHE_CLUSTER_MODE_REAL".to_string(),
@@ -299,6 +356,20 @@ impl<'a> UpUseCase<'a> {
                     );
                 }
                 Ok(NestedContainerSupport::Unsupported { warning }) => {
+                    if opensearch_config.is_some() || lambda_config.is_some() {
+                        let mut services = Vec::new();
+                        if opensearch_config.is_some() {
+                            services.push("[services.opensearch]");
+                        }
+                        if lambda_config.is_some() {
+                            services.push("[services.lambda]");
+                        }
+                        let error = EtherError::Runtime(format!(
+                            "{} require nested container support with DOCKER_NETWORK for OpenSearch dataplane and Lambda Docker execution; runtime reported: {warning}",
+                            services.join(", ")
+                        ));
+                        return Err(self.fail_event(&id, start_ms, error));
+                    }
                     if redis_request.is_some() || memcached_request.is_some() {
                         let mut services = Vec::new();
                         if let Some(redis) = &redis_request {
@@ -582,6 +653,110 @@ impl<'a> UpUseCase<'a> {
             }
         }
         if phase_error.is_none() {
+            if let Some(config) = opensearch_config.as_ref() {
+                match provision_opensearch(
+                    self.cloud,
+                    self.runtime,
+                    &endpoint,
+                    &id,
+                    config,
+                    manifest.sandbox().startup_timeout_ms(),
+                    nested.opensearch_base_port(),
+                    nested.opensearch_dashboards_base_port(),
+                    &mut record.opensearch,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Err(error) = self.repository.save(&record) {
+                            phase_error = Some(error);
+                        }
+                    }
+                    Err(error) => phase_error = Some(error),
+                }
+            }
+        }
+        if phase_error.is_none() && opensearch_config.is_some() && record.opensearch.is_some() {
+            let detail = record
+                .opensearch
+                .as_ref()
+                .map(|record| record.event_detail_json());
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::OpensearchProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                detail,
+            ) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() {
+            if let Some(config) = lambda_config.as_ref() {
+                match provision_lambda(
+                    self.cloud,
+                    &endpoint,
+                    config,
+                    manifest.sandbox().startup_timeout_ms(),
+                    &mut record.lambda,
+                ) {
+                    Ok(()) => {
+                        if let Err(error) = self.repository.save(&record) {
+                            phase_error = Some(error);
+                        }
+                    }
+                    Err(error) => phase_error = Some(error),
+                }
+            }
+        }
+        if phase_error.is_none() && lambda_config.is_some() {
+            let detail = record.lambda.event_detail_json();
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::LambdaProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                Some(detail),
+            ) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() {
+            if let Some(config) = api_gateway_config.as_ref() {
+                match provision_api_gateway(
+                    self.cloud,
+                    &endpoint,
+                    &id,
+                    config,
+                    &record.lambda,
+                    manifest.sandbox().startup_timeout_ms(),
+                    &mut record.api_gateway,
+                ) {
+                    Ok(()) => {
+                        if let Err(error) = self.repository.save(&record) {
+                            phase_error = Some(error);
+                        }
+                    }
+                    Err(error) => phase_error = Some(error),
+                }
+            }
+        }
+        if phase_error.is_none() && api_gateway_config.is_some() && record.api_gateway.is_some() {
+            let detail = record
+                .api_gateway
+                .as_ref()
+                .map(|record| record.event_detail_json());
+            if let Err(error) = self.emit_event(
+                &id,
+                LifecycleEventKind::ApiGatewayProvisioned,
+                self.clock.now_unix_millis(),
+                Some(elapsed_ms(self.clock, start_ms)),
+                detail,
+            ) {
+                phase_error = Some(error);
+            }
+        }
+        if phase_error.is_none() {
             if let Err(error) = self.emit_event(
                 &id,
                 LifecycleEventKind::SeedCompleted,
@@ -600,6 +775,17 @@ impl<'a> UpUseCase<'a> {
                 .iter()
                 .map(|secret| secret.value())
                 .collect();
+            let lambda_secrets: Vec<&str> = manifest
+                .services()
+                .lambda()
+                .map(|lambda| {
+                    lambda
+                        .functions()
+                        .iter()
+                        .flat_map(|function| function.env().values().map(String::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
             return Err(self
                 .fail_and_cleanup(
                     &id,
@@ -613,6 +799,7 @@ impl<'a> UpUseCase<'a> {
                     memcached_request.as_ref(),
                     &endpoint,
                     &resource_secrets,
+                    &lambda_secrets,
                 )
                 .await);
         }
@@ -710,6 +897,7 @@ impl<'a> UpUseCase<'a> {
         memcached_request: Option<&CacheProvisionRequest>,
         endpoint: &str,
         resource_secrets: &[&str],
+        lambda_secrets: &[&str],
     ) -> EtherError {
         let mut secrets: Vec<&str> = Vec::new();
         if let Some(request) = database_request {
@@ -721,7 +909,31 @@ impl<'a> UpUseCase<'a> {
             }
         }
         secrets.extend_from_slice(resource_secrets);
+        secrets.extend_from_slice(lambda_secrets);
         let failure = self.fail_event_redacted(id, start_ms, error, &secrets);
+        let mut opensearch_domains: Vec<String> = Vec::new();
+        if record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
+        {
+            if let Some(api_gateway) = record.api_gateway.as_mut() {
+                let _ = cleanup_api_gateway(self.cloud, endpoint, api_gateway, true);
+            }
+            if !record.lambda.is_empty() {
+                let _ = cleanup_lambda(self.cloud, endpoint, &mut record.lambda, true);
+            }
+            if let Some(opensearch) = record.opensearch.as_mut() {
+                opensearch_domains.push(opensearch.domain_name.clone());
+                let _ = cleanup_opensearch(self.cloud, endpoint, opensearch, true);
+            }
+            let _ = sweep_opensearch_containers(self.runtime, id, &opensearch_domains).await;
+            let _ = sweep_lambda_containers(self.runtime, id).await;
+            if let Some(api_gateway) = record.api_gateway.as_mut() {
+                api_gateway.mark_failed();
+            }
+            record.lambda.mark_failed();
+            if let Some(opensearch) = record.opensearch.as_mut() {
+                opensearch.mark_failed();
+            }
+        }
         if !record.ecs.is_empty() {
             let _ = cleanup_ecs(self.cloud, endpoint, &mut record.ecs, true);
             let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
@@ -773,6 +985,11 @@ impl<'a> UpUseCase<'a> {
             let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
         }
         let _ = self.runtime.remove_network(network_name).await;
+        if record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
+        {
+            let _ = sweep_opensearch_containers(self.runtime, id, &opensearch_domains).await;
+            let _ = sweep_lambda_containers(self.runtime, id).await;
+        }
         if !record.ecs.is_empty() {
             let _ = sweep_ecs_containers(self.runtime, id, &record.ecs).await;
             let _ = cleanup_ecs(self.cloud, endpoint, &mut record.ecs, true);
@@ -1096,6 +1313,7 @@ mod tests {
             ("RDS_BASE_PORT", "15432"),
             ("ELASTICACHE_BASE_PORT", "16379"),
             ("OPENSEARCH_BASE_PORT", "14571"),
+            ("OPENSEARCH_DASHBOARDS_BASE_PORT", "15601"),
             ("OPENSEARCH_DATAPLANE", "0"),
             ("OPENSEARCH_DASHBOARDS", "0"),
             ("LAMBDA_EXECUTOR", "local"),
@@ -2995,5 +3213,336 @@ mod tests {
             event.kind,
             LifecycleEventKind::EcsProvisioned | LifecycleEventKind::EcsCleaned
         )));
+    }
+
+    use crate::domain::{
+        ApiGatewayConfig, ApiGatewayRouteConfig, LambdaConfig, LambdaFunctionConfig,
+        OpensearchConfig,
+    };
+
+    fn service_mesh_manifest(
+        opensearch: Option<OpensearchConfig>,
+        lambda: Option<LambdaConfig>,
+        api_gateway: Option<ApiGatewayConfig>,
+        nested_containers: bool,
+    ) -> EtherManifest {
+        let nested = if nested_containers {
+            NestedContainerConfig::default()
+        } else {
+            NestedContainerConfig::new(
+                false, 15432, 16379, 14571, false, false, "local", false, false, false,
+            )
+            .expect("non nested config")
+        };
+        let services = ServicesConfig::new(None, None)
+            .with_opensearch(opensearch)
+            .with_lambda(lambda)
+            .with_api_gateway(api_gateway);
+        EtherManifest::new(
+            SandboxConfig::new("sbx-1", false, 5000).expect("sandbox"),
+            CloudConfig::new(ministack_config(false, &["s3"], nested)),
+            services,
+            None,
+        )
+    }
+
+    fn sample_opensearch_config(dashboards: bool) -> OpensearchConfig {
+        OpensearchConfig::from_parts(true, None, None, None, None, dashboards)
+            .expect("opensearch config")
+    }
+
+    fn sample_lambda_config(env_value: &str) -> LambdaConfig {
+        let mut env = BTreeMap::new();
+        env.insert("ETHER_SMOKE".to_string(), env_value.to_string());
+        let function = LambdaFunctionConfig::from_parts(
+            "echo",
+            Some("python3.12".to_string()),
+            Some("index.handler".to_string()),
+            Some("def handler(event, context):\n    return 'ok'\n".to_string()),
+            None,
+            None,
+            None,
+            None,
+            env,
+            None,
+            true,
+        )
+        .expect("lambda function");
+        LambdaConfig::new(true, false, vec![function]).expect("lambda config")
+    }
+
+    fn sample_api_gateway_config() -> ApiGatewayConfig {
+        let route = ApiGatewayRouteConfig::from_parts(
+            "GET /hello",
+            Some("echo".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("route");
+        ApiGatewayConfig::from_parts(
+            true,
+            Some("ether-sbx-1-api".to_string()),
+            Some("dev".to_string()),
+            vec![route],
+        )
+        .expect("api gateway config")
+    }
+
+    #[test]
+    fn up_provisions_opensearch_polls_health_and_sets_effective_nested_env() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest =
+            service_mesh_manifest(Some(sample_opensearch_config(true)), None, None, true);
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+        let opensearch = record.opensearch.as_ref().expect("opensearch record");
+        assert_eq!(opensearch.domain_name, "ether-sbx-1-search");
+        assert_eq!(opensearch.endpoint_url, "http://127.0.0.1:14571");
+        assert_eq!(
+            opensearch.dashboards_url.as_deref(),
+            Some("http://127.0.0.1:15601")
+        );
+        assert!(opensearch.is_available());
+        let spec = runtime.captured_spec().expect("spec");
+        for (key, expected) in [
+            ("OPENSEARCH_DATAPLANE", "1"),
+            ("OPENSEARCH_DASHBOARDS", "1"),
+            ("OPENSEARCH_BASE_PORT", "14571"),
+            ("OPENSEARCH_DASHBOARDS_BASE_PORT", "15601"),
+            ("SERVICES", "s3,opensearch"),
+        ] {
+            assert_eq!(
+                spec.env.get(key).map(String::as_str),
+                Some(expected),
+                "env {key}"
+            );
+        }
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let ensure = position("cloud.ensure_opensearch_domain:ether-sbx-1-search");
+        let available = position("cloud.wait_until_opensearch_available:ether-sbx-1-search");
+        let health = position("cloud.wait_until_opensearch_health:http://127.0.0.1:14571");
+        let provisioned = position("events.emit:OPENSEARCH_PROVISIONED");
+        let seeded = position("events.emit:SEED_COMPLETED");
+        assert!(ensure < available, "{logged:?}");
+        assert!(available < health, "{logged:?}");
+        assert!(health < provisioned, "{logged:?}");
+        assert!(provisioned < seeded, "{logged:?}");
+        let requests = cloud.captured_opensearch_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].domain_name, "ether-sbx-1-search");
+        assert!(requests[0].dashboards);
+        assert_eq!(requests[0].engine_version, "OpenSearch_2.15");
+
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest =
+            service_mesh_manifest(Some(sample_opensearch_config(false)), None, None, false);
+        let error = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect_err("nested required");
+        assert!(matches!(error, EtherError::InvalidManifest(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("[cloud.ministack].nested_containers"));
+        assert!(message.contains("[services.opensearch]"));
+        assert!(calls.snapshot().is_empty());
+    }
+
+    #[test]
+    fn up_provisions_lambda_before_api_gateway_and_emits_dependency_ordered_events() {
+        let calls = CallLog::new();
+        let runtime = RecordingRuntime::new(calls.clone());
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let manifest = service_mesh_manifest(
+            None,
+            Some(sample_lambda_config("lambda-secret")),
+            Some(sample_api_gateway_config()),
+            true,
+        );
+        let record = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect("up succeeds");
+        let api_id = crate::domain::api_gateway_id(&SandboxId::new("sbx-1").expect("id"));
+        let base_url = format!("http://localhost:4566/_aws/execute-api/{api_id}/dev");
+        let function = &record.lambda.functions[0];
+        assert_eq!(function.name, "echo");
+        assert_eq!(function.status, "available");
+        assert_eq!(
+            function.arn,
+            "arn:aws:lambda:us-east-1:000000000000:function:echo"
+        );
+        let api_gateway = record.api_gateway.as_ref().expect("api gateway");
+        assert_eq!(api_gateway.api_id, api_id);
+        assert_eq!(api_gateway.stage_name, "dev");
+        assert_eq!(api_gateway.base_url, base_url);
+        assert_eq!(api_gateway.status, "available");
+        assert_eq!(api_gateway.routes.len(), 1);
+        assert_eq!(api_gateway.routes[0].route_key, "GET /hello");
+        assert_eq!(api_gateway.routes[0].url, format!("{base_url}/hello"));
+
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let ensure_lambda = position("cloud.ensure_lambda_function:echo");
+        let wait_lambda = position("cloud.wait_until_lambda_active:echo");
+        let invoke_lambda = position("cloud.invoke_lambda_function:echo");
+        let ensure_api = position(&format!("cloud.ensure_api_gateway_api:{api_id}"));
+        let lambda_event = position("events.emit:LAMBDA_PROVISIONED");
+        let api_event = position("events.emit:API_GATEWAY_PROVISIONED");
+        let seeded = position("events.emit:SEED_COMPLETED");
+        assert!(ensure_lambda < wait_lambda, "{logged:?}");
+        assert!(wait_lambda < invoke_lambda, "{logged:?}");
+        assert!(invoke_lambda < ensure_api, "{logged:?}");
+        assert!(lambda_event < api_event, "{logged:?}");
+        assert!(api_event < seeded, "{logged:?}");
+        assert_eq!(
+            cloud.captured_lambda_invocations(),
+            vec![("echo".to_string(), "{}".to_string())]
+        );
+        let integration_requests = cloud.captured_api_gateway_integration_requests();
+        assert_eq!(integration_requests.len(), 1);
+        assert_eq!(
+            integration_requests[0].integration_uri,
+            "arn:aws:lambda:us-east-1:000000000000:function:echo"
+        );
+        assert_eq!(integration_requests[0].integration_type, "AWS_PROXY");
+        let route_requests = cloud.captured_api_gateway_route_requests();
+        assert_eq!(route_requests.len(), 1);
+        assert_eq!(route_requests[0].target, "integrations/integ-1");
+        let spec = runtime.captured_spec().expect("spec");
+        assert_eq!(
+            spec.env.get("LAMBDA_EXECUTOR").map(String::as_str),
+            Some("docker")
+        );
+        assert_eq!(
+            spec.env.get("SERVICES").map(String::as_str),
+            Some("s3,lambda,apigateway")
+        );
+        assert!(!format!("{:?}", record).contains("lambda-secret"));
+    }
+
+    #[test]
+    fn up_cleans_new_services_in_reverse_order_and_redacts_lambda_env_on_failure() {
+        let calls = CallLog::new();
+        let labels = BTreeMap::from([
+            ("ministack".to_string(), "lambda".to_string()),
+            ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+        ]);
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "os-container",
+                "ministack-opensearch-ether-sbx-1-search",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "lambda-container",
+                "ministack-lambda-echo",
+                true,
+                "running",
+                None,
+            )
+            .with_labels(labels),
+            ContainerStatus::new("other", "unrelated", true, "running", None),
+        ]);
+        let mut repository = RecordingRepository::new(calls.clone());
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone())
+            .with_api_gateway_wait_error("api wait failed super-secret-lambda-value");
+        let manifest = service_mesh_manifest(
+            Some(sample_opensearch_config(true)),
+            Some(sample_lambda_config("super-secret-lambda-value")),
+            Some(sample_api_gateway_config()),
+            true,
+        );
+        let error = block_on(
+            UpUseCase::new(&runtime, &mut repository, &mut events, &clock, &cloud)
+                .execute(&manifest),
+        )
+        .expect_err("api gateway wait fails");
+        let message = error.to_string();
+        assert!(!message.contains("super-secret-lambda-value"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+        let api_id = crate::domain::api_gateway_id(&SandboxId::new("sbx-1").expect("id"));
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let delete_api = position(&format!("cloud.delete_api_gateway_api:{api_id}"));
+        let delete_lambda = position("cloud.delete_lambda_function:echo");
+        let delete_opensearch = position("cloud.delete_opensearch_domain:ether-sbx-1-search");
+        assert!(delete_api < delete_lambda, "{logged:?}");
+        assert!(delete_lambda < delete_opensearch, "{logged:?}");
+        assert!(logged.iter().any(|call| {
+            call == "runtime.stop_and_remove_container:ministack-opensearch-ether-sbx-1-search"
+        }));
+        assert!(logged
+            .iter()
+            .any(|call| call == "runtime.stop_and_remove_container:ministack-lambda-echo"));
+        assert!(!logged
+            .iter()
+            .any(|call| call == "runtime.stop_and_remove_container:unrelated"));
+        let recorded_events = events.events();
+        assert!(!format!("{:?}", recorded_events).contains("super-secret-lambda-value"));
+        assert_eq!(
+            recorded_events
+                .iter()
+                .filter(|event| event.kind == LifecycleEventKind::SandboxError)
+                .count(),
+            1
+        );
+        let saved = repository
+            .load(&SandboxId::new("sbx-1").expect("id"))
+            .expect("load")
+            .expect("saved");
+        assert_eq!(saved.state, SandboxState::Failed);
+        assert_eq!(
+            saved.opensearch.as_ref().map(|item| item.status.as_str()),
+            Some("failed")
+        );
+        assert_eq!(
+            saved.api_gateway.as_ref().map(|item| item.status.as_str()),
+            Some("failed")
+        );
+        assert!(saved
+            .lambda
+            .functions
+            .iter()
+            .all(|function| function.status == "failed"));
+        assert!(!format!("{:?}", saved).contains("super-secret-lambda-value"));
     }
 }

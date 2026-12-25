@@ -24,6 +24,7 @@ nested_containers = true
 rds_base_port = 15432
 elasticache_base_port = 16379
 opensearch_base_port = 14571
+opensearch_dashboards_base_port = 15601
 opensearch_dataplane = false
 opensearch_dashboards = false
 lambda_executor = \"local\"
