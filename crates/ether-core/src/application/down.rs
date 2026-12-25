@@ -1,9 +1,13 @@
+use super::api_gateway::cleanup_api_gateway;
 use super::ecs::{cleanup_ecs, sweep_ecs_containers};
+use super::lambda::{cleanup_lambda, sweep_lambda_containers};
 use super::lifecycle;
+use super::opensearch::{cleanup_opensearch, sweep_opensearch_containers};
 use super::resources::{cleanup_resources, resources_cleanup_complete};
 use crate::domain::{
-    ministack_container_name, ministack_endpoint_url, sandbox_network_name, EtherError,
-    LifecycleEventKind, SandboxId, SandboxRecord, SandboxState, MINISTACK_CONTAINER_PORT,
+    ministack_container_name, ministack_endpoint_url, sandbox_network_name, ApiGatewayRecord,
+    EtherError, LambdaFunctionRecord, LambdaRecord, LifecycleEventKind, OpensearchDomainRecord,
+    SandboxId, SandboxRecord, SandboxState, MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository};
 
@@ -15,6 +19,9 @@ pub struct DownUseCase<'a> {
     cloud: Option<&'a dyn CloudProvisioner>,
     db_instance_identifier: Option<String>,
     cache_instance_identifiers: Vec<String>,
+    opensearch_domain: Option<String>,
+    api_gateway_api: Option<String>,
+    lambda_functions: Vec<String>,
 }
 
 impl<'a> DownUseCase<'a> {
@@ -32,6 +39,9 @@ impl<'a> DownUseCase<'a> {
             cloud: None,
             db_instance_identifier: None,
             cache_instance_identifiers: Vec::new(),
+            opensearch_domain: None,
+            api_gateway_api: None,
+            lambda_functions: Vec::new(),
         }
     }
 
@@ -47,6 +57,21 @@ impl<'a> DownUseCase<'a> {
 
     pub fn with_cache_instances(mut self, identifiers: Vec<String>) -> Self {
         self.cache_instance_identifiers = identifiers;
+        self
+    }
+
+    pub fn with_opensearch_domain(mut self, domain_name: Option<String>) -> Self {
+        self.opensearch_domain = domain_name;
+        self
+    }
+
+    pub fn with_api_gateway_api(mut self, api_id: Option<String>) -> Self {
+        self.api_gateway_api = api_id;
+        self
+    }
+
+    pub fn with_lambda_functions(mut self, function_names: Vec<String>) -> Self {
+        self.lambda_functions = function_names;
         self
     }
 
@@ -87,6 +112,98 @@ impl<'a> DownUseCase<'a> {
         for identifier in &self.cache_instance_identifiers {
             if !cache_identifiers.contains(identifier) {
                 cache_identifiers.push(identifier.clone());
+            }
+        }
+        let explicit_opensearch = self.opensearch_domain.clone();
+        let explicit_api_gateway = self.api_gateway_api.clone();
+        let explicit_lambda = self.lambda_functions.clone();
+        if let Some(record) = existing.as_mut() {
+            if record.opensearch.is_none() {
+                if let Some(domain_name) = explicit_opensearch.as_ref() {
+                    record.opensearch = Some(fallback_opensearch_record(domain_name));
+                }
+            }
+            if record.api_gateway.is_none() {
+                if let Some(api_id) = explicit_api_gateway.as_ref() {
+                    record.api_gateway = Some(fallback_api_gateway_record(api_id));
+                }
+            }
+            if record.lambda.is_empty() && !explicit_lambda.is_empty() {
+                record.lambda = fallback_lambda_record(&explicit_lambda);
+            }
+        } else if explicit_opensearch.is_some()
+            || explicit_api_gateway.is_some()
+            || !explicit_lambda.is_empty()
+        {
+            let mut record = SandboxRecord::new(id.clone(), SandboxState::Stopped);
+            if let Some(domain_name) = explicit_opensearch.as_ref() {
+                record.opensearch = Some(fallback_opensearch_record(domain_name));
+            }
+            if let Some(api_id) = explicit_api_gateway.as_ref() {
+                record.api_gateway = Some(fallback_api_gateway_record(api_id));
+            }
+            if !explicit_lambda.is_empty() {
+                record.lambda = fallback_lambda_record(&explicit_lambda);
+            }
+            existing = Some(record);
+        }
+        let has_new_services = existing.as_ref().is_some_and(|record| {
+            record.opensearch.is_some() || record.api_gateway.is_some() || !record.lambda.is_empty()
+        });
+        let mut api_gateway_cleaned = false;
+        let mut lambda_cleaned = false;
+        let mut opensearch_cleaned = false;
+        if has_new_services {
+            if let (Some(cloud), Some(record)) = (self.cloud, existing.as_mut()) {
+                if let Some(api_gateway) = record.api_gateway.as_mut() {
+                    if api_gateway.status != "deleted" {
+                        if let Err(error) =
+                            cleanup_api_gateway(cloud, &endpoint, api_gateway, false)
+                        {
+                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                            return Err(error);
+                        }
+                        api_gateway_cleaned = true;
+                    }
+                }
+                if !record.lambda.is_empty() && record.lambda.cleanup_pending() {
+                    if let Err(error) = cleanup_lambda(cloud, &endpoint, &mut record.lambda, false)
+                    {
+                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                        return Err(error);
+                    }
+                    lambda_cleaned = true;
+                }
+                if let Some(opensearch) = record.opensearch.as_mut() {
+                    if opensearch.status != "deleted" {
+                        if let Err(error) = cleanup_opensearch(cloud, &endpoint, opensearch, false)
+                        {
+                            lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                            return Err(error);
+                        }
+                        opensearch_cleaned = true;
+                    }
+                }
+            }
+            if let Some(runtime) = self.runtime {
+                let domain_names: Vec<String> = existing
+                    .as_ref()
+                    .and_then(|record| record.opensearch.as_ref())
+                    .map(|record| vec![record.domain_name.clone()])
+                    .unwrap_or_default();
+                if let Err(error) = sweep_opensearch_containers(runtime, id, &domain_names).await {
+                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                    return Err(error);
+                }
+                if existing
+                    .as_ref()
+                    .is_some_and(|record| !record.lambda.is_empty())
+                {
+                    if let Err(error) = sweep_lambda_containers(runtime, id).await {
+                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                        return Err(error);
+                    }
+                }
             }
         }
 
@@ -208,6 +325,26 @@ impl<'a> DownUseCase<'a> {
                 lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
                 return Err(error);
             }
+            if has_new_services {
+                let domain_names: Vec<String> = existing
+                    .as_ref()
+                    .and_then(|record| record.opensearch.as_ref())
+                    .map(|record| vec![record.domain_name.clone()])
+                    .unwrap_or_default();
+                if let Err(error) = sweep_opensearch_containers(runtime, id, &domain_names).await {
+                    lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                    return Err(error);
+                }
+                if existing
+                    .as_ref()
+                    .is_some_and(|record| !record.lambda.is_empty())
+                {
+                    if let Err(error) = sweep_lambda_containers(runtime, id).await {
+                        lifecycle::emit_error(self.events, self.clock, id, start_ms, &error)?;
+                        return Err(error);
+                    }
+                }
+            }
         }
 
         let now_secs = self.clock.now_unix_secs();
@@ -223,6 +360,13 @@ impl<'a> DownUseCase<'a> {
         if let Some(memcached) = record.memcached.as_mut() {
             memcached.mark_deleted();
         }
+        if let Some(opensearch) = record.opensearch.as_mut() {
+            opensearch.mark_deleted();
+        }
+        if let Some(api_gateway) = record.api_gateway.as_mut() {
+            api_gateway.mark_deleted();
+        }
+        record.lambda.mark_deleted();
         record.resources.mark_deleted();
         record.ecs.mark_deleted();
         if record.container_name.is_none() {
@@ -234,6 +378,40 @@ impl<'a> DownUseCase<'a> {
         self.repository.save(&record)?;
 
         let now_ms = self.clock.now_unix_millis();
+        if api_gateway_cleaned {
+            if let Some(api_gateway) = record.api_gateway.as_ref() {
+                lifecycle::emit(
+                    self.events,
+                    &record.id,
+                    LifecycleEventKind::ApiGatewayCleaned,
+                    now_ms,
+                    Some(now_ms.saturating_sub(start_ms)),
+                    Some(api_gateway.event_detail_json()),
+                )?;
+            }
+        }
+        if lambda_cleaned {
+            lifecycle::emit(
+                self.events,
+                &record.id,
+                LifecycleEventKind::LambdaCleaned,
+                now_ms,
+                Some(now_ms.saturating_sub(start_ms)),
+                Some(record.lambda.event_detail_json()),
+            )?;
+        }
+        if opensearch_cleaned {
+            if let Some(opensearch) = record.opensearch.as_ref() {
+                lifecycle::emit(
+                    self.events,
+                    &record.id,
+                    LifecycleEventKind::OpensearchCleaned,
+                    now_ms,
+                    Some(now_ms.saturating_sub(start_ms)),
+                    Some(opensearch.event_detail_json()),
+                )?;
+            }
+        }
         if ecs_cleaned {
             lifecycle::emit(
                 self.events,
@@ -265,6 +443,53 @@ impl<'a> DownUseCase<'a> {
 
         Ok(record)
     }
+}
+
+fn fallback_opensearch_record(domain_name: &str) -> OpensearchDomainRecord {
+    OpensearchDomainRecord {
+        domain_name: domain_name.to_string(),
+        engine_version: String::new(),
+        instance_type: String::new(),
+        instance_count: 0,
+        endpoint_url: String::new(),
+        dashboards_url: None,
+        endpoint: None,
+        dashboard_endpoint: None,
+        arn: None,
+        status: "available".to_string(),
+        nested_container_name: None,
+    }
+}
+
+fn fallback_api_gateway_record(api_id: &str) -> ApiGatewayRecord {
+    ApiGatewayRecord {
+        api_id: api_id.to_string(),
+        name: api_id.to_string(),
+        stage_name: String::new(),
+        base_url: String::new(),
+        api_endpoint: None,
+        routes: Vec::new(),
+        status: "available".to_string(),
+    }
+}
+
+fn fallback_lambda_record(names: &[String]) -> LambdaRecord {
+    let mut functions: Vec<LambdaFunctionRecord> = names
+        .iter()
+        .map(|name| LambdaFunctionRecord {
+            name: name.clone(),
+            arn: String::new(),
+            package_type: String::new(),
+            runtime: None,
+            handler: None,
+            memory_mb: 0,
+            timeout_seconds: 0,
+            role_arn: String::new(),
+            status: "available".to_string(),
+        })
+        .collect();
+    functions.sort_by(|left, right| left.name.cmp(&right.name));
+    LambdaRecord { functions }
 }
 
 #[cfg(test)]
@@ -1399,5 +1624,172 @@ mod tests {
             sweep_repository.load(&id).expect("load").expect("record"),
             sweep_original
         );
+    }
+
+    #[test]
+    fn down_cleans_api_gateway_lambda_opensearch_in_reverse_order_and_marks_deleted() {
+        use std::collections::BTreeMap;
+
+        use crate::application::test_support::RecordingCloudProvisioner;
+        use crate::domain::{
+            ApiGatewayRecord, ContainerStatus, LambdaFunctionRecord, LambdaRecord,
+            OpensearchDomainRecord,
+        };
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let labels = BTreeMap::from([
+            ("ministack".to_string(), "lambda".to_string()),
+            ("ministack.instance".to_string(), "sbx-1:4566".to_string()),
+        ]);
+        let runtime = RecordingRuntime::new(calls.clone()).with_list_containers(vec![
+            ContainerStatus::new(
+                "os-container",
+                "ministack-opensearch-ether-sbx-1-search",
+                true,
+                "running",
+                None,
+            ),
+            ContainerStatus::new(
+                "lambda-container",
+                "ministack-lambda-echo",
+                true,
+                "running",
+                None,
+            )
+            .with_labels(labels),
+        ]);
+        let mut record = SandboxRecord::new(id.clone(), SandboxState::Running);
+        record.opensearch = Some(OpensearchDomainRecord {
+            domain_name: "ether-sbx-1-search".to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint_url: "http://127.0.0.1:14571".to_string(),
+            dashboards_url: None,
+            endpoint: Some("127.0.0.1:9200".to_string()),
+            dashboard_endpoint: None,
+            arn: Some("arn:aws:es:us-east-1:000000000000:domain/ether-sbx-1-search".to_string()),
+            status: "available".to_string(),
+            nested_container_name: None,
+        });
+        record.api_gateway = Some(ApiGatewayRecord {
+            api_id: "0a1b2c3d".to_string(),
+            name: "ether-sbx-1-api".to_string(),
+            stage_name: "dev".to_string(),
+            base_url: "http://localhost:4566/_aws/execute-api/0a1b2c3d/dev".to_string(),
+            api_endpoint: Some("http://localhost:4566".to_string()),
+            routes: Vec::new(),
+            status: "available".to_string(),
+        });
+        record.lambda = LambdaRecord {
+            functions: vec![LambdaFunctionRecord {
+                name: "echo".to_string(),
+                arn: "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string(),
+                package_type: "Zip".to_string(),
+                runtime: Some("python3.12".to_string()),
+                handler: Some("index.handler".to_string()),
+                memory_mb: 128,
+                timeout_seconds: 3,
+                role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                status: "available".to_string(),
+            }],
+        };
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let mut events = RecordingEventSink::new(calls.clone());
+        let clock = FixedClock::new(1_700_000_000_123);
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+
+        let result = block_on(
+            DownUseCase::new(Some(&runtime), &mut repository, &mut events, &clock)
+                .with_cloud(&cloud)
+                .execute(&id),
+        )
+        .expect("down succeeds");
+        assert_eq!(
+            result.opensearch.as_ref().map(|item| item.status.as_str()),
+            Some("deleted")
+        );
+        assert_eq!(
+            result.api_gateway.as_ref().map(|item| item.status.as_str()),
+            Some("deleted")
+        );
+        assert_eq!(result.lambda.functions[0].status, "deleted");
+
+        let logged = calls.snapshot();
+        let position = |needle: &str| {
+            logged
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("missing call {needle} in {logged:?}"))
+        };
+        let delete_api = position("cloud.delete_api_gateway_api:0a1b2c3d");
+        let delete_lambda = position("cloud.delete_lambda_function:echo");
+        let delete_opensearch = position("cloud.delete_opensearch_domain:ether-sbx-1-search");
+        let stop_os =
+            position("runtime.stop_and_remove_container:ministack-opensearch-ether-sbx-1-search");
+        let stop_lambda = position("runtime.stop_and_remove_container:ministack-lambda-echo");
+        let stop_ministack =
+            position("runtime.stop_and_remove_container:ether-sandbox-sbx-1-ministack");
+        let remove_network = position("runtime.remove_network:ether-net-sbx-1");
+        assert!(delete_api < delete_lambda, "{logged:?}");
+        assert!(delete_lambda < delete_opensearch, "{logged:?}");
+        assert!(delete_opensearch < stop_os, "{logged:?}");
+        assert!(stop_os < stop_lambda, "{logged:?}");
+        assert!(stop_lambda < stop_ministack, "{logged:?}");
+        assert!(stop_ministack < remove_network, "{logged:?}");
+
+        let recorded_events = events.events();
+        let kinds: Vec<LifecycleEventKind> =
+            recorded_events.iter().map(|event| event.kind).collect();
+        let index = |kind: LifecycleEventKind| {
+            kinds
+                .iter()
+                .position(|candidate| *candidate == kind)
+                .unwrap_or_else(|| panic!("missing event {kind:?} in {kinds:?}"))
+        };
+        let api_cleaned = index(LifecycleEventKind::ApiGatewayCleaned);
+        let lambda_cleaned = index(LifecycleEventKind::LambdaCleaned);
+        let opensearch_cleaned = index(LifecycleEventKind::OpensearchCleaned);
+        let stopped = index(LifecycleEventKind::SandboxStopped);
+        assert!(api_cleaned < lambda_cleaned, "{kinds:?}");
+        assert!(lambda_cleaned < opensearch_cleaned, "{kinds:?}");
+        assert!(opensearch_cleaned < stopped, "{kinds:?}");
+
+        let plain_calls = CallLog::new();
+        let plain_id = SandboxId::new("plain").expect("id");
+        let plain_record = SandboxRecord::new(plain_id.clone(), SandboxState::Running);
+        let mut plain_repository =
+            RecordingRepository::new(plain_calls.clone()).with_records(vec![plain_record]);
+        let mut plain_events = RecordingEventSink::new(plain_calls.clone());
+        let plain_runtime = RecordingRuntime::new(plain_calls.clone());
+        let plain_cloud = RecordingCloudProvisioner::new(plain_calls.clone());
+        block_on(
+            DownUseCase::new(
+                Some(&plain_runtime),
+                &mut plain_repository,
+                &mut plain_events,
+                &clock,
+            )
+            .with_cloud(&plain_cloud)
+            .execute(&plain_id),
+        )
+        .expect("plain down");
+        let plain_logged = plain_calls.snapshot();
+        for prefix in [
+            "cloud.delete_api_gateway_api",
+            "cloud.delete_lambda_function",
+            "cloud.delete_opensearch_domain",
+        ] {
+            assert!(
+                !plain_logged.iter().any(|call| call.starts_with(prefix)),
+                "{plain_logged:?}"
+            );
+        }
+        assert!(!plain_events.events().iter().any(|event| matches!(
+            event.kind,
+            LifecycleEventKind::ApiGatewayCleaned
+                | LifecycleEventKind::LambdaCleaned
+                | LifecycleEventKind::OpensearchCleaned
+        )));
     }
 }

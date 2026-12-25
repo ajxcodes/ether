@@ -9,12 +9,12 @@ use std::process::ExitCode;
 use clap::Parser;
 use cli::{Cli, Command};
 use ether_core::{
-    build_edition, detect_container_runtime, memcached_instance_identifier, ministack_endpoint_url,
-    rds_instance_identifier, redis_instance_identifier, DownUseCase, EtherCliError, EtherError,
-    FileManifestLoader, FileSandboxStateRepository, HttpMinistackClient, InitUseCase,
-    JsonlSandboxEventSink, PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus,
-    SandboxEnvBindings, SandboxId, StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase,
-    DEFAULT_MINISTACK_PORT,
+    api_gateway_id, build_edition, detect_container_runtime, memcached_instance_identifier,
+    ministack_endpoint_url, opensearch_domain_name, rds_instance_identifier,
+    redis_instance_identifier, DownUseCase, EtherCliError, EtherError, FileManifestLoader,
+    FileSandboxStateRepository, HttpMinistackClient, InitUseCase, JsonlSandboxEventSink,
+    PruneScope, PruneUseCase, RuntimeHealthReport, RuntimeStatus, SandboxEnvBindings, SandboxId,
+    StatusUseCase, SystemClock, SystemWorkspaceFiles, UpUseCase, DEFAULT_MINISTACK_PORT,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -223,6 +223,35 @@ async fn main() -> ExitCode {
                     }
                 }
             }
+            let opensearch_domain = match manifest.services().opensearch() {
+                Some(opensearch) if opensearch.enabled() => {
+                    match opensearch_domain_name(&id, opensearch.domain_name()) {
+                        Ok(domain_name) => Some(domain_name),
+                        Err(error) => {
+                            let error = EtherCliError::from_domain(&error);
+                            return emit_error(&cli, command, None, &error);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let api_gateway_api = manifest
+                .services()
+                .api_gateway()
+                .filter(|api_gateway| api_gateway.enabled())
+                .map(|_| api_gateway_id(&id));
+            let lambda_functions = manifest
+                .services()
+                .lambda()
+                .filter(|lambda| lambda.enabled())
+                .map(|lambda| {
+                    lambda
+                        .functions()
+                        .iter()
+                        .map(|function| function.name().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut repository = FileSandboxStateRepository::new(&cwd);
             let mut events = JsonlSandboxEventSink::new(&cwd);
             let clock = SystemClock::new();
@@ -231,6 +260,9 @@ async fn main() -> ExitCode {
                 .with_cloud(&cloud)
                 .with_db_instance(database_identifier)
                 .with_cache_instances(cache_identifiers)
+                .with_opensearch_domain(opensearch_domain)
+                .with_api_gateway_api(api_gateway_api)
+                .with_lambda_functions(lambda_functions)
                 .execute(&id)
                 .await;
             match result {
@@ -336,6 +368,9 @@ async fn main() -> ExitCode {
             let cloud = HttpMinistackClient::new();
             let mut db_instances = Vec::new();
             let mut cache_instances = Vec::new();
+            let mut opensearch_domains = Vec::new();
+            let mut api_gateway_apis = Vec::new();
+            let mut lambda_functions = Vec::new();
             let endpoint_url = match FileManifestLoader::load_from_workspace(&cwd) {
                 Ok(manifest) => {
                     if let Some(postgres) = manifest.services().postgres() {
@@ -369,6 +404,27 @@ async fn main() -> ExitCode {
                                 }
                             }
                         }
+                        if let Some(opensearch) = manifest.services().opensearch() {
+                            if opensearch.enabled() {
+                                if let Ok(domain_name) =
+                                    opensearch_domain_name(&id, opensearch.domain_name())
+                                {
+                                    opensearch_domains.push(domain_name);
+                                }
+                            }
+                        }
+                        if let Some(api_gateway) = manifest.services().api_gateway() {
+                            if api_gateway.enabled() {
+                                api_gateway_apis.push(api_gateway_id(&id));
+                            }
+                        }
+                        if let Some(lambda) = manifest.services().lambda() {
+                            if lambda.enabled() {
+                                for function in lambda.functions() {
+                                    lambda_functions.push(function.name().to_string());
+                                }
+                            }
+                        }
                     }
                     ministack_endpoint_url(manifest.ministack().port())
                 }
@@ -383,6 +439,9 @@ async fn main() -> ExitCode {
                     .with_endpoint_url(endpoint_url)
                     .with_db_instances(db_instances)
                     .with_cache_instances(cache_instances)
+                    .with_opensearch_domains(opensearch_domains)
+                    .with_api_gateway_apis(api_gateway_apis)
+                    .with_lambda_functions(lambda_functions)
                     .execute(scope)
                     .await;
             match result {

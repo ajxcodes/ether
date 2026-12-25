@@ -435,3 +435,66 @@ fn container_smoke_covers_ecs_provisioning_and_orphan_cleanup() {
     }
     assert!(script.contains("$ECS_SANDBOX"));
 }
+
+#[test]
+fn container_smoke_covers_opensearch_api_gateway_and_lambda_docker_execution() {
+    let script = read_repo_file("scripts/smoke-container.sh");
+    for token in [
+        "[services.opensearch]",
+        "_cluster/health",
+        "opensearch-smoke.py",
+        "[services.api_gateway]",
+        "[services.lambda]",
+        "API_BASE_URL",
+        "LAMBDA_EXECUTOR",
+        "LAMBDA_STRICT",
+        "ministack-opensearch",
+        "ministack=lambda",
+        "removed_opensearch_domains",
+        "removed_api_gateway_apis",
+        "removed_lambda_functions",
+        "orphaned OpenSearch smoke container remains",
+        "orphaned Lambda smoke container remains",
+    ] {
+        assert!(
+            script.contains(token),
+            "scripts/smoke-container.sh must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/opensearch-smoke.py").is_file(),
+        "scripts/opensearch-smoke.py must exist"
+    );
+    let opensearch_smoke = read_repo_file("scripts/opensearch-smoke.py");
+    for token in [
+        "_cluster/health",
+        "PUT",
+        "refresh=true",
+        "_search",
+        "urllib.request",
+    ] {
+        assert!(
+            opensearch_smoke.contains(token),
+            "scripts/opensearch-smoke.py must contain {token:?}"
+        );
+    }
+    assert!(
+        repo_root().join("scripts/lambda-apigw-smoke.py").is_file(),
+        "scripts/lambda-apigw-smoke.py must exist"
+    );
+    let lambda_smoke = read_repo_file("scripts/lambda-apigw-smoke.py");
+    for token in [
+        "invocations",
+        "X-Amz-Invocation-Type",
+        "RequestResponse",
+        "X-Amz-Function-Error",
+        "base_url",
+        "API_BASE_URL",
+        "urllib.request",
+    ] {
+        assert!(
+            lambda_smoke.contains(token),
+            "scripts/lambda-apigw-smoke.py must contain {token:?}"
+        );
+    }
+}

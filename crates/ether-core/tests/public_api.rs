@@ -10,6 +10,25 @@ fn core_public_api_reexports_codedeck_surface() {
     use ether_core::WindowsPipeTransport;
     #[allow(unused_imports)]
     use ether_core::{
+        api_gateway_base_url, api_gateway_environment_pairs, api_gateway_id, api_gateway_name,
+        build_stored_zip, lambda_environment_pairs, opensearch_domain_name,
+        opensearch_environment_pairs, ApiGatewayApiInstance, ApiGatewayConfig,
+        ApiGatewayIntegrationInstance, ApiGatewayIntegrationRequest, ApiGatewayProvisionRequest,
+        ApiGatewayRecord, ApiGatewayRouteConfig, ApiGatewayRouteInstance, ApiGatewayRouteRecord,
+        ApiGatewayRouteRequest, ApiGatewayStageInstance, LambdaConfig, LambdaFunctionConfig,
+        LambdaFunctionInstance, LambdaFunctionRecord, LambdaFunctionRequest, LambdaInvokeResult,
+        LambdaRecord, OpensearchConfig, OpensearchDomain, OpensearchDomainRecord,
+        OpensearchProvisionRequest, OpensearchStatusReport, API_GATEWAY_METHODS,
+        DEFAULT_API_GATEWAY_STAGE_NAME, DEFAULT_LAMBDA_HANDLER, DEFAULT_LAMBDA_MEMORY_MB,
+        DEFAULT_LAMBDA_ROLE_ARN, DEFAULT_LAMBDA_RUNTIME, DEFAULT_LAMBDA_TIMEOUT_SECONDS,
+        DEFAULT_OPENSEARCH_DASHBOARDS_BASE_PORT, DEFAULT_OPENSEARCH_ENGINE_VERSION,
+        DEFAULT_OPENSEARCH_INSTANCE_COUNT, DEFAULT_OPENSEARCH_INSTANCE_TYPE, MAX_LAMBDA_MEMORY_MB,
+        MAX_LAMBDA_NAME_LEN, MAX_LAMBDA_TIMEOUT_SECONDS, MAX_OPENSEARCH_DOMAIN_NAME_LEN,
+        MAX_OPENSEARCH_INSTANCE_COUNT, MIN_LAMBDA_MEMORY_MB, MIN_LAMBDA_TIMEOUT_SECONDS,
+        SUPPORTED_LAMBDA_RUNTIMES,
+    };
+    #[allow(unused_imports)]
+    use ether_core::{
         backoff_delays_until_timeout, build_edition, detect_container_runtime, diagnose_runtime,
         ecs_cluster_name, ecs_default_security_group_id, ecs_default_subnet_id,
         ecs_environment_pairs, format_iso8601_utc, is_sandbox_container_name, managed_labels,

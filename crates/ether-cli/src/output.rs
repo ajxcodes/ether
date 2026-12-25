@@ -1,8 +1,10 @@
 use ether_core::{
-    ecs_environment_pairs, ministack_container_name, resource_environment_pairs,
-    sandbox_network_name, DatabaseEnvBindings, EcsRecord, EtherCliError, EtherCliResponse,
-    EtherManifest, InitOutcome, MemcachedEnvBindings, PruneReport, RedisEnvBindings,
-    ResourcesRecord, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+    api_gateway_environment_pairs, ecs_environment_pairs, lambda_environment_pairs,
+    ministack_container_name, opensearch_environment_pairs, resource_environment_pairs,
+    sandbox_network_name, ApiGatewayRecord, DatabaseEnvBindings, EcsRecord, EtherCliError,
+    EtherCliResponse, EtherManifest, InitOutcome, LambdaRecord, MemcachedEnvBindings,
+    OpensearchDomainRecord, OpensearchStatusReport, PruneReport, RedisEnvBindings, ResourcesRecord,
+    RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
 };
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -34,6 +36,9 @@ pub struct EnvData {
     pub memcached_servers: Option<String>,
     pub memcached_host: Option<String>,
     pub memcached_port: Option<String>,
+    pub opensearch_pairs: Vec<(String, String)>,
+    pub api_gateway_pairs: Vec<(String, String)>,
+    pub lambda_pairs: Vec<(String, String)>,
     pub resource_pairs: Vec<(String, String)>,
     pub ecs_pairs: Vec<(String, String)>,
 }
@@ -68,7 +73,12 @@ impl Serialize for EnvData {
         .filter(|present| *present)
         .count();
         let mut map = serializer.serialize_map(Some(
-            6 + optional_count + self.resource_pairs.len() + self.ecs_pairs.len(),
+            6 + optional_count
+                + self.opensearch_pairs.len()
+                + self.api_gateway_pairs.len()
+                + self.lambda_pairs.len()
+                + self.resource_pairs.len()
+                + self.ecs_pairs.len(),
         ))?;
         map.serialize_entry("AWS_ENDPOINT_URL", &self.aws_endpoint_url)?;
         map.serialize_entry("AWS_DEFAULT_REGION", &self.aws_default_region)?;
@@ -101,6 +111,15 @@ impl Serialize for EnvData {
         push_optional("MEMCACHED_SERVERS", &self.memcached_servers)?;
         push_optional("MEMCACHED_HOST", &self.memcached_host)?;
         push_optional("MEMCACHED_PORT", &self.memcached_port)?;
+        for (key, value) in &self.opensearch_pairs {
+            map.serialize_entry(key, value)?;
+        }
+        for (key, value) in &self.api_gateway_pairs {
+            map.serialize_entry(key, value)?;
+        }
+        for (key, value) in &self.lambda_pairs {
+            map.serialize_entry(key, value)?;
+        }
         for (key, value) in &self.resource_pairs {
             map.serialize_entry(key, value)?;
         }
@@ -112,6 +131,7 @@ impl Serialize for EnvData {
 }
 
 impl EnvData {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_bindings(
         bindings: &SandboxEnvBindings,
         database: Option<&DatabaseEnvBindings>,
@@ -119,6 +139,9 @@ impl EnvData {
         memcached: Option<&MemcachedEnvBindings>,
         resources: &ResourcesRecord,
         ecs: &EcsRecord,
+        opensearch: Option<&OpensearchDomainRecord>,
+        api_gateway: Option<&ApiGatewayRecord>,
+        lambda: &LambdaRecord,
     ) -> Self {
         let mut data = Self {
             aws_endpoint_url: bindings.aws_endpoint_url.clone(),
@@ -146,6 +169,13 @@ impl EnvData {
             memcached_servers: None,
             memcached_host: None,
             memcached_port: None,
+            opensearch_pairs: opensearch
+                .map(opensearch_environment_pairs)
+                .unwrap_or_default(),
+            api_gateway_pairs: api_gateway
+                .map(api_gateway_environment_pairs)
+                .unwrap_or_default(),
+            lambda_pairs: lambda_environment_pairs(lambda),
             resource_pairs: resource_environment_pairs(resources),
             ecs_pairs: ecs_environment_pairs(ecs),
         };
@@ -248,6 +278,152 @@ pub struct MemcachedServiceData {
 }
 
 #[derive(Debug, Serialize)]
+pub struct OpensearchServiceData {
+    pub domain_name: String,
+    pub engine_version: String,
+    pub instance_type: String,
+    pub instance_count: u16,
+    pub endpoint_url: String,
+    pub dashboards_url: Option<String>,
+    pub endpoint: Option<String>,
+    pub dashboard_endpoint: Option<String>,
+    pub arn: Option<String>,
+    pub status: String,
+    pub available: bool,
+}
+
+impl OpensearchServiceData {
+    fn from_record(record: &OpensearchDomainRecord) -> Self {
+        Self {
+            domain_name: record.domain_name.clone(),
+            engine_version: record.engine_version.clone(),
+            instance_type: record.instance_type.clone(),
+            instance_count: record.instance_count,
+            endpoint_url: record.endpoint_url.clone(),
+            dashboards_url: record.dashboards_url.clone(),
+            endpoint: record.endpoint.clone(),
+            dashboard_endpoint: record.dashboard_endpoint.clone(),
+            arn: record.arn.clone(),
+            status: record.status.clone(),
+            available: record.is_available(),
+        }
+    }
+
+    fn from_status(report: &OpensearchStatusReport) -> Self {
+        Self {
+            domain_name: report.domain_name.clone(),
+            engine_version: report.engine_version.clone(),
+            instance_type: report.instance_type.clone(),
+            instance_count: report.instance_count,
+            endpoint_url: report.endpoint_url.clone(),
+            dashboards_url: report.dashboards_url.clone(),
+            endpoint: report.endpoint.clone(),
+            dashboard_endpoint: report.dashboard_endpoint.clone(),
+            arn: report.arn.clone(),
+            status: report.status.clone(),
+            available: report.available,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiGatewayRouteData {
+    pub route_key: String,
+    pub path: String,
+    pub url: String,
+    pub lambda: Option<String>,
+    pub uri: Option<String>,
+    pub integration_id: String,
+    pub route_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiGatewayServiceData {
+    pub api_id: String,
+    pub name: String,
+    pub stage_name: String,
+    pub base_url: String,
+    pub api_endpoint: Option<String>,
+    pub routes: Vec<ApiGatewayRouteData>,
+    pub status: String,
+    pub available: bool,
+}
+
+impl ApiGatewayServiceData {
+    fn from_record(record: &ApiGatewayRecord) -> Self {
+        Self {
+            api_id: record.api_id.clone(),
+            name: record.name.clone(),
+            stage_name: record.stage_name.clone(),
+            base_url: record.base_url.clone(),
+            api_endpoint: record.api_endpoint.clone(),
+            routes: record
+                .routes
+                .iter()
+                .map(|route| ApiGatewayRouteData {
+                    route_key: route.route_key.clone(),
+                    path: route.path.clone(),
+                    url: route.url.clone(),
+                    lambda: route.lambda.clone(),
+                    uri: route.uri.clone(),
+                    integration_id: route.integration_id.clone(),
+                    route_id: route.route_id.clone(),
+                    status: route.status.clone(),
+                })
+                .collect(),
+            status: record.status.clone(),
+            available: record.is_available(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LambdaFunctionData {
+    pub name: String,
+    pub arn: String,
+    pub package_type: String,
+    pub runtime: Option<String>,
+    pub handler: Option<String>,
+    pub memory_mb: u16,
+    pub timeout_seconds: u16,
+    pub role_arn: String,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LambdaServiceData {
+    pub functions: Vec<LambdaFunctionData>,
+}
+
+impl LambdaServiceData {
+    fn from_record(record: &LambdaRecord) -> Option<Self> {
+        if record.is_empty() {
+            return None;
+        }
+        Some(Self {
+            functions: record
+                .functions
+                .iter()
+                .map(|function| LambdaFunctionData {
+                    name: function.name.clone(),
+                    arn: function.arn.clone(),
+                    package_type: function.package_type.clone(),
+                    runtime: function.runtime.clone(),
+                    handler: function.handler.clone(),
+                    memory_mb: function.memory_mb,
+                    timeout_seconds: function.timeout_seconds,
+                    role_arn: function.role_arn.clone(),
+                    status: function.status.clone(),
+                    available: function.is_available(),
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct ServicesData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres: Option<PostgresServiceData>,
@@ -255,6 +431,12 @@ pub struct ServicesData {
     pub redis: Option<RedisServiceData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memcached: Option<MemcachedServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opensearch: Option<OpensearchServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_gateway: Option<ApiGatewayServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lambda: Option<LambdaServiceData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -269,6 +451,7 @@ pub struct NestedData {
     pub rds_base_port: u16,
     pub elasticache_base_port: u16,
     pub opensearch_base_port: u16,
+    pub opensearch_dashboards_base_port: u16,
     pub opensearch_dataplane: bool,
     pub opensearch_dashboards: bool,
     pub lambda_executor: String,
@@ -769,17 +952,33 @@ impl UpData {
                 status: memcached.status.clone(),
                 available: memcached.is_available(),
             });
-        let services =
-            if postgres_service.is_none() && redis_service.is_none() && memcached_service.is_none()
-            {
-                None
-            } else {
-                Some(ServicesData {
-                    postgres: postgres_service,
-                    redis: redis_service,
-                    memcached: memcached_service,
-                })
-            };
+        let opensearch_service = record
+            .opensearch
+            .as_ref()
+            .map(OpensearchServiceData::from_record);
+        let api_gateway_service = record
+            .api_gateway
+            .as_ref()
+            .map(ApiGatewayServiceData::from_record);
+        let lambda_service = LambdaServiceData::from_record(&record.lambda);
+        let services = if postgres_service.is_none()
+            && redis_service.is_none()
+            && memcached_service.is_none()
+            && opensearch_service.is_none()
+            && api_gateway_service.is_none()
+            && lambda_service.is_none()
+        {
+            None
+        } else {
+            Some(ServicesData {
+                postgres: postgres_service,
+                redis: redis_service,
+                memcached: memcached_service,
+                opensearch: opensearch_service,
+                api_gateway: api_gateway_service,
+                lambda: lambda_service,
+            })
+        };
         Self {
             status: record.state.as_str().to_string(),
             worktree: worktree.map(str::to_string),
@@ -805,6 +1004,9 @@ impl UpData {
                 memcached_bindings.as_ref(),
                 &record.resources,
                 &record.ecs,
+                record.opensearch.as_ref(),
+                record.api_gateway.as_ref(),
+                &record.lambda,
             ),
             image: image.clone(),
             nested: NestedData {
@@ -818,10 +1020,11 @@ impl UpData {
                 rds_base_port: nested.rds_base_port(),
                 elasticache_base_port: nested.elasticache_base_port(),
                 opensearch_base_port: nested.opensearch_base_port(),
-                opensearch_dataplane: nested.opensearch_dataplane(),
-                opensearch_dashboards: nested.opensearch_dashboards(),
-                lambda_executor: nested.lambda_executor().as_str().to_string(),
-                lambda_strict: nested.lambda_strict(),
+                opensearch_dashboards_base_port: nested.opensearch_dashboards_base_port(),
+                opensearch_dataplane: manifest.effective_opensearch_dataplane(),
+                opensearch_dashboards: manifest.effective_opensearch_dashboards(),
+                lambda_executor: manifest.effective_lambda_executor().as_str().to_string(),
+                lambda_strict: manifest.effective_lambda_strict(),
                 elasticache_cluster_mode_real: manifest.effective_elasticache_cluster_mode_real(),
                 ministack_rds_public_endpoint: nested.ministack_rds_public_endpoint(),
             },
@@ -863,6 +1066,12 @@ pub struct StatusData {
     pub resources: Option<ResourcesData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ecs: Option<EcsData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opensearch: Option<OpensearchServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_gateway: Option<ApiGatewayServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lambda: Option<LambdaServiceData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -980,6 +1189,15 @@ impl StatusData {
                 }),
             resources: ResourcesData::from_record(&report.resources),
             ecs: EcsData::from_record(&report.ecs),
+            opensearch: report
+                .opensearch
+                .as_ref()
+                .map(OpensearchServiceData::from_status),
+            api_gateway: report
+                .api_gateway
+                .as_ref()
+                .map(ApiGatewayServiceData::from_record),
+            lambda: LambdaServiceData::from_record(&report.lambda),
         }
     }
 }
@@ -1002,6 +1220,12 @@ pub struct DownData {
     pub resources: Option<ResourcesData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ecs: Option<EcsData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opensearch: Option<OpensearchServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_gateway: Option<ApiGatewayServiceData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lambda: Option<LambdaServiceData>,
 }
 
 impl DownData {
@@ -1033,6 +1257,15 @@ impl DownData {
                 .map(|memcached| memcached.instance_identifier.clone()),
             resources: ResourcesData::from_record(&record.resources),
             ecs: EcsData::from_record(&record.ecs),
+            opensearch: record
+                .opensearch
+                .as_ref()
+                .map(OpensearchServiceData::from_record),
+            api_gateway: record
+                .api_gateway
+                .as_ref()
+                .map(ApiGatewayServiceData::from_record),
+            lambda: LambdaServiceData::from_record(&record.lambda),
         }
     }
 }
@@ -1069,6 +1302,12 @@ pub struct PruneData {
     pub removed_ecs_tasks: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_ecs_task_definitions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_opensearch_domains: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_api_gateway_apis: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_lambda_functions: Vec<String>,
 }
 
 impl PruneData {
@@ -1099,6 +1338,9 @@ impl PruneData {
             removed_ecs_services: report.removed_ecs_services.clone(),
             removed_ecs_tasks: report.removed_ecs_tasks.clone(),
             removed_ecs_task_definitions: report.removed_ecs_task_definitions.clone(),
+            removed_opensearch_domains: report.removed_opensearch_domains.clone(),
+            removed_api_gateway_apis: report.removed_api_gateway_apis.clone(),
+            removed_lambda_functions: report.removed_lambda_functions.clone(),
         }
     }
 }
@@ -1179,6 +1421,44 @@ pub fn render_up_human(data: &UpData) -> String {
             memcached.status
         ));
     }
+    if let Some(opensearch) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.opensearch.as_ref())
+    {
+        rendered.push_str(&format!(
+            "opensearch: {} {} ({})\n",
+            opensearch.domain_name, opensearch.endpoint_url, opensearch.status
+        ));
+    }
+    if let Some(api_gateway) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.api_gateway.as_ref())
+    {
+        rendered.push_str(&format!(
+            "api_gateway: {} {} ({})\n",
+            api_gateway.name, api_gateway.base_url, api_gateway.status
+        ));
+        for route in &api_gateway.routes {
+            rendered.push_str(&format!(
+                "api_gateway_route: {} {} ({})\n",
+                route.route_key, route.url, route.status
+            ));
+        }
+    }
+    if let Some(lambda) = data
+        .services
+        .as_ref()
+        .and_then(|services| services.lambda.as_ref())
+    {
+        for function in &lambda.functions {
+            rendered.push_str(&format!(
+                "lambda_function: {} {} ({})\n",
+                function.name, function.arn, function.status
+            ));
+        }
+    }
     append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
 }
@@ -1251,6 +1531,32 @@ pub fn render_status_human(data: &StatusData) -> String {
             memcached.status
         ));
     }
+    if let Some(opensearch) = &data.opensearch {
+        rendered.push_str(&format!(
+            "opensearch: {} {} ({})\n",
+            opensearch.domain_name, opensearch.endpoint_url, opensearch.status
+        ));
+    }
+    if let Some(api_gateway) = &data.api_gateway {
+        rendered.push_str(&format!(
+            "api_gateway: {} {} ({})\n",
+            api_gateway.name, api_gateway.base_url, api_gateway.status
+        ));
+        for route in &api_gateway.routes {
+            rendered.push_str(&format!(
+                "api_gateway_route: {} {} ({})\n",
+                route.route_key, route.url, route.status
+            ));
+        }
+    }
+    if let Some(lambda) = &data.lambda {
+        for function in &lambda.functions {
+            rendered.push_str(&format!(
+                "lambda_function: {} {} ({})\n",
+                function.name, function.arn, function.status
+            ));
+        }
+    }
     append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
 }
@@ -1272,6 +1578,32 @@ pub fn render_down_human(data: &DownData) -> String {
     }
     if let Some(memcached_instance) = &data.memcached_instance {
         rendered.push_str(&format!("memcached_instance: {memcached_instance}\n"));
+    }
+    if let Some(opensearch) = &data.opensearch {
+        rendered.push_str(&format!(
+            "opensearch: {} {} ({})\n",
+            opensearch.domain_name, opensearch.endpoint_url, opensearch.status
+        ));
+    }
+    if let Some(api_gateway) = &data.api_gateway {
+        rendered.push_str(&format!(
+            "api_gateway: {} {} ({})\n",
+            api_gateway.name, api_gateway.base_url, api_gateway.status
+        ));
+        for route in &api_gateway.routes {
+            rendered.push_str(&format!(
+                "api_gateway_route: {} {} ({})\n",
+                route.route_key, route.url, route.status
+            ));
+        }
+    }
+    if let Some(lambda) = &data.lambda {
+        for function in &lambda.functions {
+            rendered.push_str(&format!(
+                "lambda_function: {} {} ({})\n",
+                function.name, function.arn, function.status
+            ));
+        }
     }
     append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
@@ -1315,6 +1647,24 @@ pub fn render_prune_human(data: &PruneData) -> String {
         rendered.push_str(&format!(
             "removed_ecs_services: {}\n",
             data.removed_ecs_services.join(", ")
+        ));
+    }
+    if !data.removed_opensearch_domains.is_empty() {
+        rendered.push_str(&format!(
+            "removed_opensearch_domains: {}\n",
+            data.removed_opensearch_domains.join(", ")
+        ));
+    }
+    if !data.removed_api_gateway_apis.is_empty() {
+        rendered.push_str(&format!(
+            "removed_api_gateway_apis: {}\n",
+            data.removed_api_gateway_apis.join(", ")
+        ));
+    }
+    if !data.removed_lambda_functions.is_empty() {
+        rendered.push_str(&format!(
+            "removed_lambda_functions: {}\n",
+            data.removed_lambda_functions.join(", ")
         ));
     }
     rendered

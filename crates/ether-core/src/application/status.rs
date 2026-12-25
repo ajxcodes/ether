@@ -1,7 +1,7 @@
 use crate::domain::{
     ministack_container_name, ministack_endpoint_url, CacheInstanceRecord, CacheStatusReport,
-    DatabaseStatusReport, EtherError, PortBinding, SandboxId, SandboxRecord, SandboxState,
-    SandboxStatusReport, MINISTACK_CONTAINER_PORT,
+    DatabaseStatusReport, EtherError, OpensearchDomainRecord, OpensearchStatusReport, PortBinding,
+    SandboxId, SandboxRecord, SandboxState, SandboxStatusReport, MINISTACK_CONTAINER_PORT,
 };
 use crate::ports::{Clock, CloudProvisioner, ContainerRuntime, SandboxStateRepository};
 
@@ -160,6 +160,8 @@ impl<'a> StatusUseCase<'a> {
             let redis = reconcile_cache(record.redis.as_ref(), self.cloud, endpoint.as_deref());
             let memcached =
                 reconcile_cache(record.memcached.as_ref(), self.cloud, endpoint.as_deref());
+            let opensearch =
+                reconcile_opensearch(record.opensearch.as_ref(), self.cloud, endpoint.as_deref());
             let report = SandboxStatusReport {
                 sandbox_id: id,
                 state,
@@ -176,6 +178,9 @@ impl<'a> StatusUseCase<'a> {
                 memcached,
                 resources: record.resources.clone(),
                 ecs: record.ecs.clone(),
+                opensearch,
+                api_gateway: record.api_gateway.clone(),
+                lambda: record.lambda.clone(),
             };
 
             if let Some(mut existing) = persisted {
@@ -252,6 +257,47 @@ fn reconcile_cache(
         num_cache_nodes: record.num_cache_nodes,
         auth_token_enabled: record.auth_token_enabled,
         transit_encryption_enabled: record.transit_encryption_enabled,
+        status,
+        available,
+    })
+}
+
+fn reconcile_opensearch(
+    record: Option<&OpensearchDomainRecord>,
+    cloud: &dyn CloudProvisioner,
+    endpoint: Option<&str>,
+) -> Option<OpensearchStatusReport> {
+    let record = record?;
+    let (status, available) = if record.status == "deleted" {
+        ("deleted".to_string(), false)
+    } else {
+        let describe_endpoint = endpoint
+            .map(str::to_string)
+            .unwrap_or_else(|| ministack_endpoint_url(MINISTACK_CONTAINER_PORT));
+        match cloud.describe_opensearch_domain(&describe_endpoint, &record.domain_name) {
+            Ok(Some(instance)) => {
+                let status = if instance.status.is_empty() {
+                    "available".to_string()
+                } else {
+                    instance.status
+                };
+                let available = status == "available";
+                (status, available)
+            }
+            Ok(None) => ("missing".to_string(), false),
+            Err(_) => ("unknown".to_string(), false),
+        }
+    };
+    Some(OpensearchStatusReport {
+        domain_name: record.domain_name.clone(),
+        engine_version: record.engine_version.clone(),
+        instance_type: record.instance_type.clone(),
+        instance_count: record.instance_count,
+        endpoint_url: record.endpoint_url.clone(),
+        dashboards_url: record.dashboards_url.clone(),
+        endpoint: record.endpoint.clone(),
+        dashboard_endpoint: record.dashboard_endpoint.clone(),
+        arn: record.arn.clone(),
         status,
         available,
     })
@@ -923,5 +969,176 @@ mod tests {
             .snapshot()
             .iter()
             .any(|call| call.contains("ecs")));
+    }
+
+    fn mesh_status_record(id: &str, opensearch_status: &str) -> SandboxRecord {
+        use crate::domain::{
+            ApiGatewayRecord, LambdaFunctionRecord, LambdaRecord, OpensearchDomainRecord,
+        };
+        let mut record = running_record(id, 1000);
+        record.opensearch = Some(OpensearchDomainRecord {
+            domain_name: format!("ether-{id}-search"),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint_url: "http://127.0.0.1:14571".to_string(),
+            dashboards_url: Some("http://127.0.0.1:15601".to_string()),
+            endpoint: Some("127.0.0.1:9200".to_string()),
+            dashboard_endpoint: Some("127.0.0.1:5601".to_string()),
+            arn: Some(format!(
+                "arn:aws:es:us-east-1:000000000000:domain/ether-{id}-search"
+            )),
+            status: opensearch_status.to_string(),
+            nested_container_name: None,
+        });
+        record.api_gateway = Some(ApiGatewayRecord {
+            api_id: "0a1b2c3d".to_string(),
+            name: format!("ether-{id}-api"),
+            stage_name: "dev".to_string(),
+            base_url: "http://localhost:4566/_aws/execute-api/0a1b2c3d/dev".to_string(),
+            api_endpoint: Some("http://localhost:4566".to_string()),
+            routes: Vec::new(),
+            status: "available".to_string(),
+        });
+        record.lambda = LambdaRecord {
+            functions: vec![LambdaFunctionRecord {
+                name: "echo".to_string(),
+                arn: "arn:aws:lambda:us-east-1:000000000000:function:echo".to_string(),
+                package_type: "Zip".to_string(),
+                runtime: Some("python3.12".to_string()),
+                handler: Some("index.handler".to_string()),
+                memory_mb: 128,
+                timeout_seconds: 3,
+                role_arn: "arn:aws:iam::000000000000:role/ether-lambda".to_string(),
+                status: "available".to_string(),
+            }],
+        };
+        record
+    }
+
+    #[test]
+    fn status_reports_opensearch_api_gateway_and_lambda_metadata_tolerantly() {
+        use crate::domain::OpensearchDomain;
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let container_name = ministack_container_name(&id);
+        let record = mesh_status_record("sbx-1", "available");
+        let mut repository =
+            RecordingRepository::new(calls.clone()).with_records(vec![record.clone()]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_inspect(Some(running_status(&container_name)));
+        let domain = OpensearchDomain {
+            domain_name: "ether-sbx-1-search".to_string(),
+            engine_version: "OpenSearch_2.15".to_string(),
+            instance_type: "t3.small.search".to_string(),
+            instance_count: 1,
+            endpoint: Some("127.0.0.1:9200".to_string()),
+            dashboard_endpoint: Some("127.0.0.1:5601".to_string()),
+            arn: Some("arn:aws:es:us-east-1:000000000000:domain/ether-sbx-1-search".to_string()),
+            processing: false,
+            domain_processing_status: Some("Active".to_string()),
+            status: "available".to_string(),
+        };
+        let cloud = RecordingCloudProvisioner::new(calls.clone()).with_opensearch_domain(domain);
+        let clock = FixedClock::new(1_120_000);
+        let reports = block_on(
+            StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
+        )
+        .expect("status succeeds");
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        let opensearch = report.opensearch.as_ref().expect("opensearch report");
+        assert_eq!(opensearch.status, "available");
+        assert!(opensearch.available);
+        assert_eq!(
+            report.api_gateway.as_ref().map(|item| item.api_id.as_str()),
+            Some("0a1b2c3d")
+        );
+        assert_eq!(report.lambda.functions[0].name, "echo");
+        assert_eq!(report.lambda.functions[0].status, "available");
+        let logged = calls.snapshot();
+        assert!(logged.contains(&"cloud.describe_opensearch_domain:ether-sbx-1-search".to_string()));
+        assert!(!logged.iter().any(|call| call.contains("api_gateway")));
+        assert!(!logged.iter().any(|call| call.contains("lambda")));
+
+        let deleted_calls = CallLog::new();
+        let deleted_id = SandboxId::new("sbx-del").expect("id");
+        let deleted_container = ministack_container_name(&deleted_id);
+        let mut deleted_repository = RecordingRepository::new(deleted_calls.clone())
+            .with_records(vec![mesh_status_record("sbx-del", "deleted")]);
+        let deleted_runtime = RecordingRuntime::new(deleted_calls.clone())
+            .with_inspect(Some(running_status(&deleted_container)));
+        let deleted_cloud = RecordingCloudProvisioner::new(deleted_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(
+                Some(&deleted_runtime),
+                &mut deleted_repository,
+                &deleted_cloud,
+                &clock,
+            )
+            .execute(Some(&deleted_id)),
+        )
+        .expect("status deleted");
+        let opensearch = reports[0].opensearch.as_ref().expect("opensearch");
+        assert_eq!(opensearch.status, "deleted");
+        assert!(!opensearch.available);
+        assert!(!deleted_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.contains("cloud.describe_opensearch_domain")));
+
+        for (error, expected_status) in [(None, "missing"), (Some("boom"), "unknown")] {
+            let case_calls = CallLog::new();
+            let case_id = SandboxId::new("sbx-case").expect("id");
+            let case_container = ministack_container_name(&case_id);
+            let mut case_repository = RecordingRepository::new(case_calls.clone())
+                .with_records(vec![mesh_status_record("sbx-case", "available")]);
+            let case_runtime = RecordingRuntime::new(case_calls.clone())
+                .with_inspect(Some(running_status(&case_container)));
+            let mut case_cloud = RecordingCloudProvisioner::new(case_calls.clone())
+                .with_opensearch_describe_result(None);
+            if let Some(error) = error {
+                case_cloud = case_cloud.with_opensearch_describe_error(error);
+            }
+            let reports = block_on(
+                StatusUseCase::new(
+                    Some(&case_runtime),
+                    &mut case_repository,
+                    &case_cloud,
+                    &clock,
+                )
+                .execute(Some(&case_id)),
+            )
+            .expect("status tolerant");
+            let opensearch = reports[0].opensearch.as_ref().expect("opensearch");
+            assert_eq!(opensearch.status, expected_status);
+            assert!(!opensearch.available);
+        }
+
+        let absent_calls = CallLog::new();
+        let absent_id = SandboxId::new("sbx-absent").expect("id");
+        let absent_container = ministack_container_name(&absent_id);
+        let mut absent_repository = RecordingRepository::new(absent_calls.clone())
+            .with_records(vec![running_record("sbx-absent", 1000)]);
+        let absent_runtime = RecordingRuntime::new(absent_calls.clone())
+            .with_inspect(Some(running_status(&absent_container)));
+        let absent_cloud = RecordingCloudProvisioner::new(absent_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(
+                Some(&absent_runtime),
+                &mut absent_repository,
+                &absent_cloud,
+                &clock,
+            )
+            .execute(Some(&absent_id)),
+        )
+        .expect("status absent");
+        assert!(reports[0].opensearch.is_none());
+        assert!(reports[0].api_gateway.is_none());
+        assert!(reports[0].lambda.is_empty());
+        assert!(!absent_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.contains("opensearch")));
     }
 }

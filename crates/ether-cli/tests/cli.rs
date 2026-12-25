@@ -844,6 +844,13 @@ mod mock_support {
         pub ecs_tasks: BTreeMap<String, MockEcsTask>,
         pub ecs_delete_not_found: bool,
         pub ecs_mutation_error: Option<String>,
+        pub opensearch_domains: BTreeMap<String, serde_json::Value>,
+        pub lambda_functions: BTreeMap<String, serde_json::Value>,
+        pub api_apis: BTreeMap<String, serde_json::Value>,
+        pub api_integrations: BTreeMap<String, Vec<serde_json::Value>>,
+        pub api_routes: BTreeMap<String, Vec<serde_json::Value>>,
+        pub api_stages: BTreeMap<String, serde_json::Value>,
+        pub api_deployments: BTreeMap<String, Vec<serde_json::Value>>,
         pub api_calls: Vec<String>,
     }
 
@@ -2475,6 +2482,301 @@ mod mock_support {
         }
     }
 
+    fn route_service_mesh(
+        method: &str,
+        base: &str,
+        body: &[u8],
+        state: &Arc<Mutex<MockState>>,
+    ) -> Option<(u16, &'static str, Vec<u8>)> {
+        let json = |status: u16, value: serde_json::Value| {
+            Some((status, "application/json", value.to_string().into_bytes()))
+        };
+        if method == "GET" && base == "/_cluster/health" {
+            return json(200, serde_json::json!({"status": "green"}));
+        }
+        if base == "/2021-01-01/opensearch/domain" && method == "POST" {
+            let payload = json_body(body);
+            let name = payload["DomainName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = state.lock().expect("state mutex");
+            guard.api_calls.push(format!(
+                "opensearch create {name} {}",
+                String::from_utf8_lossy(body)
+            ));
+            if guard.opensearch_domains.contains_key(&name) {
+                return json(
+                    409,
+                    serde_json::json!({"__type": "ResourceAlreadyExistsException", "message": "exists"}),
+                );
+            }
+            guard
+                .opensearch_domains
+                .insert(name.clone(), payload.clone());
+            return json(
+                200,
+                serde_json::json!({"DomainStatus": {
+                    "DomainName": name,
+                    "EngineVersion": payload["EngineVersion"],
+                    "ClusterConfig": payload["ClusterConfig"],
+                    "Endpoint": "127.0.0.1:9200",
+                    "DashboardEndpoint": "127.0.0.1:5601",
+                    "Processing": false,
+                    "DomainProcessingStatus": "Active",
+                    "ARN": format!("arn:aws:es:us-east-1:000000000000:domain/{name}")
+                }}),
+            );
+        }
+        if let Some(rest) = base.strip_prefix("/2021-01-01/opensearch/domain/") {
+            let name = rest.to_string();
+            let mut guard = state.lock().expect("state mutex");
+            match method {
+                "GET" => {
+                    let payload = guard.opensearch_domains.get(&name).cloned();
+                    return match payload {
+                        Some(payload) => json(
+                            200,
+                            serde_json::json!({"DomainStatus": {
+                                "DomainName": name,
+                                "EngineVersion": payload["EngineVersion"],
+                                "ClusterConfig": payload["ClusterConfig"],
+                                "Endpoint": "127.0.0.1:9200",
+                                "DashboardEndpoint": "127.0.0.1:5601",
+                                "Processing": false,
+                                "DomainProcessingStatus": "Active",
+                                "ARN": format!("arn:aws:es:us-east-1:000000000000:domain/{name}")
+                            }}),
+                        ),
+                        None => json(
+                            404,
+                            serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}),
+                        ),
+                    };
+                }
+                "DELETE" => {
+                    if guard.opensearch_domains.remove(&name).is_some() {
+                        return Some((204, "application/json", Vec::new()));
+                    }
+                    return json(
+                        404,
+                        serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if base == "/v2/apis" && method == "GET" {
+            let guard = state.lock().expect("state mutex");
+            let items: Vec<_> = guard.api_apis.values().cloned().collect();
+            return json(200, serde_json::json!({"items": items}));
+        }
+        if base == "/v2/apis" && method == "POST" {
+            let payload = json_body(body);
+            let mut guard = state.lock().expect("state mutex");
+            let api_id = payload["tags"]["ms-custom-id"]
+                .as_str()
+                .unwrap_or("api")
+                .to_string();
+            guard.api_calls.push(format!(
+                "apigw create {api_id} {}",
+                String::from_utf8_lossy(body)
+            ));
+            if guard.api_apis.contains_key(&api_id) {
+                return json(
+                    409,
+                    serde_json::json!({"__type": "ConflictException", "message": "exists"}),
+                );
+            }
+            let api = serde_json::json!({
+                "apiId": api_id,
+                "name": payload["name"],
+                "apiEndpoint": "http://localhost:4566",
+                "protocolType": "HTTP"
+            });
+            guard.api_apis.insert(api_id, api.clone());
+            return json(200, api);
+        }
+        if let Some(rest) = base.strip_prefix("/v2/apis/") {
+            let mut parts = rest.split('/');
+            let api_id = parts.next().unwrap_or_default().to_string();
+            let section = parts.next().unwrap_or_default();
+            let tail = parts.next().unwrap_or_default();
+            let mut guard = state.lock().expect("state mutex");
+            if section.is_empty() && method == "DELETE" {
+                if guard.api_apis.remove(&api_id).is_some() {
+                    guard.api_integrations.remove(&api_id);
+                    guard.api_routes.remove(&api_id);
+                    return Some((204, "application/json", Vec::new()));
+                }
+                return json(
+                    404,
+                    serde_json::json!({"__type": "NotFoundException", "message": "missing"}),
+                );
+            }
+            if section == "integrations" && tail.is_empty() {
+                if method == "GET" {
+                    let items = guard
+                        .api_integrations
+                        .get(&api_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    return json(200, serde_json::json!({"items": items}));
+                }
+                if method == "POST" {
+                    let payload = json_body(body);
+                    let list = guard.api_integrations.entry(api_id).or_default();
+                    let mut item = payload;
+                    item["integrationId"] =
+                        serde_json::Value::String(format!("integ-{}", list.len() + 1));
+                    list.push(item.clone());
+                    return json(200, item);
+                }
+            }
+            if section == "routes" && tail.is_empty() {
+                if method == "GET" {
+                    let items = guard.api_routes.get(&api_id).cloned().unwrap_or_default();
+                    return json(200, serde_json::json!({"items": items}));
+                }
+                if method == "POST" {
+                    let payload = json_body(body);
+                    let list = guard.api_routes.entry(api_id).or_default();
+                    let mut item = payload;
+                    item["routeId"] =
+                        serde_json::Value::String(format!("route-{}", list.len() + 1));
+                    list.push(item.clone());
+                    return json(200, item);
+                }
+            }
+            if section == "stages" {
+                if tail.is_empty() && method == "POST" {
+                    let payload = json_body(body);
+                    let stage_name = payload["stageName"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let item = serde_json::json!({
+                        "stageName": stage_name,
+                        "deploymentId": "dep-1",
+                        "status": "available"
+                    });
+                    guard
+                        .api_stages
+                        .insert(format!("{api_id}:{stage_name}"), item.clone());
+                    return json(200, item);
+                }
+                if method == "GET" {
+                    let stage = guard.api_stages.get(&format!("{api_id}:{tail}")).cloned();
+                    return match stage {
+                        Some(stage) => json(200, stage),
+                        None => json(
+                            404,
+                            serde_json::json!({"__type": "NotFoundException", "message": "missing"}),
+                        ),
+                    };
+                }
+            }
+            if section == "deployments" && method == "POST" {
+                let item = serde_json::json!({
+                    "deploymentId": "dep-1",
+                    "deploymentStatus": "DEPLOYED",
+                    "stageName": json_body(body)["stageName"]
+                });
+                guard
+                    .api_deployments
+                    .entry(api_id)
+                    .or_default()
+                    .push(item.clone());
+                return json(200, item);
+            }
+        }
+        if base == "/2015-03-31/functions" && method == "POST" {
+            let payload = json_body(body);
+            let name = payload["FunctionName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = state.lock().expect("state mutex");
+            guard.api_calls.push(format!(
+                "lambda create {name} {}",
+                String::from_utf8_lossy(body)
+            ));
+            if guard.lambda_functions.contains_key(&name) {
+                return json(
+                    409,
+                    serde_json::json!({"__type": "ResourceConflictException", "message": "exists"}),
+                );
+            }
+            guard.lambda_functions.insert(name.clone(), payload.clone());
+            let mut response = serde_json::json!({
+                "FunctionName": name,
+                "FunctionArn": format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+                "PackageType": payload["PackageType"],
+                "MemorySize": payload["MemorySize"],
+                "Timeout": payload["Timeout"],
+                "Role": payload["Role"],
+                "State": "Active",
+                "LastUpdateStatus": "Successful"
+            });
+            if let Some(runtime) = payload.get("Runtime") {
+                response["Runtime"] = runtime.clone();
+            }
+            if let Some(handler) = payload.get("Handler") {
+                response["Handler"] = handler.clone();
+            }
+            return json(200, response);
+        }
+        if let Some(rest) = base.strip_prefix("/2015-03-31/functions/") {
+            let name = rest
+                .strip_suffix("/configuration")
+                .or_else(|| rest.strip_suffix("/invocations"))
+                .unwrap_or(rest)
+                .to_string();
+            let mut guard = state.lock().expect("state mutex");
+            if method == "GET" && rest.ends_with("/configuration") {
+                let Some(payload) = guard.lambda_functions.get(&name).cloned() else {
+                    return json(
+                        404,
+                        serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}),
+                    );
+                };
+                let mut response = serde_json::json!({
+                    "FunctionName": name,
+                    "FunctionArn": format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+                    "PackageType": payload["PackageType"],
+                    "MemorySize": payload["MemorySize"],
+                    "Timeout": payload["Timeout"],
+                    "Role": payload["Role"],
+                    "State": "Active",
+                    "LastUpdateStatus": "Successful"
+                });
+                if let Some(runtime) = payload.get("Runtime") {
+                    response["Runtime"] = runtime.clone();
+                }
+                if let Some(handler) = payload.get("Handler") {
+                    response["Handler"] = handler.clone();
+                }
+                return json(200, response);
+            }
+            if method == "POST" && rest.ends_with("/invocations") {
+                return json(200, serde_json::json!({"statusCode": 200, "body": "ok"}));
+            }
+            if method == "DELETE" {
+                if guard.lambda_functions.remove(&name).is_some() {
+                    return Some((204, "application/json", Vec::new()));
+                }
+                return json(
+                    404,
+                    serde_json::json!({"__type": "ResourceNotFoundException", "message": "missing"}),
+                );
+            }
+        }
+        if base.starts_with("/_aws/execute-api/") && method == "GET" {
+            return json(200, serde_json::json!({"ok": true}));
+        }
+        None
+    }
+
     fn route(
         method: &str,
         path: &str,
@@ -2495,6 +2797,9 @@ mod mock_support {
         }
         if method == "GET" && (base == "/_ministack/health" || base == "/_localstack/health") {
             return (200, "application/json", b"{\"status\":\"ok\"}".to_vec());
+        }
+        if let Some(response) = route_service_mesh(method, base, body, state) {
+            return response;
         }
         if method == "POST" && base == "/images/create" {
             return (
@@ -2764,6 +3069,13 @@ mod mock_support {
             ecs_tasks: BTreeMap::new(),
             ecs_delete_not_found: false,
             ecs_mutation_error: None,
+            opensearch_domains: BTreeMap::new(),
+            lambda_functions: BTreeMap::new(),
+            api_apis: BTreeMap::new(),
+            api_integrations: BTreeMap::new(),
+            api_routes: BTreeMap::new(),
+            api_stages: BTreeMap::new(),
+            api_deployments: BTreeMap::new(),
             api_calls: Vec::new(),
         }));
 
@@ -3564,6 +3876,7 @@ fn up_json_reports_nested_config_full_image_and_deterministic_order() {
     assert_eq!(nested["rds_base_port"], 25432);
     assert_eq!(nested["elasticache_base_port"], 26379);
     assert_eq!(nested["opensearch_base_port"], 24571);
+    assert_eq!(nested["opensearch_dashboards_base_port"], 15601);
     assert_eq!(nested["opensearch_dataplane"], true);
     assert_eq!(nested["opensearch_dashboards"], true);
     assert_eq!(nested["lambda_executor"], "docker");
@@ -3596,6 +3909,7 @@ fn up_json_reports_nested_config_full_image_and_deterministic_order() {
         "\"rds_base_port\":",
         "\"elasticache_base_port\":",
         "\"opensearch_base_port\":",
+        "\"opensearch_dashboards_base_port\":",
         "\"opensearch_dataplane\":",
         "\"opensearch_dashboards\":",
         "\"lambda_executor\":",
@@ -5727,4 +6041,350 @@ fn status_down_prune_json_report_ecs_cleanup_lists_and_error_tolerance() {
         .path()
         .join(".ether/sandboxes/ether.json")
         .exists());
+}
+
+#[cfg(unix)]
+fn service_mesh_manifest(port: u16, sandbox: &str, secret_value: &str) -> String {
+    format!(
+        r#"[sandbox]
+name = "{sandbox}"
+startup_timeout_ms = 30000
+
+[cloud.ministack]
+port = {port}
+services = ["s3"]
+opensearch_base_port = {port}
+opensearch_dashboards_base_port = 25601
+
+[services.opensearch]
+enabled = true
+domain_name = "ether-{sandbox}-search"
+dashboards = true
+
+[services.lambda]
+strict = true
+
+[[services.lambda.functions]]
+name = "echo"
+runtime = "python3.12"
+handler = "index.handler"
+inline_code = "import os\ndef handler(event, context):\n    return {{'statusCode': 200, 'body': os.environ.get('ETHER_SMOKE', 'missing')}}\n"
+env = {{ ETHER_SMOKE = "{secret_value}" }}
+warm = true
+
+[services.api_gateway]
+name = "ether-{sandbox}-api"
+stage_name = "dev"
+
+[[services.api_gateway.routes]]
+route_key = "GET /hello"
+lambda = "echo"
+"#
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_provisions_opensearch_api_gateway_and_lambda_with_mock_server() {
+    let workspace = TempWorkspace::new("ether-cli-svcmesh-up");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server_named(&socket_path, "svcmesh");
+    let secret_value = "cli-secret-value";
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        service_mesh_manifest(port, "svcmesh", secret_value),
+    )
+    .expect("manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!raw.contains(secret_value), "{raw}");
+    assert_envelope_key_order(&raw);
+    assert_json_fields_in_order(
+        &raw,
+        "\"services\":{",
+        &["opensearch", "api_gateway", "lambda"],
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"env\":{",
+        &[
+            "AWS_ENDPOINT_URL",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "ETHER_SANDBOX_ID",
+            "OPENSEARCH_ENDPOINT",
+            "OPENSEARCH_DASHBOARDS_URL",
+            "API_BASE_URL",
+            "API_ID",
+            "API_STAGE",
+            "LAMBDA_ECHO_NAME",
+            "LAMBDA_ECHO_ARN",
+        ],
+    );
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    let opensearch = &data["services"]["opensearch"];
+    assert_eq!(opensearch["domain_name"], "ether-svcmesh-search");
+    assert_eq!(
+        opensearch["endpoint_url"],
+        format!("http://127.0.0.1:{port}")
+    );
+    assert_eq!(opensearch["dashboards_url"], "http://127.0.0.1:25601");
+    assert_eq!(opensearch["status"], "available");
+    assert_eq!(opensearch["available"], true);
+    let api = &data["services"]["api_gateway"];
+    let api_id = api["api_id"].as_str().expect("api id");
+    assert_eq!(api_id.len(), 8, "{api_id}");
+    assert!(api_id
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+    assert_eq!(api["stage_name"], "dev");
+    assert_eq!(api["status"], "available");
+    let base_url = format!("http://localhost:{port}/_aws/execute-api/{api_id}/dev");
+    assert_eq!(api["base_url"], base_url);
+    assert_eq!(api["routes"][0]["route_key"], "GET /hello");
+    assert_eq!(api["routes"][0]["url"], format!("{base_url}/hello"));
+    let lambda = &data["services"]["lambda"];
+    let function = &lambda["functions"][0];
+    assert_eq!(function["name"], "echo");
+    assert_eq!(function["package_type"], "Zip");
+    assert_eq!(function["status"], "available");
+    assert_eq!(function["available"], true);
+    assert!(function["arn"]
+        .as_str()
+        .expect("arn")
+        .starts_with("arn:aws:lambda:"));
+    assert_eq!(data["nested"]["opensearch_dataplane"], true);
+    assert_eq!(data["nested"]["opensearch_dashboards"], true);
+    assert_eq!(data["nested"]["opensearch_dashboards_base_port"], 25601);
+    assert_eq!(data["nested"]["lambda_executor"], "docker");
+    assert_eq!(data["nested"]["lambda_strict"], true);
+    let env_data = &data["env"];
+    assert_eq!(
+        env_data["OPENSEARCH_ENDPOINT"],
+        format!("http://127.0.0.1:{port}")
+    );
+    assert_eq!(
+        env_data["OPENSEARCH_DASHBOARDS_URL"],
+        "http://127.0.0.1:25601"
+    );
+    assert_eq!(env_data["API_BASE_URL"], base_url);
+    assert_eq!(env_data["API_ID"], api_id);
+    assert_eq!(env_data["API_STAGE"], "dev");
+    assert_eq!(env_data["LAMBDA_ECHO_NAME"], "echo");
+    assert_eq!(env_data["LAMBDA_ECHO_ARN"], function["arn"]);
+
+    let second_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!second_raw.contains(secret_value));
+    let second = parse_json(&second_raw);
+    assert_eq!(second["ok"], true);
+    let guard = state.lock().expect("state");
+    assert_eq!(guard.opensearch_domains.len(), 1);
+    assert_eq!(guard.lambda_functions.len(), 1);
+    assert_eq!(guard.api_apis.len(), 1);
+    assert_eq!(guard.api_integrations.get(api_id).map(Vec::len), Some(1));
+    assert_eq!(guard.api_routes.get(api_id).map(Vec::len), Some(1));
+    assert!(guard.api_stages.contains_key(&format!("{api_id}:dev")));
+    drop(guard);
+
+    let checkpoint = fs::read_to_string(workspace.path().join(".ether/sandboxes/svcmesh.json"))
+        .expect("checkpoint");
+    let events = fs::read_to_string(
+        workspace
+            .path()
+            .join(".ether/sandboxes/svcmesh.events.jsonl"),
+    )
+    .expect("events");
+    assert!(!checkpoint.contains(secret_value), "{checkpoint}");
+    assert!(!events.contains(secret_value), "{events}");
+    assert!(events.contains("OPENSEARCH_PROVISIONED"), "{events}");
+    assert!(events.contains("LAMBDA_PROVISIONED"), "{events}");
+    assert!(events.contains("API_GATEWAY_PROVISIONED"), "{events}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_down_prune_json_report_service_mesh_cleanup_without_changing_no_service_shape() {
+    let workspace = TempWorkspace::new("ether-cli-svcmesh-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server_named(&socket_path, "meshcli");
+    let secret_value = "cli-secret-lifecycle";
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        service_mesh_manifest(port, "meshcli", secret_value),
+    )
+    .expect("manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let up = parse_json(&up_raw);
+    let api_id = up["data"]["services"]["api_gateway"]["api_id"]
+        .as_str()
+        .expect("api id")
+        .to_string();
+
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["opensearch"]["status"], "available");
+    assert_eq!(status["data"]["api_gateway"]["status"], "available");
+    assert_eq!(
+        status["data"]["lambda"]["functions"][0]["status"],
+        "available"
+    );
+
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!down_raw.contains(secret_value));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["opensearch"]["status"], "deleted");
+    assert_eq!(down["data"]["api_gateway"]["status"], "deleted");
+    assert_eq!(down["data"]["lambda"]["functions"][0]["status"], "deleted");
+    let events = fs::read_to_string(
+        workspace
+            .path()
+            .join(".ether/sandboxes/meshcli.events.jsonl"),
+    )
+    .expect("events");
+    for token in [
+        "OPENSEARCH_PROVISIONED",
+        "LAMBDA_PROVISIONED",
+        "API_GATEWAY_PROVISIONED",
+        "OPENSEARCH_CLEANED",
+        "LAMBDA_CLEANED",
+        "API_GATEWAY_CLEANED",
+    ] {
+        assert!(events.contains(token), "missing {token} in {events}");
+    }
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!prune_raw.contains(secret_value));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(
+        prune["data"]["removed_opensearch_domains"],
+        serde_json::json!(["ether-meshcli-search"])
+    );
+    assert_eq!(
+        prune["data"]["removed_api_gateway_apis"],
+        serde_json::json!([api_id])
+    );
+    assert_eq!(
+        prune["data"]["removed_lambda_functions"],
+        serde_json::json!(["echo"])
+    );
+    drop(state);
+
+    let plain_workspace = TempWorkspace::new("ether-cli-plain-shape");
+    let plain_socket = plain_workspace.path().join("runtime.sock");
+    let (plain_port, plain_state) = mock_support::spawn_mock_server_named(&plain_socket, "plain");
+    fs::write(
+        plain_workspace.path().join(".ether.toml"),
+        format!(
+            "[sandbox]\nname = \"plain\"\nstartup_timeout_ms = 30000\n\n[cloud.ministack]\nport = {plain_port}\nservices = [\"s3\"]\n"
+        ),
+    )
+    .expect("plain manifest");
+    let plain_socket_string = plain_socket.to_string_lossy().into_owned();
+    let plain_env = [("ETHER_CONTAINER_SOCKET", plain_socket_string.as_str())];
+    let plain_up_raw = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["up", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    let plain_up = parse_json(&plain_up_raw);
+    assert!(plain_up["data"].get("services").is_none(), "{plain_up_raw}");
+    let plain_status_raw = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["status", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    let plain_status = parse_json(&plain_status_raw);
+    for key in ["opensearch", "api_gateway", "lambda"] {
+        assert!(
+            plain_status["data"].get(key).is_none(),
+            "{plain_status_raw}"
+        );
+    }
+    let plain_down_raw = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["down", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    let plain_down = parse_json(&plain_down_raw);
+    for key in ["opensearch", "api_gateway", "lambda"] {
+        assert!(plain_down["data"].get(key).is_none(), "{plain_down_raw}");
+    }
+    let plain_prune_raw = stdout(ether_in_with_env(
+        plain_workspace.path(),
+        &["prune", "--all", "--json"],
+        &plain_env,
+        &["DOCKER_HOST"],
+    ));
+    let plain_prune = parse_json(&plain_prune_raw);
+    for key in [
+        "removed_opensearch_domains",
+        "removed_api_gateway_apis",
+        "removed_lambda_functions",
+    ] {
+        assert!(plain_prune["data"].get(key).is_none(), "{plain_prune_raw}");
+    }
+    let plain_events = fs::read_to_string(
+        plain_workspace
+            .path()
+            .join(".ether/sandboxes/plain.events.jsonl"),
+    )
+    .expect("plain events");
+    for kind in [
+        "OPENSEARCH_PROVISIONED",
+        "OPENSEARCH_CLEANED",
+        "LAMBDA_PROVISIONED",
+        "LAMBDA_CLEANED",
+        "API_GATEWAY_PROVISIONED",
+        "API_GATEWAY_CLEANED",
+    ] {
+        assert!(!plain_events.contains(kind), "{plain_events}");
+    }
+    let guard = plain_state.lock().expect("state");
+    assert!(guard.opensearch_domains.is_empty());
+    assert!(guard.lambda_functions.is_empty());
+    assert!(guard.api_apis.is_empty());
 }

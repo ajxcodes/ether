@@ -3,13 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
-    CacheEndpoint, CacheInstance, CacheProvisionRequest, ContainerInstance, ContainerSpec,
-    ContainerStatus, EcsClusterInstance, EcsContainerDefinitionRequest, EcsContainerInstance,
-    EcsLaunchRequest, EcsNetworkMode, EcsPortBinding, EcsServiceInstance,
-    EcsTaskDefinitionInstance, EcsTaskDefinitionRequest, EcsTaskInstance, EtherError,
-    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
-    EventTargetRequest, ExecuteSqlRequest, ImageInfo, LifecycleEvent, LifecycleEventKind,
-    NestedContainerSupport, NetworkId, PruneReport, QueueInstance, QueueRequest, RdsInstance,
+    ApiGatewayApiInstance, ApiGatewayIntegrationInstance, ApiGatewayIntegrationRequest,
+    ApiGatewayProvisionRequest, ApiGatewayRouteInstance, ApiGatewayRouteRequest,
+    ApiGatewayStageInstance, CacheEndpoint, CacheInstance, CacheProvisionRequest,
+    ContainerInstance, ContainerSpec, ContainerStatus, EcsClusterInstance,
+    EcsContainerDefinitionRequest, EcsContainerInstance, EcsLaunchRequest, EcsNetworkMode,
+    EcsPortBinding, EcsServiceInstance, EcsTaskDefinitionInstance, EcsTaskDefinitionRequest,
+    EcsTaskInstance, EtherError, EventBusInstance, EventBusRequest, EventRuleInstance,
+    EventRuleRequest, EventTargetInstance, EventTargetRequest, ExecuteSqlRequest, ImageInfo,
+    LambdaFunctionInstance, LambdaFunctionRequest, LambdaInvokeResult, LifecycleEvent,
+    LifecycleEventKind, NestedContainerSupport, NetworkId, OpensearchDomain,
+    OpensearchProvisionRequest, PruneReport, QueueInstance, QueueRequest, RdsInstance,
     RdsProvisionRequest, RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount,
     RuntimeStatus, SandboxId, SandboxRecord, SecretInstance, SecretRequest, SubscriptionInstance,
     SubscriptionRequest, TopicInstance, TopicRequest, MINISTACK_SOCKET_TARGET,
@@ -385,6 +389,33 @@ pub struct RecordingCloudProvisioner {
     captured_ecs_launch_requests: Arc<Mutex<Vec<EcsLaunchRequest>>>,
     captured_ecs_cluster_names: Arc<Mutex<Vec<String>>>,
     captured_ecs_deletes: Arc<Mutex<Vec<String>>>,
+    opensearch_domain: Option<OpensearchDomain>,
+    opensearch_ensure_error: Option<String>,
+    opensearch_ready_error: Option<String>,
+    opensearch_health_error: Option<String>,
+    opensearch_delete_error: Option<String>,
+    opensearch_describe_result: Option<Option<OpensearchDomain>>,
+    opensearch_describe_error: Option<String>,
+    captured_opensearch_requests: Arc<Mutex<Vec<OpensearchProvisionRequest>>>,
+    lambda_function: Option<LambdaFunctionInstance>,
+    lambda_ensure_error: Option<String>,
+    lambda_active_error: Option<String>,
+    lambda_invoke_error: Option<String>,
+    lambda_invoke_result: Option<LambdaInvokeResult>,
+    lambda_delete_error: Option<String>,
+    captured_lambda_requests: Arc<Mutex<Vec<LambdaFunctionRequest>>>,
+    captured_lambda_invocations: Arc<Mutex<Vec<(String, String)>>>,
+    api_gateway_api: Option<ApiGatewayApiInstance>,
+    api_gateway_api_error: Option<String>,
+    api_gateway_integration_error: Option<String>,
+    api_gateway_route_error: Option<String>,
+    api_gateway_stage_error: Option<String>,
+    api_gateway_wait_error: Option<String>,
+    api_gateway_delete_error: Option<String>,
+    captured_api_gateway_api_requests: Arc<Mutex<Vec<ApiGatewayProvisionRequest>>>,
+    captured_api_gateway_integration_requests: Arc<Mutex<Vec<ApiGatewayIntegrationRequest>>>,
+    captured_api_gateway_route_requests: Arc<Mutex<Vec<ApiGatewayRouteRequest>>>,
+    captured_api_gateway_stage_requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl RecordingCloudProvisioner {
@@ -428,6 +459,33 @@ impl RecordingCloudProvisioner {
             captured_ecs_launch_requests: Arc::new(Mutex::new(Vec::new())),
             captured_ecs_cluster_names: Arc::new(Mutex::new(Vec::new())),
             captured_ecs_deletes: Arc::new(Mutex::new(Vec::new())),
+            opensearch_domain: None,
+            opensearch_ensure_error: None,
+            opensearch_ready_error: None,
+            opensearch_health_error: None,
+            opensearch_delete_error: None,
+            opensearch_describe_result: None,
+            opensearch_describe_error: None,
+            captured_opensearch_requests: Arc::new(Mutex::new(Vec::new())),
+            lambda_function: None,
+            lambda_ensure_error: None,
+            lambda_active_error: None,
+            lambda_invoke_error: None,
+            lambda_invoke_result: None,
+            lambda_delete_error: None,
+            captured_lambda_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_lambda_invocations: Arc::new(Mutex::new(Vec::new())),
+            api_gateway_api: None,
+            api_gateway_api_error: None,
+            api_gateway_integration_error: None,
+            api_gateway_route_error: None,
+            api_gateway_stage_error: None,
+            api_gateway_wait_error: None,
+            api_gateway_delete_error: None,
+            captured_api_gateway_api_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_api_gateway_integration_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_api_gateway_route_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_api_gateway_stage_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -669,6 +727,239 @@ impl RecordingCloudProvisioner {
             .lock()
             .expect("captured ecs deletes mutex poisoned")
             .clone()
+    }
+
+    pub fn with_opensearch_domain(mut self, domain: OpensearchDomain) -> Self {
+        self.opensearch_domain = Some(domain);
+        self
+    }
+
+    pub fn with_opensearch_ensure_error(mut self, error: impl Into<String>) -> Self {
+        self.opensearch_ensure_error = Some(error.into());
+        self
+    }
+
+    pub fn with_opensearch_ready_error(mut self, error: impl Into<String>) -> Self {
+        self.opensearch_ready_error = Some(error.into());
+        self
+    }
+
+    pub fn with_opensearch_health_error(mut self, error: impl Into<String>) -> Self {
+        self.opensearch_health_error = Some(error.into());
+        self
+    }
+
+    pub fn with_opensearch_delete_error(mut self, error: impl Into<String>) -> Self {
+        self.opensearch_delete_error = Some(error.into());
+        self
+    }
+
+    pub fn with_opensearch_describe_result(mut self, result: Option<OpensearchDomain>) -> Self {
+        self.opensearch_describe_result = Some(result);
+        self
+    }
+
+    pub fn with_opensearch_describe_error(mut self, error: impl Into<String>) -> Self {
+        self.opensearch_describe_error = Some(error.into());
+        self
+    }
+
+    pub fn captured_opensearch_requests(&self) -> Vec<OpensearchProvisionRequest> {
+        self.captured_opensearch_requests
+            .lock()
+            .expect("captured opensearch requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn with_lambda_function(mut self, function: LambdaFunctionInstance) -> Self {
+        self.lambda_function = Some(function);
+        self
+    }
+
+    pub fn with_lambda_ensure_error(mut self, error: impl Into<String>) -> Self {
+        self.lambda_ensure_error = Some(error.into());
+        self
+    }
+
+    pub fn with_lambda_active_error(mut self, error: impl Into<String>) -> Self {
+        self.lambda_active_error = Some(error.into());
+        self
+    }
+
+    pub fn with_lambda_invoke_error(mut self, error: impl Into<String>) -> Self {
+        self.lambda_invoke_error = Some(error.into());
+        self
+    }
+
+    pub fn with_lambda_invoke_result(mut self, result: LambdaInvokeResult) -> Self {
+        self.lambda_invoke_result = Some(result);
+        self
+    }
+
+    pub fn with_lambda_delete_error(mut self, error: impl Into<String>) -> Self {
+        self.lambda_delete_error = Some(error.into());
+        self
+    }
+
+    pub fn captured_lambda_requests(&self) -> Vec<LambdaFunctionRequest> {
+        self.captured_lambda_requests
+            .lock()
+            .expect("captured lambda requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_lambda_invocations(&self) -> Vec<(String, String)> {
+        self.captured_lambda_invocations
+            .lock()
+            .expect("captured lambda invocations mutex poisoned")
+            .clone()
+    }
+
+    pub fn with_api_gateway_api(mut self, api: ApiGatewayApiInstance) -> Self {
+        self.api_gateway_api = Some(api);
+        self
+    }
+
+    pub fn with_api_gateway_api_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_api_error = Some(error.into());
+        self
+    }
+
+    pub fn with_api_gateway_integration_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_integration_error = Some(error.into());
+        self
+    }
+
+    pub fn with_api_gateway_route_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_route_error = Some(error.into());
+        self
+    }
+
+    pub fn with_api_gateway_stage_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_stage_error = Some(error.into());
+        self
+    }
+
+    pub fn with_api_gateway_wait_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_wait_error = Some(error.into());
+        self
+    }
+
+    pub fn with_api_gateway_delete_error(mut self, error: impl Into<String>) -> Self {
+        self.api_gateway_delete_error = Some(error.into());
+        self
+    }
+
+    pub fn captured_api_gateway_api_requests(&self) -> Vec<ApiGatewayProvisionRequest> {
+        self.captured_api_gateway_api_requests
+            .lock()
+            .expect("captured api gateway api requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_api_gateway_integration_requests(&self) -> Vec<ApiGatewayIntegrationRequest> {
+        self.captured_api_gateway_integration_requests
+            .lock()
+            .expect("captured api gateway integration requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_api_gateway_route_requests(&self) -> Vec<ApiGatewayRouteRequest> {
+        self.captured_api_gateway_route_requests
+            .lock()
+            .expect("captured api gateway route requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_api_gateway_stage_requests(&self) -> Vec<(String, String)> {
+        self.captured_api_gateway_stage_requests
+            .lock()
+            .expect("captured api gateway stage requests mutex poisoned")
+            .clone()
+    }
+
+    fn opensearch_domain_for(&self, request: &OpensearchProvisionRequest) -> OpensearchDomain {
+        if let Some(domain) = &self.opensearch_domain {
+            return domain.clone();
+        }
+        OpensearchDomain {
+            domain_name: request.domain_name.clone(),
+            engine_version: request.engine_version.clone(),
+            instance_type: request.instance_type.clone(),
+            instance_count: request.instance_count,
+            endpoint: Some(format!("{}:9200", request.domain_name)),
+            dashboard_endpoint: if request.dashboards {
+                Some(format!("{}-dashboards:5601", request.domain_name))
+            } else {
+                None
+            },
+            arn: Some(format!(
+                "arn:aws:es:us-east-1:000000000000:domain/{}",
+                request.domain_name
+            )),
+            processing: false,
+            domain_processing_status: Some("Active".to_string()),
+            status: "available".to_string(),
+        }
+    }
+
+    fn lambda_instance_for_request(
+        &self,
+        request: &LambdaFunctionRequest,
+    ) -> LambdaFunctionInstance {
+        if let Some(function) = &self.lambda_function {
+            if function.name.is_empty() || function.name == request.name {
+                return function.clone();
+            }
+        }
+        LambdaFunctionInstance {
+            name: request.name.clone(),
+            arn: format!(
+                "arn:aws:lambda:us-east-1:000000000000:function:{}",
+                request.name
+            ),
+            package_type: request.package_type.clone(),
+            runtime: request.runtime.clone(),
+            handler: request.handler.clone(),
+            memory_mb: request.memory_mb,
+            timeout_seconds: request.timeout_seconds,
+            role_arn: Some(request.role_arn.clone()),
+            state: "Active".to_string(),
+            last_update_status: Some("Successful".to_string()),
+            status: "available".to_string(),
+        }
+    }
+
+    fn lambda_instance_for_name(&self, name: &str) -> LambdaFunctionInstance {
+        if let Some(function) = &self.lambda_function {
+            if function.name.is_empty() || function.name == name {
+                return function.clone();
+            }
+        }
+        let captured = self
+            .captured_lambda_requests
+            .lock()
+            .expect("captured lambda requests mutex poisoned")
+            .iter()
+            .rev()
+            .find(|request| request.name == name)
+            .cloned();
+        if let Some(request) = captured {
+            return self.lambda_instance_for_request(&request);
+        }
+        LambdaFunctionInstance {
+            name: name.to_string(),
+            arn: format!("arn:aws:lambda:us-east-1:000000000000:function:{name}"),
+            package_type: "Zip".to_string(),
+            runtime: Some("python3.12".to_string()),
+            handler: Some("index.handler".to_string()),
+            memory_mb: 128,
+            timeout_seconds: 3,
+            role_arn: Some("arn:aws:iam::000000000000:role/ether-lambda".to_string()),
+            state: "Active".to_string(),
+            last_update_status: Some("Successful".to_string()),
+            status: "available".to_string(),
+        }
     }
 
     fn check_ecs_ensure(&self, key: &str) -> Result<(), EtherError> {
@@ -1518,6 +1809,296 @@ impl CloudProvisioner for RecordingCloudProvisioner {
         let call = format!("cloud.delete_ecs_service:{cluster}:{service_name}");
         self.calls.push(call.clone());
         self.check_ecs_delete(&format!("service:{cluster}:{service_name}"), &call)
+    }
+
+    fn ensure_opensearch_domain(
+        &self,
+        _endpoint_url: &str,
+        request: &OpensearchProvisionRequest,
+    ) -> Result<OpensearchDomain, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_opensearch_domain:{}",
+            request.domain_name
+        ));
+        self.captured_opensearch_requests
+            .lock()
+            .expect("captured opensearch requests mutex poisoned")
+            .push(request.clone());
+        if let Some(error) = &self.opensearch_ensure_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.opensearch_domain_for(request))
+    }
+
+    fn wait_until_opensearch_available(
+        &self,
+        _endpoint_url: &str,
+        request: &OpensearchProvisionRequest,
+    ) -> Result<OpensearchDomain, EtherError> {
+        self.calls.push(format!(
+            "cloud.wait_until_opensearch_available:{}",
+            request.domain_name
+        ));
+        if let Some(error) = &self.opensearch_ready_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.opensearch_domain_for(request))
+    }
+
+    fn describe_opensearch_domain(
+        &self,
+        _endpoint_url: &str,
+        domain_name: &str,
+    ) -> Result<Option<OpensearchDomain>, EtherError> {
+        self.calls
+            .push(format!("cloud.describe_opensearch_domain:{domain_name}"));
+        if let Some(error) = &self.opensearch_describe_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        if let Some(result) = &self.opensearch_describe_result {
+            return Ok(result.clone());
+        }
+        Ok(self
+            .opensearch_domain
+            .as_ref()
+            .filter(|domain| domain.domain_name == domain_name)
+            .cloned())
+    }
+
+    fn wait_until_opensearch_health(
+        &self,
+        health_endpoint_url: &str,
+        _timeout_ms: u64,
+    ) -> Result<(), EtherError> {
+        self.calls.push(format!(
+            "cloud.wait_until_opensearch_health:{health_endpoint_url}"
+        ));
+        if let Some(error) = &self.opensearch_health_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(())
+    }
+
+    fn delete_opensearch_domain(
+        &self,
+        _endpoint_url: &str,
+        domain_name: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_opensearch_domain:{domain_name}"));
+        if let Some(error) = &self.opensearch_delete_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(true)
+    }
+
+    fn ensure_api_gateway_api(
+        &self,
+        _endpoint_url: &str,
+        request: &ApiGatewayProvisionRequest,
+    ) -> Result<ApiGatewayApiInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_api_gateway_api:{}", request.api_id));
+        self.captured_api_gateway_api_requests
+            .lock()
+            .expect("captured api gateway api requests mutex poisoned")
+            .push(request.clone());
+        if let Some(error) = &self.api_gateway_api_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        if let Some(api) = &self.api_gateway_api {
+            return Ok(api.clone());
+        }
+        Ok(ApiGatewayApiInstance {
+            api_id: request.api_id.clone(),
+            name: request.name.clone(),
+            api_endpoint: Some(format!(
+                "http://localhost:4566/_aws/execute-api/{}",
+                request.api_id
+            )),
+            protocol_type: "HTTP".to_string(),
+            status: "available".to_string(),
+        })
+    }
+
+    fn ensure_api_gateway_integration(
+        &self,
+        _endpoint_url: &str,
+        request: &ApiGatewayIntegrationRequest,
+    ) -> Result<ApiGatewayIntegrationInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_api_gateway_integration:{}",
+            request.integration_uri
+        ));
+        let count = {
+            let mut guard = self
+                .captured_api_gateway_integration_requests
+                .lock()
+                .expect("captured api gateway integration requests mutex poisoned");
+            guard.push(request.clone());
+            guard.len()
+        };
+        if let Some(error) = &self.api_gateway_integration_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(ApiGatewayIntegrationInstance {
+            integration_id: format!("integ-{count}"),
+            integration_type: request.integration_type.clone(),
+            integration_uri: request.integration_uri.clone(),
+            integration_method: request.integration_method.clone(),
+            payload_format_version: request.payload_format_version.clone(),
+        })
+    }
+
+    fn ensure_api_gateway_route(
+        &self,
+        _endpoint_url: &str,
+        request: &ApiGatewayRouteRequest,
+    ) -> Result<ApiGatewayRouteInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_api_gateway_route:{}",
+            request.route_key
+        ));
+        let count = {
+            let mut guard = self
+                .captured_api_gateway_route_requests
+                .lock()
+                .expect("captured api gateway route requests mutex poisoned");
+            guard.push(request.clone());
+            guard.len()
+        };
+        if let Some(error) = &self.api_gateway_route_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(ApiGatewayRouteInstance {
+            route_id: format!("route-{count}"),
+            route_key: request.route_key.clone(),
+            target: request.target.clone(),
+        })
+    }
+
+    fn ensure_api_gateway_stage(
+        &self,
+        _endpoint_url: &str,
+        api_id: &str,
+        stage_name: &str,
+    ) -> Result<ApiGatewayStageInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_api_gateway_stage:{stage_name}"));
+        self.captured_api_gateway_stage_requests
+            .lock()
+            .expect("captured api gateway stage requests mutex poisoned")
+            .push((api_id.to_string(), stage_name.to_string()));
+        if let Some(error) = &self.api_gateway_stage_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(ApiGatewayStageInstance {
+            stage_name: stage_name.to_string(),
+            deployment_id: Some(format!("deploy-{api_id}")),
+            status: "available".to_string(),
+        })
+    }
+
+    fn wait_until_api_gateway_ready(
+        &self,
+        _endpoint_url: &str,
+        api_id: &str,
+        stage_name: &str,
+        _timeout_ms: u64,
+    ) -> Result<ApiGatewayStageInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.wait_until_api_gateway_ready:{api_id}:{stage_name}"
+        ));
+        if let Some(error) = &self.api_gateway_wait_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(ApiGatewayStageInstance {
+            stage_name: stage_name.to_string(),
+            deployment_id: Some(format!("deploy-{api_id}")),
+            status: "available".to_string(),
+        })
+    }
+
+    fn delete_api_gateway_api(
+        &self,
+        _endpoint_url: &str,
+        api_id: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_api_gateway_api:{api_id}"));
+        if let Some(error) = &self.api_gateway_delete_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(true)
+    }
+
+    fn ensure_lambda_function(
+        &self,
+        _endpoint_url: &str,
+        request: &LambdaFunctionRequest,
+    ) -> Result<LambdaFunctionInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_lambda_function:{}", request.name));
+        self.captured_lambda_requests
+            .lock()
+            .expect("captured lambda requests mutex poisoned")
+            .push(request.clone());
+        if let Some(error) = &self.lambda_ensure_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.lambda_instance_for_request(request))
+    }
+
+    fn wait_until_lambda_active(
+        &self,
+        _endpoint_url: &str,
+        function_name: &str,
+        _timeout_ms: u64,
+    ) -> Result<LambdaFunctionInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.wait_until_lambda_active:{function_name}"));
+        if let Some(error) = &self.lambda_active_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(self.lambda_instance_for_name(function_name))
+    }
+
+    fn invoke_lambda_function(
+        &self,
+        _endpoint_url: &str,
+        function_name: &str,
+        payload: &str,
+    ) -> Result<LambdaInvokeResult, EtherError> {
+        self.calls
+            .push(format!("cloud.invoke_lambda_function:{function_name}"));
+        self.captured_lambda_invocations
+            .lock()
+            .expect("captured lambda invocations mutex poisoned")
+            .push((function_name.to_string(), payload.to_string()));
+        if let Some(error) = &self.lambda_invoke_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        if let Some(result) = &self.lambda_invoke_result {
+            return Ok(result.clone());
+        }
+        Ok(LambdaInvokeResult {
+            status_code: 200,
+            payload: "{}".to_string(),
+            function_error: None,
+        })
+    }
+
+    fn delete_lambda_function(
+        &self,
+        _endpoint_url: &str,
+        function_name: &str,
+    ) -> Result<bool, EtherError> {
+        self.calls
+            .push(format!("cloud.delete_lambda_function:{function_name}"));
+        if let Some(error) = &self.lambda_delete_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(true)
     }
 }
 

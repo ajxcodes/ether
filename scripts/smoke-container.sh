@@ -20,11 +20,13 @@ PGVECTOR_SANDBOX=""
 CACHE_SANDBOX=""
 MESSAGING_SANDBOX=""
 ECS_SANDBOX=""
+OPENSEARCH_SANDBOX=""
+LAMBDA_SANDBOX=""
 
 cleanup() {
   status=$?
   set +e
-  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX" "$MESSAGING_SANDBOX" "$ECS_SANDBOX"; do
+  for sandbox_dir in "$SANDBOX" "$PG_SANDBOX" "$PGVECTOR_SANDBOX" "$CACHE_SANDBOX" "$MESSAGING_SANDBOX" "$ECS_SANDBOX" "$OPENSEARCH_SANDBOX" "$LAMBDA_SANDBOX"; do
     if [ -n "$sandbox_dir" ] && [ -d "$sandbox_dir" ] && [ -x "$BIN" ]; then
       (cd "$sandbox_dir" && "$BIN" down --json >/dev/null 2>&1)
       (cd "$sandbox_dir" && "$BIN" prune --all --json >/dev/null 2>&1)
@@ -45,6 +47,12 @@ cleanup() {
   fi
   if [ -n "$ECS_SANDBOX" ]; then
     rm -rf "$ECS_SANDBOX"
+  fi
+  if [ -n "$OPENSEARCH_SANDBOX" ]; then
+    rm -rf "$OPENSEARCH_SANDBOX"
+  fi
+  if [ -n "$LAMBDA_SANDBOX" ]; then
+    rm -rf "$LAMBDA_SANDBOX"
   fi
   if command -v docker >/dev/null 2>&1; then
     local container_names=""
@@ -67,8 +75,28 @@ cleanup() {
       echo "orphaned ecs smoke container remains" >&2
       status=1
     fi
+    if grep -Eq 'ministack-opensearch|ministack-opensearch-dashboards' <<<"$container_names"; then
+      echo "orphaned OpenSearch smoke container remains" >&2
+      status=1
+    fi
+    if grep -Eq 'ministack=lambda' <<<"$container_names"; then
+      echo "orphaned Lambda smoke container remains" >&2
+      status=1
+    fi
+    if [ -n "$(docker ps -aq --filter label=ministack=lambda 2>/dev/null || true)" ]; then
+      echo "orphaned Lambda smoke container remains" >&2
+      status=1
+    fi
     if grep -q 'ether-net-smokeecs' <<<"$network_names"; then
       echo "orphaned ecs smoke network remains" >&2
+      status=1
+    fi
+    if grep -q 'ether-net-smokeos' <<<"$network_names"; then
+      echo "orphaned OpenSearch smoke network remains" >&2
+      status=1
+    fi
+    if grep -q 'ether-net-smokeapi' <<<"$network_names"; then
+      echo "orphaned API Gateway/Lambda smoke network remains" >&2
       status=1
     fi
     if grep -q '^ether-net-' <<<"$network_names"; then
@@ -1053,5 +1081,228 @@ assert "ether-smokeecs/web" in data["removed_ecs_services"], data
 assert len(data["removed_ecs_tasks"]) == 2, data
 assert len(data["removed_ecs_task_definitions"]) == 2, data
 PY
+
+echo "==> OpenSearch real dataplane with Dashboards, _cluster/health and index/search smoke, down, and prune"
+OPENSEARCH_SANDBOX="$(mktemp -d)"
+cd "$OPENSEARCH_SANDBOX"
+unset DOCKER_HOST
+export ETHER_CONTAINER_SOCKET=/var/run/docker.sock
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "smokeos"
+startup_timeout_ms = 180000
+
+[cloud.ministack]
+port = 4566
+services = ["s3"]
+opensearch_base_port = 14772
+opensearch_dashboards_base_port = 15802
+
+[services.opensearch]
+enabled = true
+domain_name = "ether-smokeos-search"
+dashboards = true
+TOML
+run_capture opensearch-up up.json timeout 300 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+opensearch = data["services"]["opensearch"]
+assert opensearch["domain_name"] == "ether-smokeos-search", opensearch
+assert opensearch["endpoint_url"] == "http://127.0.0.1:14772", opensearch
+assert opensearch["dashboards_url"] == "http://127.0.0.1:15802", opensearch
+assert opensearch["status"] == "available" and opensearch["available"] is True, opensearch
+env = data["env"]
+assert env["OPENSEARCH_ENDPOINT"] == "http://127.0.0.1:14772", env
+assert env["OPENSEARCH_DASHBOARDS_URL"] == "http://127.0.0.1:15802", env
+assert data["nested"]["opensearch_dataplane"] is True, data["nested"]
+assert data["nested"]["opensearch_dashboards"] is True, data["nested"]
+assert data["nested"]["opensearch_dashboards_base_port"] == 15802, data["nested"]
+PY
+docker inspect ether-sandbox-smokeos-ministack > inspect.json
+python3 - inspect.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+for expected in [
+    "SERVICES=s3,opensearch",
+    "OPENSEARCH_BASE_PORT=14772",
+    "OPENSEARCH_DASHBOARDS_BASE_PORT=15802",
+    "OPENSEARCH_DATAPLANE=1",
+    "OPENSEARCH_DASHBOARDS=1",
+]:
+    assert expected in env, (expected, sorted(env))
+PY
+run_capture opensearch-smoke opensearch-smoke.out python3 "$REPO_ROOT/scripts/opensearch-smoke.py" --endpoint "http://127.0.0.1:14772"
+grep -q 'search hits' opensearch-smoke.out
+run_capture opensearch-status status.json "$BIN" status --json
+python3 - status.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True, resp
+assert resp["data"]["opensearch"]["status"] == "available", resp["data"]
+PY
+run_capture opensearch-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["opensearch"]["status"] == "deleted", resp["data"]
+PY
+python3 - .ether/sandboxes/smokeos.events.jsonl <<'PY'
+import json, sys
+
+kinds = [json.loads(line)["kind"] for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert "OPENSEARCH_PROVISIONED" in kinds and "OPENSEARCH_CLEANED" in kinds, kinds
+assert kinds.index("OPENSEARCH_PROVISIONED") < kinds.index("SEED_COMPLETED"), kinds
+assert kinds.index("OPENSEARCH_CLEANED") < kinds.index("SANDBOX_STOPPED"), kinds
+PY
+run_capture opensearch-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+assert "ether-smokeos-search" in resp["data"]["removed_opensearch_domains"], resp["data"]
+PY
+if docker ps -a --format '{{.Names}}' | grep -Eq 'ministack-opensearch|ether-sandbox-smokeos'; then
+  echo "orphaned OpenSearch smoke container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -q '^ether-net-smokeos$'; then
+  echo "orphaned OpenSearch smoke network remains" >&2
+  exit 1
+fi
+
+echo "==> Lambda Docker execution and API Gateway v2 Lambda proxy, down, and prune"
+LAMBDA_SANDBOX="$(mktemp -d)"
+cd "$LAMBDA_SANDBOX"
+unset DOCKER_HOST
+export ETHER_CONTAINER_SOCKET=/var/run/docker.sock
+cat > .ether.toml <<'TOML'
+[sandbox]
+name = "smokeapi"
+startup_timeout_ms = 240000
+
+[cloud.ministack]
+port = 4566
+services = ["s3"]
+
+[services.lambda]
+strict = true
+
+[[services.lambda.functions]]
+name = "echo"
+runtime = "python3.12"
+handler = "index.handler"
+inline_code = "import os\ndef handler(event, context):\n    return {'statusCode': 200, 'headers': {'content-type': 'text/plain'}, 'body': os.environ.get('ETHER_SMOKE', 'missing')}\n"
+env = { ETHER_SMOKE = "docker-ok" }
+warm = true
+
+[services.api_gateway]
+name = "ether-smoke-api"
+stage_name = "dev"
+
+[[services.api_gateway.routes]]
+route_key = "GET /hello"
+lambda = "echo"
+TOML
+run_capture lambda-up up.json timeout 360 "$BIN" up --json
+python3 - up.json <<'PY'
+import json, re, sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+assert "docker-ok" not in raw, raw
+resp = json.loads(raw)
+assert resp["ok"] is True and resp["command"] == "up", resp
+data = resp["data"]
+lam = data["services"]["lambda"]["functions"][0]
+assert lam["name"] == "echo" and lam["package_type"] == "Zip", lam
+assert lam["status"] == "available" and lam["available"] is True, lam
+assert lam["arn"].startswith("arn:aws:lambda:"), lam
+api = data["services"]["api_gateway"]
+assert api["stage_name"] == "dev" and api["status"] == "available", api
+assert re.fullmatch(r"[0-9a-f]{8}", api["api_id"]), api
+assert api["base_url"] == f"http://localhost:4566/_aws/execute-api/{api['api_id']}/dev", api
+assert api["routes"][0]["route_key"] == "GET /hello", api["routes"]
+assert api["routes"][0]["url"] == api["base_url"] + "/hello", api["routes"]
+env = data["env"]
+assert env["API_BASE_URL"] == api["base_url"], env
+assert env["API_ID"] == api["api_id"] and env["API_STAGE"] == "dev", env
+assert env["LAMBDA_ECHO_NAME"] == "echo" and env["LAMBDA_ECHO_ARN"] == lam["arn"], env
+assert data["nested"]["lambda_executor"] == "docker", data["nested"]
+assert data["nested"]["lambda_strict"] is True, data["nested"]
+assert "OPENSEARCH_ENDPOINT" not in env, env
+PY
+docker inspect ether-sandbox-smokeapi-ministack > inspect.json
+python3 - inspect.json <<'PY'
+import json, sys
+
+container = json.load(open(sys.argv[1], encoding="utf-8"))[0]
+env = set(container["Config"]["Env"])
+services = [item.split("=", 1)[1].split(",") for item in env if item.startswith("SERVICES=")][0]
+assert "lambda" in services and "apigateway" in services, services
+assert "LAMBDA_EXECUTOR=docker" in env, sorted(env)
+assert "LAMBDA_STRICT=1" in env, sorted(env)
+PY
+run_capture lambda-apigw-smoke lambda-apigw-smoke.out python3 "$REPO_ROOT/scripts/lambda-apigw-smoke.py" \
+  --up up.json --function echo --route /hello --expected-body docker-ok
+if [ -z "$(docker ps -aq --filter label=ministack=lambda --filter label=ministack.instance=smokeapi:4566)" ]; then
+  echo "expected Docker Lambda execution container was not observed" >&2
+  exit 1
+fi
+run_capture lambda-status status.json "$BIN" status --json
+python3 - status.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True, resp
+assert resp["data"]["api_gateway"]["status"] == "available", resp["data"]
+assert resp["data"]["lambda"]["functions"][0]["status"] == "available", resp["data"]
+PY
+run_capture lambda-down down.json "$BIN" down --json
+python3 - down.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "down", resp
+assert resp["data"]["api_gateway"]["status"] == "deleted", resp["data"]
+assert resp["data"]["lambda"]["functions"][0]["status"] == "deleted", resp["data"]
+PY
+python3 - .ether/sandboxes/smokeapi.events.jsonl <<'PY'
+import json, sys
+
+kinds = [json.loads(line)["kind"] for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert kinds.index("LAMBDA_PROVISIONED") < kinds.index("API_GATEWAY_PROVISIONED") < kinds.index("SEED_COMPLETED"), kinds
+assert kinds.index("API_GATEWAY_CLEANED") < kinds.index("LAMBDA_CLEANED") < kinds.index("SANDBOX_STOPPED"), kinds
+PY
+run_capture lambda-prune prune.json "$BIN" prune --all --json
+python3 - prune.json <<'PY'
+import json, sys
+
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["ok"] is True and resp["command"] == "prune", resp
+data = resp["data"]
+assert len(data["removed_api_gateway_apis"]) == 1, data
+assert data["removed_lambda_functions"] == ["echo"], data
+PY
+if docker ps -a --format '{{.Names}}' | grep -Eq '^ministack-opensearch|^ether-sandbox-smokeapi'; then
+  echo "orphaned API Gateway/Lambda smoke container remains" >&2
+  exit 1
+fi
+if [ -n "$(docker ps -aq --filter label=ministack=lambda --filter label=ministack.instance=smokeapi:4566)" ]; then
+  echo "orphaned lambda smoke container remains" >&2
+  exit 1
+fi
+if docker network ls --format '{{.Name}}' | grep -q '^ether-net-smokeapi$'; then
+  echo "orphaned API Gateway/Lambda smoke network remains" >&2
+  exit 1
+fi
 
 echo "Container smoke passed"

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    CacheInstanceRecord, CacheStatusReport, EcsRecord, EtherError, PortBinding, RdsInstanceRecord,
+    ApiGatewayRecord, CacheInstanceRecord, CacheStatusReport, EcsRecord, EtherError, LambdaRecord,
+    OpensearchDomainRecord, OpensearchStatusReport, PortBinding, RdsInstanceRecord,
     ResourcesRecord,
 };
 
@@ -152,6 +153,9 @@ pub struct SandboxRecord {
     pub memcached: Option<CacheInstanceRecord>,
     pub resources: ResourcesRecord,
     pub ecs: EcsRecord,
+    pub opensearch: Option<OpensearchDomainRecord>,
+    pub api_gateway: Option<ApiGatewayRecord>,
+    pub lambda: LambdaRecord,
 }
 
 impl SandboxRecord {
@@ -178,6 +182,9 @@ impl SandboxRecord {
             memcached: None,
             resources: ResourcesRecord::default(),
             ecs: EcsRecord::default(),
+            opensearch: None,
+            api_gateway: None,
+            lambda: LambdaRecord::default(),
         }
     }
 
@@ -258,6 +265,21 @@ impl SandboxRecord {
         self
     }
 
+    pub fn with_opensearch(mut self, opensearch: Option<OpensearchDomainRecord>) -> Self {
+        self.opensearch = opensearch;
+        self
+    }
+
+    pub fn with_api_gateway(mut self, api_gateway: Option<ApiGatewayRecord>) -> Self {
+        self.api_gateway = api_gateway;
+        self
+    }
+
+    pub fn with_lambda(mut self, lambda: LambdaRecord) -> Self {
+        self.lambda = lambda;
+        self
+    }
+
     pub fn with_timestamps(
         mut self,
         started_at_unix_secs: Option<u64>,
@@ -293,6 +315,9 @@ pub struct SandboxStatusReport {
     pub memcached: Option<CacheStatusReport>,
     pub resources: ResourcesRecord,
     pub ecs: EcsRecord,
+    pub opensearch: Option<OpensearchStatusReport>,
+    pub api_gateway: Option<ApiGatewayRecord>,
+    pub lambda: LambdaRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -488,3 +488,41 @@ fn readme_documents_ecs_configuration_operations_and_lifecycle() {
     assert!(!readme.contains("TBD"), "README.md must not contain TBD");
     assert!(!readme.contains("..."), "README.md must not contain ...");
 }
+
+#[test]
+fn readme_documents_opensearch_api_gateway_and_lambda_docker_execution() {
+    let readme = read_repo_file("README.md");
+    for token in [
+        "[services.opensearch]",
+        "CreateDomain",
+        "DescribeDomain",
+        "DeleteDomain",
+        "_cluster/health",
+        "OPENSEARCH_ENDPOINT",
+        "OPENSEARCH_DASHBOARDS_URL",
+        "[services.api_gateway]",
+        "CreateApi",
+        "CreateIntegration",
+        "CreateRoute",
+        "CreateStage",
+        "ms-custom-id",
+        "API_BASE_URL",
+        "[services.lambda]",
+        "CreateFunction",
+        "DeleteFunction",
+        "LAMBDA_EXECUTOR",
+        "LAMBDA_STRICT",
+        "LAMBDA_",
+        "OPENSEARCH_PROVISIONED",
+        "API_GATEWAY_PROVISIONED",
+        "LAMBDA_PROVISIONED",
+        "removed_opensearch_domains",
+        "removed_api_gateway_apis",
+        "removed_lambda_functions",
+    ] {
+        assert!(readme.contains(token), "README.md must contain {token:?}");
+    }
+    assert!(!readme.contains("TODO"), "README.md must not contain TODO");
+    assert!(!readme.contains("TBD"), "README.md must not contain TBD");
+    assert!(!readme.contains("..."), "README.md must not contain ...");
+}

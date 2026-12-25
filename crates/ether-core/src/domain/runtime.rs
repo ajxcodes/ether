@@ -73,6 +73,9 @@ pub struct PruneReport {
     pub removed_ecs_services: Vec<String>,
     pub removed_ecs_tasks: Vec<String>,
     pub removed_ecs_task_definitions: Vec<String>,
+    pub removed_opensearch_domains: Vec<String>,
+    pub removed_api_gateway_apis: Vec<String>,
+    pub removed_lambda_functions: Vec<String>,
 }
 
 impl PruneReport {
@@ -93,6 +96,9 @@ impl PruneReport {
             removed_ecs_services: Vec::new(),
             removed_ecs_tasks: Vec::new(),
             removed_ecs_task_definitions: Vec::new(),
+            removed_opensearch_domains: Vec::new(),
+            removed_api_gateway_apis: Vec::new(),
+            removed_lambda_functions: Vec::new(),
         }
     }
 
@@ -113,6 +119,9 @@ impl PruneReport {
             removed_ecs_services: Vec::new(),
             removed_ecs_tasks: Vec::new(),
             removed_ecs_task_definitions: Vec::new(),
+            removed_opensearch_domains: Vec::new(),
+            removed_api_gateway_apis: Vec::new(),
+            removed_lambda_functions: Vec::new(),
         }
     }
 
@@ -158,6 +167,24 @@ impl PruneReport {
         self.removed_ecs_services = removed_ecs_services;
         self.removed_ecs_tasks = removed_ecs_tasks;
         self.removed_ecs_task_definitions = removed_ecs_task_definitions;
+        self
+    }
+
+    pub fn with_removed_opensearch_domains(
+        mut self,
+        removed_opensearch_domains: Vec<String>,
+    ) -> Self {
+        self.removed_opensearch_domains = removed_opensearch_domains;
+        self
+    }
+
+    pub fn with_removed_api_gateway_apis(mut self, removed_api_gateway_apis: Vec<String>) -> Self {
+        self.removed_api_gateway_apis = removed_api_gateway_apis;
+        self
+    }
+
+    pub fn with_removed_lambda_functions(mut self, removed_lambda_functions: Vec<String>) -> Self {
+        self.removed_lambda_functions = removed_lambda_functions;
         self
     }
 }
