@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use crate::domain::{
     CacheEndpoint, CacheInstance, CacheProvisionRequest, ContainerInstance, ContainerSpec,
-    ContainerStatus, EtherError, EventBusInstance, EventBusRequest, EventRuleInstance,
-    EventRuleRequest, EventTargetInstance, EventTargetRequest, ExecuteSqlRequest, ImageInfo,
-    LifecycleEvent, LifecycleEventKind, NestedContainerSupport, NetworkId, PruneReport,
-    QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest, RuntimeCapabilities,
-    RuntimeHealthReport, RuntimeSocketMount, RuntimeStatus, SandboxId, SandboxRecord,
-    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
-    TopicRequest, MINISTACK_SOCKET_TARGET,
+    ContainerStatus, EcsClusterInstance, EcsContainerDefinitionRequest, EcsContainerInstance,
+    EcsLaunchRequest, EcsNetworkMode, EcsPortBinding, EcsServiceInstance,
+    EcsTaskDefinitionInstance, EcsTaskDefinitionRequest, EcsTaskInstance, EtherError,
+    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
+    EventTargetRequest, ExecuteSqlRequest, ImageInfo, LifecycleEvent, LifecycleEventKind,
+    NestedContainerSupport, NetworkId, PruneReport, QueueInstance, QueueRequest, RdsInstance,
+    RdsProvisionRequest, RuntimeCapabilities, RuntimeHealthReport, RuntimeSocketMount,
+    RuntimeStatus, SandboxId, SandboxRecord, SecretInstance, SecretRequest, SubscriptionInstance,
+    SubscriptionRequest, TopicInstance, TopicRequest, MINISTACK_SOCKET_TARGET,
 };
 use crate::ports::{
     Clock, CloudProvisioner, ContainerRuntime, EventSink, SandboxStateRepository, WorkspaceFiles,
@@ -63,6 +65,8 @@ pub struct RecordingRuntime {
     prune_report: PruneReport,
     prune_network_ids: Vec<NetworkId>,
     nested_support: NestedSupportFixture,
+    list_error_call: Option<usize>,
+    list_calls: Arc<Mutex<usize>>,
     captured_spec: Arc<Mutex<Option<ContainerSpec>>>,
     captured_network_labels: Arc<Mutex<Option<BTreeMap<String, String>>>>,
 }
@@ -94,9 +98,16 @@ impl RecordingRuntime {
                 RuntimeSocketMount::new("/tmp/fake-runtime.sock", MINISTACK_SOCKET_TARGET, false)
                     .expect("valid default nested socket mount"),
             ),
+            list_error_call: None,
+            list_calls: Arc::new(Mutex::new(0)),
             captured_spec: Arc::new(Mutex::new(None)),
             captured_network_labels: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_list_error_on_call(mut self, call_index: usize) -> Self {
+        self.list_error_call = Some(call_index);
+        self
     }
 
     pub fn with_nested_mount(mut self, mount: RuntimeSocketMount) -> Self {
@@ -225,6 +236,15 @@ impl ContainerRuntime for RecordingRuntime {
 
     async fn list_containers(&self) -> Result<Vec<ContainerStatus>, EtherError> {
         self.calls.push("runtime.list_containers");
+        let index = {
+            let mut guard = self.list_calls.lock().expect("list calls mutex poisoned");
+            let index = *guard;
+            *guard += 1;
+            index
+        };
+        if self.list_error_call == Some(index) {
+            return Err(EtherError::Runtime("list containers failed".to_string()));
+        }
         Ok(self.list_statuses.clone())
     }
 
@@ -355,6 +375,16 @@ pub struct RecordingCloudProvisioner {
     captured_event_bus_requests: Arc<Mutex<Vec<EventBusRequest>>>,
     captured_event_rule_requests: Arc<Mutex<Vec<EventRuleRequest>>>,
     captured_event_target_requests: Arc<Mutex<Vec<EventTargetRequest>>>,
+    ecs_ensure_error: Option<(String, String)>,
+    ecs_launch_error: Option<(String, String)>,
+    ecs_wait_error: Option<String>,
+    ecs_delete_error: Option<(String, String)>,
+    ecs_delete_not_found: bool,
+    ecs_tasks: Option<Vec<EcsTaskInstance>>,
+    captured_ecs_task_definition_requests: Arc<Mutex<Vec<EcsTaskDefinitionRequest>>>,
+    captured_ecs_launch_requests: Arc<Mutex<Vec<EcsLaunchRequest>>>,
+    captured_ecs_cluster_names: Arc<Mutex<Vec<String>>>,
+    captured_ecs_deletes: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingCloudProvisioner {
@@ -388,6 +418,16 @@ impl RecordingCloudProvisioner {
             captured_event_bus_requests: Arc::new(Mutex::new(Vec::new())),
             captured_event_rule_requests: Arc::new(Mutex::new(Vec::new())),
             captured_event_target_requests: Arc::new(Mutex::new(Vec::new())),
+            ecs_ensure_error: None,
+            ecs_launch_error: None,
+            ecs_wait_error: None,
+            ecs_delete_error: None,
+            ecs_delete_not_found: false,
+            ecs_tasks: None,
+            captured_ecs_task_definition_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_ecs_launch_requests: Arc::new(Mutex::new(Vec::new())),
+            captured_ecs_cluster_names: Arc::new(Mutex::new(Vec::new())),
+            captured_ecs_deletes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -559,6 +599,221 @@ impl RecordingCloudProvisioner {
             }
         }
         Ok(())
+    }
+
+    pub fn with_ecs_ensure_error(
+        mut self,
+        operation_key: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.ecs_ensure_error = Some((operation_key.into(), error.into()));
+        self
+    }
+
+    pub fn with_ecs_launch_error(
+        mut self,
+        family: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.ecs_launch_error = Some((family.into(), error.into()));
+        self
+    }
+
+    pub fn with_ecs_wait_error(mut self, error: impl Into<String>) -> Self {
+        self.ecs_wait_error = Some(error.into());
+        self
+    }
+
+    pub fn with_ecs_delete_error(
+        mut self,
+        key: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.ecs_delete_error = Some((key.into(), error.into()));
+        self
+    }
+
+    pub fn with_ecs_delete_not_found(mut self) -> Self {
+        self.ecs_delete_not_found = true;
+        self
+    }
+
+    pub fn with_ecs_tasks(mut self, tasks: Vec<EcsTaskInstance>) -> Self {
+        self.ecs_tasks = Some(tasks);
+        self
+    }
+
+    pub fn captured_ecs_task_definition_requests(&self) -> Vec<EcsTaskDefinitionRequest> {
+        self.captured_ecs_task_definition_requests
+            .lock()
+            .expect("captured ecs task definition requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_ecs_launch_requests(&self) -> Vec<EcsLaunchRequest> {
+        self.captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_ecs_cluster_names(&self) -> Vec<String> {
+        self.captured_ecs_cluster_names
+            .lock()
+            .expect("captured ecs cluster names mutex poisoned")
+            .clone()
+    }
+
+    pub fn captured_ecs_deletes(&self) -> Vec<String> {
+        self.captured_ecs_deletes
+            .lock()
+            .expect("captured ecs deletes mutex poisoned")
+            .clone()
+    }
+
+    fn check_ecs_ensure(&self, key: &str) -> Result<(), EtherError> {
+        if let Some((expected, error)) = &self.ecs_ensure_error {
+            if expected == key {
+                return Err(EtherError::Runtime(error.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ecs_launch(&self, family: &str) -> Result<(), EtherError> {
+        if let Some((expected, error)) = &self.ecs_launch_error {
+            if expected == family {
+                return Err(EtherError::Runtime(error.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ecs_wait(&self) -> Result<(), EtherError> {
+        if let Some(error) = &self.ecs_wait_error {
+            return Err(EtherError::Runtime(error.clone()));
+        }
+        Ok(())
+    }
+
+    fn check_ecs_delete(&self, key: &str, call: &str) -> Result<bool, EtherError> {
+        self.captured_ecs_deletes
+            .lock()
+            .expect("captured ecs deletes mutex poisoned")
+            .push(call.to_string());
+        if let Some((expected, error)) = &self.ecs_delete_error {
+            if expected == key {
+                return Err(EtherError::Runtime(error.clone()));
+            }
+        }
+        Ok(!self.ecs_delete_not_found)
+    }
+
+    fn ecs_family_for_launch(request: &EcsLaunchRequest) -> String {
+        if let Some(name) = &request.service_name {
+            return name.clone();
+        }
+        request
+            .task_definition
+            .rsplit('/')
+            .next()
+            .unwrap_or(&request.task_definition)
+            .split(':')
+            .next()
+            .unwrap_or(&request.task_definition)
+            .to_string()
+    }
+
+    fn ecs_tasks_for_launch(&self, request: &EcsLaunchRequest) -> Vec<EcsTaskInstance> {
+        if let Some(tasks) = &self.ecs_tasks {
+            return tasks.clone();
+        }
+        let family = Self::ecs_family_for_launch(request);
+        let definition = self
+            .captured_ecs_task_definition_requests
+            .lock()
+            .expect("captured ecs task definition requests mutex poisoned")
+            .iter()
+            .rev()
+            .find(|definition| definition.family == family)
+            .cloned();
+        let containers: Vec<EcsContainerDefinitionRequest> = definition
+            .map(|definition| definition.containers)
+            .unwrap_or_else(|| {
+                vec![EcsContainerDefinitionRequest {
+                    name: family.clone(),
+                    image: "redis:7-alpine".to_string(),
+                    command: Vec::new(),
+                    environment: Vec::new(),
+                    secrets: Vec::new(),
+                    ports: Vec::new(),
+                    essential: true,
+                    health_check: None,
+                }]
+            });
+        let base_index = self
+            .captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .iter()
+            .filter(|item| Self::ecs_family_for_launch(item) == family)
+            .count()
+            .saturating_sub(1);
+        let mut tasks = Vec::new();
+        for offset in 0..usize::from(request.desired_count.max(1)) {
+            let index = base_index + offset;
+            let arn = format!(
+                "arn:aws:ecs:us-east-1:000000000000:task/{}/{}-{}",
+                request.cluster, family, index
+            );
+            let private_ip = if request.network_mode == EcsNetworkMode::Awsvpc {
+                Some(format!("172.18.0.{}", index + 10))
+            } else {
+                None
+            };
+            let container_instances = containers
+                .iter()
+                .map(|container| EcsContainerInstance {
+                    name: container.name.clone(),
+                    arn: Some(format!(
+                        "arn:aws:ecs:us-east-1:000000000000:container/{}/{}-{}/{}",
+                        request.cluster, family, index, container.name
+                    )),
+                    runtime_id: Some(format!("runtime-{family}-{index}-{}", container.name)),
+                    last_status: "RUNNING".to_string(),
+                    health_status: Some("UNKNOWN".to_string()),
+                    exit_code: None,
+                    private_ip: if request.network_mode == EcsNetworkMode::Awsvpc {
+                        private_ip.clone()
+                    } else {
+                        None
+                    },
+                    ports: container
+                        .ports
+                        .iter()
+                        .map(|port| EcsPortBinding {
+                            container_port: *port,
+                            host_port: if request.network_mode == EcsNetworkMode::Bridge {
+                                Some(*port)
+                            } else {
+                                None
+                            },
+                        })
+                        .collect(),
+                })
+                .collect();
+            tasks.push(EcsTaskInstance {
+                arn,
+                task_definition_arn: request.task_definition.clone(),
+                last_status: "RUNNING".to_string(),
+                desired_status: "RUNNING".to_string(),
+                stop_code: None,
+                stopped_reason: None,
+                private_ip,
+                containers: container_instances,
+            });
+        }
+        tasks
     }
 
     fn check_resource_delete(&self, key: &str) -> Result<bool, EtherError> {
@@ -1030,6 +1285,239 @@ impl CloudProvisioner for RecordingCloudProvisioner {
         self.calls
             .push(format!("cloud.delete_event_target:{bus}/{rule}/{id}"));
         self.check_resource_delete(&format!("event_target:{bus}/{rule}/{id}"))
+    }
+
+    fn ensure_ecs_cluster(
+        &self,
+        _endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<EcsClusterInstance, EtherError> {
+        self.calls
+            .push(format!("cloud.ensure_ecs_cluster:{cluster_name}"));
+        self.captured_ecs_cluster_names
+            .lock()
+            .expect("captured ecs cluster names mutex poisoned")
+            .push(cluster_name.to_string());
+        self.check_ecs_ensure(&format!("cluster:{cluster_name}"))?;
+        Ok(EcsClusterInstance {
+            name: cluster_name.to_string(),
+            arn: format!("arn:aws:ecs:us-east-1:000000000000:cluster/{cluster_name}"),
+            status: "ACTIVE".to_string(),
+        })
+    }
+
+    fn delete_ecs_cluster(
+        &self,
+        _endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<bool, EtherError> {
+        let call = format!("cloud.delete_ecs_cluster:{cluster_name}");
+        self.calls.push(call.clone());
+        self.check_ecs_delete(&format!("cluster:{cluster_name}"), &call)
+    }
+
+    fn ensure_ecs_task_definition(
+        &self,
+        _endpoint_url: &str,
+        request: &EcsTaskDefinitionRequest,
+    ) -> Result<EcsTaskDefinitionInstance, EtherError> {
+        self.calls.push(format!(
+            "cloud.ensure_ecs_task_definition:{}",
+            request.family
+        ));
+        self.captured_ecs_task_definition_requests
+            .lock()
+            .expect("captured ecs task definition requests mutex poisoned")
+            .push(request.clone());
+        self.check_ecs_ensure(&format!("task_definition:{}", request.family))?;
+        let revision = self
+            .captured_ecs_task_definition_requests
+            .lock()
+            .expect("captured ecs task definition requests mutex poisoned")
+            .iter()
+            .filter(|item| item.family == request.family)
+            .count() as u32;
+        Ok(EcsTaskDefinitionInstance {
+            family: request.family.clone(),
+            revision: revision.max(1),
+            arn: format!(
+                "arn:aws:ecs:us-east-1:000000000000:task-definition/{}:{}",
+                request.family,
+                revision.max(1)
+            ),
+            status: "ACTIVE".to_string(),
+        })
+    }
+
+    fn deregister_ecs_task_definition(
+        &self,
+        _endpoint_url: &str,
+        task_definition_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let call = format!("cloud.deregister_ecs_task_definition:{task_definition_arn}");
+        self.calls.push(call.clone());
+        self.check_ecs_delete(&format!("task_definition:{task_definition_arn}"), &call)
+    }
+
+    fn run_ecs_tasks(
+        &self,
+        _endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        let family = Self::ecs_family_for_launch(request);
+        self.calls.push(format!(
+            "cloud.run_ecs_tasks:{family}:{}",
+            request.desired_count
+        ));
+        self.captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .push(request.clone());
+        self.check_ecs_launch(&family)?;
+        Ok(self.ecs_tasks_for_launch(request))
+    }
+
+    fn wait_until_ecs_tasks_running(
+        &self,
+        _endpoint_url: &str,
+        cluster: &str,
+        task_arns: &[String],
+        _timeout_ms: u64,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        self.calls.push(format!(
+            "cloud.wait_until_ecs_tasks_running:{cluster}:{}",
+            task_arns.len()
+        ));
+        self.check_ecs_wait()?;
+        let requests = self
+            .captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .clone();
+        if let Some(launch) = requests.iter().rev().find(|launch| {
+            let tasks = self.ecs_tasks_for_launch(launch);
+            tasks.iter().any(|task| task_arns.contains(&task.arn))
+        }) {
+            let mut tasks = self.ecs_tasks_for_launch(launch);
+            tasks.retain(|task| task_arns.contains(&task.arn));
+            return Ok(tasks);
+        }
+        Ok(self.ecs_tasks.clone().unwrap_or_default())
+    }
+
+    fn ensure_ecs_service(
+        &self,
+        _endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<EcsServiceInstance, EtherError> {
+        let family = Self::ecs_family_for_launch(request);
+        let name = request
+            .service_name
+            .clone()
+            .unwrap_or_else(|| family.clone());
+        self.calls.push(format!(
+            "cloud.ensure_ecs_service:{family}:{}",
+            request.desired_count
+        ));
+        self.captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .push(request.clone());
+        self.check_ecs_ensure(&format!("service:{family}"))?;
+        self.check_ecs_launch(&family)?;
+        Ok(EcsServiceInstance {
+            name: name.clone(),
+            arn: format!(
+                "arn:aws:ecs:us-east-1:000000000000:service/{}/{}",
+                request.cluster, name
+            ),
+            task_definition_arn: request.task_definition.clone(),
+            status: "ACTIVE".to_string(),
+            desired_count: request.desired_count,
+            running_count: request.desired_count,
+            pending_count: 0,
+        })
+    }
+
+    fn wait_until_ecs_service_ready(
+        &self,
+        _endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+        _task_definition_arn: &str,
+        desired_count: u16,
+        _timeout_ms: u64,
+    ) -> Result<(EcsServiceInstance, Vec<EcsTaskInstance>), EtherError> {
+        self.calls.push(format!(
+            "cloud.wait_until_ecs_service_ready:{cluster}:{service_name}:{desired_count}"
+        ));
+        self.check_ecs_wait()?;
+        let requests = self
+            .captured_ecs_launch_requests
+            .lock()
+            .expect("captured ecs launch requests mutex poisoned")
+            .clone();
+        let launch = requests
+            .iter()
+            .rev()
+            .find(|launch| {
+                launch
+                    .service_name
+                    .as_deref()
+                    .map(|name| name == service_name)
+                    .unwrap_or(false)
+            })
+            .cloned();
+        let (task_definition_arn, tasks) = match launch {
+            Some(launch) => (
+                launch.task_definition.clone(),
+                self.ecs_tasks_for_launch(&launch)
+                    .into_iter()
+                    .take(usize::from(desired_count))
+                    .collect(),
+            ),
+            None => (
+                String::new(),
+                self.ecs_tasks
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(usize::from(desired_count))
+                    .collect(),
+            ),
+        };
+        let service = EcsServiceInstance {
+            name: service_name.to_string(),
+            arn: format!("arn:aws:ecs:us-east-1:000000000000:service/{cluster}/{service_name}"),
+            task_definition_arn,
+            status: "ACTIVE".to_string(),
+            desired_count,
+            running_count: desired_count,
+            pending_count: 0,
+        };
+        Ok((service, tasks))
+    }
+
+    fn stop_ecs_task(
+        &self,
+        _endpoint_url: &str,
+        cluster: &str,
+        task_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let call = format!("cloud.stop_ecs_task:{cluster}:{task_arn}");
+        self.calls.push(call.clone());
+        self.check_ecs_delete(&format!("task:{cluster}:{task_arn}"), &call)
+    }
+
+    fn delete_ecs_service(
+        &self,
+        _endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+    ) -> Result<bool, EtherError> {
+        let call = format!("cloud.delete_ecs_service:{cluster}:{service_name}");
+        self.calls.push(call.clone());
+        self.check_ecs_delete(&format!("service:{cluster}:{service_name}"), &call)
     }
 }
 

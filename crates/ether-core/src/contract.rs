@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     ministack_endpoint_url, normalize_env_key, CacheEndpoint, CacheEngine, DatabaseEngine,
-    EtherError, ResourcesRecord, SandboxId, LOCAL_DUMMY_SECRET_VALUE,
+    EcsRecord, EtherError, ResourcesRecord, SandboxId, LOCAL_DUMMY_SECRET_VALUE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +420,56 @@ pub fn resource_environment_pairs(record: &ResourcesRecord) -> Vec<(String, Stri
     pairs
 }
 
+pub fn ecs_environment_pairs(record: &EcsRecord) -> Vec<(String, String)> {
+    if record.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    if let Some(cluster) = &record.cluster {
+        pairs.push(("ECS_CLUSTER".to_string(), cluster.name.clone()));
+        pairs.push(("ECS_CLUSTER_ARN".to_string(), cluster.arn.clone()));
+    }
+    for task_definition in &record.task_definitions {
+        let key = normalize_env_key(&task_definition.family);
+        pairs.push((
+            format!("ECS_TASK_DEFINITION_{key}"),
+            task_definition.arn.clone(),
+        ));
+        let service = record
+            .services
+            .iter()
+            .find(|service| service.family == task_definition.family);
+        let tasks: Vec<_> = record
+            .tasks
+            .iter()
+            .filter(|task| task.family == task_definition.family)
+            .collect();
+        let first_task = tasks.first().copied();
+        let first_url = first_task
+            .and_then(|task| task.containers.first())
+            .and_then(|container| container.ports.first())
+            .and_then(|port| port.url.clone());
+        if let Some(service) = service {
+            pairs.push((format!("ECS_SERVICE_{key}"), service.name.clone()));
+            pairs.push((format!("ECS_SERVICE_{key}_ARN"), service.arn.clone()));
+            if let Some(task) = first_task {
+                pairs.push((format!("ECS_TASK_{key}_ARN"), task.arn.clone()));
+            }
+            if let Some(url) = first_url.clone() {
+                pairs.push((format!("ECS_SERVICE_URL_{key}"), url));
+            }
+        } else {
+            if let Some(task) = first_task {
+                pairs.push((format!("ECS_TASK_{key}_ARN"), task.arn.clone()));
+            }
+            if let Some(url) = first_url {
+                pairs.push((format!("ECS_TASK_URL_{key}"), url));
+            }
+        }
+    }
+    pairs
+}
+
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.as_bytes() {
@@ -819,5 +869,145 @@ mod tests {
             }
             assert!(!value.contains("super-secret"));
         }
+    }
+
+    #[test]
+    fn ecs_env_bindings_order_identifiers_and_service_urls() {
+        use crate::domain::{
+            EcsClusterRecord, EcsContainerRecord, EcsPortRecord, EcsRecord, EcsServiceRecord,
+            EcsTaskDefinitionRecord, EcsTaskRecord,
+        };
+        assert!(ecs_environment_pairs(&EcsRecord::default()).is_empty());
+        let mut record = EcsRecord {
+            cluster: Some(EcsClusterRecord {
+                name: "cluster".to_string(),
+                arn: "cluster-arn".to_string(),
+                status: "available".to_string(),
+            }),
+            task_definitions: vec![
+                EcsTaskDefinitionRecord {
+                    family: "worker".to_string(),
+                    revision: 1,
+                    arn: "td-worker".to_string(),
+                    status: "available".to_string(),
+                },
+                EcsTaskDefinitionRecord {
+                    family: "web-app".to_string(),
+                    revision: 1,
+                    arn: "td-web".to_string(),
+                    status: "available".to_string(),
+                },
+            ],
+            services: vec![EcsServiceRecord {
+                family: "web-app".to_string(),
+                name: "web-app".to_string(),
+                arn: "svc-web".to_string(),
+                task_definition: "td-web".to_string(),
+                desired_count: 1,
+                running_count: 1,
+                pending_count: 0,
+                status: "available".to_string(),
+            }],
+            tasks: vec![
+                EcsTaskRecord {
+                    family: "worker".to_string(),
+                    arn: "task-worker".to_string(),
+                    task_definition: "td-worker".to_string(),
+                    service_arn: None,
+                    last_status: "RUNNING".to_string(),
+                    desired_status: "RUNNING".to_string(),
+                    status: "available".to_string(),
+                    containers: vec![EcsContainerRecord {
+                        name: "worker".to_string(),
+                        image: "redis".to_string(),
+                        arn: None,
+                        runtime_id: None,
+                        last_status: "RUNNING".to_string(),
+                        health_status: None,
+                        exit_code: None,
+                        private_ip: None,
+                        ports: vec![EcsPortRecord {
+                            container_port: 18081,
+                            host_port: Some(18081),
+                            url: Some("http://127.0.0.1:18081".to_string()),
+                        }],
+                    }],
+                },
+                EcsTaskRecord {
+                    family: "web-app".to_string(),
+                    arn: "task-web".to_string(),
+                    task_definition: "td-web".to_string(),
+                    service_arn: Some("svc-web".to_string()),
+                    last_status: "RUNNING".to_string(),
+                    desired_status: "RUNNING".to_string(),
+                    status: "available".to_string(),
+                    containers: vec![EcsContainerRecord {
+                        name: "web".to_string(),
+                        image: "redis".to_string(),
+                        arn: None,
+                        runtime_id: None,
+                        last_status: "RUNNING".to_string(),
+                        health_status: None,
+                        exit_code: None,
+                        private_ip: None,
+                        ports: vec![EcsPortRecord {
+                            container_port: 18080,
+                            host_port: Some(18080),
+                            url: Some("http://127.0.0.1:18080".to_string()),
+                        }],
+                    }],
+                },
+            ],
+        };
+        record.sort_canonical();
+        let pairs = ecs_environment_pairs(&record);
+        assert_eq!(
+            pairs,
+            vec![
+                ("ECS_CLUSTER".to_string(), "cluster".to_string()),
+                ("ECS_CLUSTER_ARN".to_string(), "cluster-arn".to_string()),
+                (
+                    "ECS_TASK_DEFINITION_WEB_APP".to_string(),
+                    "td-web".to_string()
+                ),
+                ("ECS_SERVICE_WEB_APP".to_string(), "web-app".to_string()),
+                ("ECS_SERVICE_WEB_APP_ARN".to_string(), "svc-web".to_string()),
+                ("ECS_TASK_WEB_APP_ARN".to_string(), "task-web".to_string()),
+                (
+                    "ECS_SERVICE_URL_WEB_APP".to_string(),
+                    "http://127.0.0.1:18080".to_string()
+                ),
+                (
+                    "ECS_TASK_DEFINITION_WORKER".to_string(),
+                    "td-worker".to_string()
+                ),
+                ("ECS_TASK_WORKER_ARN".to_string(), "task-worker".to_string()),
+                (
+                    "ECS_TASK_URL_WORKER".to_string(),
+                    "http://127.0.0.1:18081".to_string()
+                ),
+            ]
+        );
+
+        record.tasks.clear();
+        let pairs = ecs_environment_pairs(&record);
+        assert_eq!(
+            pairs,
+            vec![
+                ("ECS_CLUSTER".to_string(), "cluster".to_string()),
+                ("ECS_CLUSTER_ARN".to_string(), "cluster-arn".to_string()),
+                (
+                    "ECS_TASK_DEFINITION_WEB_APP".to_string(),
+                    "td-web".to_string()
+                ),
+                ("ECS_SERVICE_WEB_APP".to_string(), "web-app".to_string()),
+                ("ECS_SERVICE_WEB_APP_ARN".to_string(), "svc-web".to_string()),
+                (
+                    "ECS_TASK_DEFINITION_WORKER".to_string(),
+                    "td-worker".to_string()
+                ),
+            ]
+        );
+        assert!(resource_environment_pairs(&ResourcesRecord::default()).is_empty());
     }
 }

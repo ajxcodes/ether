@@ -2,6 +2,7 @@ use super::cache::CacheEngine;
 use super::database::{
     validate_instance_identifier, validate_instance_identifier_for, DatabaseEngine,
 };
+use super::EcsConfig;
 use super::ResourcesConfig;
 use super::{EtherError, SandboxId};
 
@@ -155,6 +156,7 @@ impl EtherManifest {
                 postgres: None,
                 redis: None,
                 memcached: None,
+                ecs: None,
             },
             sink: None,
             resources: ResourcesConfig::default(),
@@ -513,6 +515,7 @@ pub struct ServicesConfig {
     postgres: Option<PostgresConfig>,
     redis: Option<RedisConfig>,
     memcached: Option<MemcachedConfig>,
+    ecs: Option<EcsConfig>,
 }
 
 impl ServicesConfig {
@@ -521,11 +524,17 @@ impl ServicesConfig {
             postgres,
             redis,
             memcached: None,
+            ecs: None,
         }
     }
 
     pub fn with_memcached(mut self, memcached: Option<MemcachedConfig>) -> Self {
         self.memcached = memcached;
+        self
+    }
+
+    pub fn with_ecs(mut self, ecs: Option<EcsConfig>) -> Self {
+        self.ecs = ecs;
         self
     }
 
@@ -539,6 +548,10 @@ impl ServicesConfig {
 
     pub fn memcached(&self) -> Option<&MemcachedConfig> {
         self.memcached.as_ref()
+    }
+
+    pub fn ecs(&self) -> Option<&EcsConfig> {
+        self.ecs.as_ref()
     }
 }
 

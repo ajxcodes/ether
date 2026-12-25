@@ -4,11 +4,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::{
-    CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest, DatabaseEngine, EtherError,
-    EventBusInstance, EventBusRequest, EventRuleInstance, EventRuleRequest, EventTargetInstance,
-    EventTargetRequest, ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance,
-    RdsProvisionRequest, SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest,
-    TopicInstance, TopicRequest, DEFAULT_QUEUE_MAX_RECEIVE_COUNT,
+    CacheEndpoint, CacheEngine, CacheInstance, CacheProvisionRequest, DatabaseEngine,
+    EcsClusterInstance, EcsContainerDefinitionRequest, EcsContainerInstance, EcsLaunchRequest,
+    EcsNetworkMode, EcsPortBinding, EcsServiceInstance, EcsTaskDefinitionInstance,
+    EcsTaskDefinitionRequest, EcsTaskInstance, EtherError, EventBusInstance, EventBusRequest,
+    EventRuleInstance, EventRuleRequest, EventTargetInstance, EventTargetRequest,
+    ExecuteSqlRequest, QueueInstance, QueueRequest, RdsInstance, RdsProvisionRequest,
+    SecretInstance, SecretRequest, SubscriptionInstance, SubscriptionRequest, TopicInstance,
+    TopicRequest, DEFAULT_ECS_ASSIGN_PUBLIC_IP, DEFAULT_QUEUE_MAX_RECEIVE_COUNT,
 };
 use crate::infrastructure::socket::decode_response;
 use crate::ports::CloudProvisioner;
@@ -127,6 +130,7 @@ fn exchange_with_timeout(
     })
 }
 
+const ECS_TARGET_PREFIX: &str = "AmazonEC2ContainerServiceV20141113";
 const RDS_API_VERSION: &str = "2014-10-31";
 const ELASTICACHE_API_VERSION: &str = "2015-02-02";
 const SQS_API_VERSION: &str = "2012-11-05";
@@ -2315,6 +2319,1325 @@ impl CloudProvisioner for HttpMinistackClient {
             &[],
         ))
     }
+
+    fn ensure_ecs_cluster(
+        &self,
+        endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<EcsClusterInstance, EtherError> {
+        let describe = ecs_call(
+            endpoint_url,
+            "DescribeClusters",
+            &serde_json::json!({"clusters": [cluster_name]}),
+        )?;
+        if (200..300).contains(&describe.status) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&describe.body) {
+                if let Some(cluster) =
+                    find_named_object(&value, "clusters", "clusterName", cluster_name)
+                {
+                    if let Some(instance) = parse_existing_cluster(cluster) {
+                        if instance.status == "ACTIVE" {
+                            return Ok(instance);
+                        }
+                    }
+                }
+            }
+        } else if ecs_error_code(&describe.body).as_deref() != Some("ClusterNotFoundException") {
+            return Err(ecs_failure(
+                "DescribeClusters",
+                describe.status,
+                &describe.body,
+            ));
+        }
+        let created = ecs_call(
+            endpoint_url,
+            "CreateCluster",
+            &serde_json::json!({"clusterName": cluster_name}),
+        )?;
+        if !(200..300).contains(&created.status) {
+            return Err(ecs_failure("CreateCluster", created.status, &created.body));
+        }
+        let value: serde_json::Value = serde_json::from_str(&created.body).map_err(|_| {
+            EtherError::Runtime(
+                "ministack ECS CreateCluster response was not valid JSON".to_string(),
+            )
+        })?;
+        let cluster = value.get("cluster").ok_or_else(|| {
+            EtherError::Runtime("ministack ECS CreateCluster response missing cluster".to_string())
+        })?;
+        parse_ecs_cluster(cluster)
+    }
+
+    fn delete_ecs_cluster(
+        &self,
+        endpoint_url: &str,
+        cluster_name: &str,
+    ) -> Result<bool, EtherError> {
+        let response = ecs_call(
+            endpoint_url,
+            "DeleteCluster",
+            &serde_json::json!({"cluster": cluster_name}),
+        )?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        if ecs_error_code(&response.body).as_deref() == Some("ClusterNotFoundException") {
+            return Ok(false);
+        }
+        Err(ecs_failure(
+            "DeleteCluster",
+            response.status,
+            &response.body,
+        ))
+    }
+
+    fn ensure_ecs_task_definition(
+        &self,
+        endpoint_url: &str,
+        request: &EcsTaskDefinitionRequest,
+    ) -> Result<EcsTaskDefinitionInstance, EtherError> {
+        let describe = ecs_call(
+            endpoint_url,
+            "DescribeTaskDefinition",
+            &serde_json::json!({"taskDefinition": request.family}),
+        )?;
+        if (200..300).contains(&describe.status) {
+            let value: serde_json::Value = serde_json::from_str(&describe.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack ECS DescribeTaskDefinition response was not valid JSON".to_string(),
+                )
+            })?;
+            if let Some(definition) = value.get("taskDefinition") {
+                if ecs_str(definition, "status") == Some("ACTIVE")
+                    && ecs_task_definition_matches(definition, request)
+                {
+                    return parse_ecs_task_definition(definition);
+                }
+            }
+        } else {
+            let code = ecs_error_code(&describe.body);
+            let message = ecs_error_message(&describe.body)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let missing = code.as_deref() == Some("ClientException")
+                && (message.contains("unable to describe")
+                    || message.contains("not found")
+                    || message.contains("does not exist"));
+            if !missing {
+                return Err(ecs_failure(
+                    "DescribeTaskDefinition",
+                    describe.status,
+                    &describe.body,
+                ));
+            }
+        }
+        let payload = ecs_register_task_definition_payload(request);
+        let registered = ecs_call(endpoint_url, "RegisterTaskDefinition", &payload)?;
+        if !(200..300).contains(&registered.status) {
+            return Err(ecs_failure(
+                "RegisterTaskDefinition",
+                registered.status,
+                &registered.body,
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&registered.body).map_err(|_| {
+            EtherError::Runtime(
+                "ministack ECS RegisterTaskDefinition response was not valid JSON".to_string(),
+            )
+        })?;
+        let definition = value.get("taskDefinition").ok_or_else(|| {
+            EtherError::Runtime(
+                "ministack ECS RegisterTaskDefinition response missing taskDefinition".to_string(),
+            )
+        })?;
+        parse_ecs_task_definition(definition)
+    }
+
+    fn deregister_ecs_task_definition(
+        &self,
+        endpoint_url: &str,
+        task_definition_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let response = ecs_call(
+            endpoint_url,
+            "DeregisterTaskDefinition",
+            &serde_json::json!({"taskDefinition": task_definition_arn}),
+        )?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        let code = ecs_error_code(&response.body);
+        let message = ecs_error_message(&response.body)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if code.as_deref() == Some("ClientException")
+            && (message.contains("unable to describe")
+                || message.contains("not found")
+                || message.contains("does not exist"))
+        {
+            return Ok(false);
+        }
+        Err(ecs_failure(
+            "DeregisterTaskDefinition",
+            response.status,
+            &response.body,
+        ))
+    }
+
+    fn run_ecs_tasks(
+        &self,
+        endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        let response = ecs_call(
+            endpoint_url,
+            "RunTask",
+            &serde_json::json!({
+                "cluster": request.cluster,
+                "taskDefinition": request.task_definition,
+                "count": request.desired_count,
+                "launchType": "EC2",
+                "networkConfiguration": ecs_network_configuration(request),
+            }),
+        )?;
+        if !(200..300).contains(&response.status) {
+            return Err(ecs_failure("RunTask", response.status, &response.body));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            EtherError::Runtime("ministack ECS RunTask response was not valid JSON".to_string())
+        })?;
+        if let Some(failure) = ecs_failure_entry(&value) {
+            return Err(EtherError::Runtime(format!(
+                "ministack ECS RunTask failed: {failure}"
+            )));
+        }
+        let tasks = value
+            .get("tasks")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if tasks.is_empty() || tasks.len() < usize::from(request.desired_count) {
+            return Err(EtherError::Runtime(format!(
+                "ministack ECS RunTask returned {} task(s) for {} requested",
+                tasks.len(),
+                request.desired_count
+            )));
+        }
+        tasks.iter().map(parse_ecs_task).collect()
+    }
+
+    fn wait_until_ecs_tasks_running(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        task_arns: &[String],
+        timeout_ms: u64,
+    ) -> Result<Vec<EcsTaskInstance>, EtherError> {
+        let start = Instant::now();
+        let mut last_statuses: Vec<String> = Vec::new();
+        let mut poll = || -> Result<Option<Vec<EcsTaskInstance>>, EtherError> {
+            let response = ecs_call(
+                endpoint_url,
+                "DescribeTasks",
+                &serde_json::json!({"cluster": cluster, "tasks": task_arns}),
+            )?;
+            if !(200..300).contains(&response.status) {
+                return Err(ecs_failure(
+                    "DescribeTasks",
+                    response.status,
+                    &response.body,
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack ECS DescribeTasks response was not valid JSON".to_string(),
+                )
+            })?;
+            if let Some(failure) = ecs_failure_entry(&value) {
+                return Err(EtherError::Runtime(format!(
+                    "ministack ECS DescribeTasks failed: {failure}"
+                )));
+            }
+            let raw_tasks = value
+                .get("tasks")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut ordered = Vec::with_capacity(task_arns.len());
+            last_statuses.clear();
+            for arn in task_arns {
+                let Some(raw) = raw_tasks
+                    .iter()
+                    .find(|task| ecs_str(task, "taskArn") == Some(arn.as_str()))
+                else {
+                    return Err(EtherError::Runtime(format!(
+                        "ministack ECS DescribeTasks response missing task {arn}"
+                    )));
+                };
+                let last_status = ecs_str(raw, "lastStatus").unwrap_or("UNKNOWN");
+                let desired_status = ecs_str(raw, "desiredStatus").unwrap_or("UNKNOWN");
+                last_statuses.push(format!("{arn}={last_status}/{desired_status}"));
+                ordered.push(parse_ecs_task(raw)?);
+            }
+            for task in &ordered {
+                if task.last_status == "STOPPED" || task.desired_status == "STOPPED" {
+                    return Err(EtherError::Runtime(format!(
+                        "ministack ECS task {} stopped (stopCode: {}, stoppedReason: {})",
+                        task.arn,
+                        task.stop_code.as_deref().unwrap_or("<none>"),
+                        task.stopped_reason.as_deref().unwrap_or("<none>")
+                    )));
+                }
+                for container in &task.containers {
+                    if container.health_status.as_deref() == Some("UNHEALTHY") {
+                        return Err(EtherError::Runtime(format!(
+                            "ministack ECS task {} container {} is UNHEALTHY",
+                            task.arn, container.name
+                        )));
+                    }
+                }
+            }
+            let ready = ordered.iter().all(|task| {
+                task.last_status == "RUNNING"
+                    && task.desired_status == "RUNNING"
+                    && task
+                        .containers
+                        .iter()
+                        .all(|container| container.last_status == "RUNNING")
+            });
+            if ready {
+                Ok(Some(ordered))
+            } else {
+                Ok(None)
+            }
+        };
+        for delay in backoff_delays_until_timeout(timeout_ms) {
+            if let Some(tasks) = poll()? {
+                return Ok(tasks);
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        if let Some(tasks) = poll()? {
+            return Ok(tasks);
+        }
+        Err(EtherError::Runtime(format!(
+            "ministack ECS tasks did not reach RUNNING within {timeout_ms}ms (last statuses: {})",
+            last_statuses.join(", ")
+        )))
+    }
+
+    fn ensure_ecs_service(
+        &self,
+        endpoint_url: &str,
+        request: &EcsLaunchRequest,
+    ) -> Result<EcsServiceInstance, EtherError> {
+        let service_name = request.service_name.clone().ok_or_else(|| {
+            EtherError::Runtime("ministack ECS service launch requires a service name".to_string())
+        })?;
+        if let Some(existing) = describe_ecs_service(endpoint_url, &request.cluster, &service_name)?
+        {
+            let status = ecs_str(&existing, "status").unwrap_or_default();
+            if status == "ACTIVE" {
+                if ecs_service_matches(&existing, request) {
+                    return parse_ecs_service(&existing);
+                }
+                return update_ecs_service(endpoint_url, request, &service_name);
+            }
+        }
+        let create = ecs_call(
+            endpoint_url,
+            "CreateService",
+            &serde_json::json!({
+                "cluster": request.cluster,
+                "serviceName": service_name,
+                "taskDefinition": request.task_definition,
+                "desiredCount": request.desired_count,
+                "launchType": "EC2",
+                "networkConfiguration": ecs_network_configuration(request),
+            }),
+        )?;
+        if (200..300).contains(&create.status) {
+            let value: serde_json::Value = serde_json::from_str(&create.body).map_err(|_| {
+                EtherError::Runtime(
+                    "ministack ECS CreateService response was not valid JSON".to_string(),
+                )
+            })?;
+            let service = value.get("service").ok_or_else(|| {
+                EtherError::Runtime(
+                    "ministack ECS CreateService response missing service".to_string(),
+                )
+            })?;
+            return parse_ecs_service(service);
+        }
+        if ecs_error_code(&create.body).as_deref() == Some("ClientException") {
+            if let Some(existing) =
+                describe_ecs_service(endpoint_url, &request.cluster, &service_name)?
+            {
+                if ecs_str(&existing, "status") == Some("ACTIVE") {
+                    if ecs_service_matches(&existing, request) {
+                        return parse_ecs_service(&existing);
+                    }
+                    return update_ecs_service(endpoint_url, request, &service_name);
+                }
+            }
+        }
+        Err(ecs_failure("CreateService", create.status, &create.body))
+    }
+
+    fn wait_until_ecs_service_ready(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+        task_definition_arn: &str,
+        desired_count: u16,
+        timeout_ms: u64,
+    ) -> Result<(EcsServiceInstance, Vec<EcsTaskInstance>), EtherError> {
+        let start = Instant::now();
+        let mut last_counts = String::from("running=0,pending=0");
+        let mut poll =
+            || -> Result<Option<(EcsServiceInstance, Vec<EcsTaskInstance>)>, EtherError> {
+                let described = ecs_call(
+                    endpoint_url,
+                    "DescribeServices",
+                    &serde_json::json!({"cluster": cluster, "services": [service_name]}),
+                )?;
+                if !(200..300).contains(&described.status) {
+                    return Err(ecs_failure(
+                        "DescribeServices",
+                        described.status,
+                        &described.body,
+                    ));
+                }
+                let value: serde_json::Value =
+                    serde_json::from_str(&described.body).map_err(|_| {
+                        EtherError::Runtime(
+                            "ministack ECS DescribeServices response was not valid JSON"
+                                .to_string(),
+                        )
+                    })?;
+                if let Some(failure) = ecs_failure_entry(&value) {
+                    return Err(EtherError::Runtime(format!(
+                        "ministack ECS service {service_name} missing: {failure}"
+                    )));
+                }
+                let service_raw = value
+                    .get("services")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|services| {
+                        services
+                            .iter()
+                            .find(|service| ecs_str(service, "serviceName") == Some(service_name))
+                    })
+                    .ok_or_else(|| {
+                        EtherError::Runtime(format!(
+                        "ministack ECS DescribeServices response missing service {service_name}"
+                    ))
+                    })?;
+                let status = ecs_str(service_raw, "status").unwrap_or_default();
+                if status != "ACTIVE" {
+                    return Err(EtherError::Runtime(format!(
+                        "ministack ECS service {service_name} entered status {status}"
+                    )));
+                }
+                let service = parse_ecs_service(service_raw)?;
+                last_counts = format!(
+                    "running={},pending={}",
+                    service.running_count, service.pending_count
+                );
+                if let Some(deployments) = service_raw
+                    .get("deployments")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for deployment in deployments {
+                        if ecs_str(deployment, "rolloutState") == Some("FAILED")
+                            && service.running_count < desired_count
+                        {
+                            if let Some(reason) = ecs_str(deployment, "rolloutStateReason") {
+                                return Err(EtherError::Runtime(format!(
+                                "ministack ECS service {service_name} deployment FAILED: {reason}"
+                            )));
+                            }
+                        }
+                    }
+                }
+                let running_arns = list_ecs_tasks(endpoint_url, cluster, service_name, "RUNNING")?;
+                if service.running_count >= desired_count && !running_arns.is_empty() {
+                    let tasks = describe_ecs_tasks(endpoint_url, cluster, &running_arns)?;
+                    let mut ready: Vec<EcsTaskInstance> = tasks
+                        .into_iter()
+                        .filter(|task| {
+                            task.task_definition_arn == task_definition_arn
+                                && task.last_status == "RUNNING"
+                                && task.containers.iter().all(|container| {
+                                    container.last_status == "RUNNING"
+                                        && container.health_status.as_deref() != Some("UNHEALTHY")
+                                })
+                        })
+                        .collect();
+                    ready.sort_by(|left, right| left.arn.cmp(&right.arn));
+                    if ready.len() >= usize::from(desired_count) {
+                        ready.truncate(usize::from(desired_count));
+                        return Ok(Some((service, ready)));
+                    }
+                }
+                let stopped_arns = list_ecs_tasks(endpoint_url, cluster, service_name, "STOPPED")?;
+                if !stopped_arns.is_empty() {
+                    let stopped = describe_ecs_tasks(endpoint_url, cluster, &stopped_arns)?;
+                    for task in stopped {
+                        if task.task_definition_arn != task_definition_arn {
+                            continue;
+                        }
+                        let failed_stop = matches!(
+                            task.stop_code.as_deref(),
+                            Some("TaskFailedToStart" | "EssentialContainerExited")
+                        );
+                        let unhealthy = task.containers.iter().any(|container| {
+                            container.health_status.as_deref() == Some("UNHEALTHY")
+                        });
+                        if failed_stop || unhealthy {
+                            let exit_code = task
+                                .containers
+                                .iter()
+                                .find_map(|container| container.exit_code);
+                            return Err(EtherError::Runtime(format!(
+                            "ministack ECS service {service_name} task {} stopped (stopCode: {}, reason: {}, exitCode: {})",
+                            task.arn,
+                            task.stop_code.as_deref().unwrap_or("<none>"),
+                            task.stopped_reason.as_deref().unwrap_or("<none>"),
+                            exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "<none>".to_string())
+                        )));
+                        }
+                    }
+                }
+                Ok(None)
+            };
+        for delay in backoff_delays_until_timeout(timeout_ms) {
+            if let Some(ready) = poll()? {
+                return Ok(ready);
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let sleep_ms = delay.min(timeout_ms - elapsed);
+            if sleep_ms > 0 {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+        if let Some(ready) = poll()? {
+            return Ok(ready);
+        }
+        Err(EtherError::Runtime(format!(
+            "ministack ECS service {service_name} did not become ready within {timeout_ms}ms ({last_counts})"
+        )))
+    }
+
+    fn stop_ecs_task(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        task_arn: &str,
+    ) -> Result<bool, EtherError> {
+        let response = ecs_call(
+            endpoint_url,
+            "StopTask",
+            &serde_json::json!({"cluster": cluster, "task": task_arn, "reason": "ether cleanup"}),
+        )?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        let code = ecs_error_code(&response.body);
+        if matches!(
+            code.as_deref(),
+            Some("ClusterNotFoundException" | "InvalidParameterException")
+        ) {
+            return Ok(false);
+        }
+        Err(ecs_failure("StopTask", response.status, &response.body))
+    }
+
+    fn delete_ecs_service(
+        &self,
+        endpoint_url: &str,
+        cluster: &str,
+        service_name: &str,
+    ) -> Result<bool, EtherError> {
+        let response = ecs_call(
+            endpoint_url,
+            "DeleteService",
+            &serde_json::json!({"cluster": cluster, "service": service_name, "force": true}),
+        )?;
+        if (200..300).contains(&response.status) {
+            return Ok(true);
+        }
+        let code = ecs_error_code(&response.body);
+        if matches!(
+            code.as_deref(),
+            Some("ServiceNotFoundException" | "ClusterNotFoundException")
+        ) {
+            return Ok(false);
+        }
+        Err(ecs_failure(
+            "DeleteService",
+            response.status,
+            &response.body,
+        ))
+    }
+}
+
+fn ecs_call(
+    endpoint_url: &str,
+    action: &str,
+    payload: &serde_json::Value,
+) -> Result<HttpResponse, EtherError> {
+    let target = format!("{ECS_TARGET_PREFIX}.{action}");
+    let body = payload.to_string();
+    exchange_with_timeout(
+        endpoint_url,
+        "POST",
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.1"),
+            ("X-Amz-Target", target.as_str()),
+        ],
+        body.as_bytes(),
+        RDS_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| EtherError::Runtime(format!("ministack ECS {action} request failed: {error}")))
+}
+
+fn ecs_error_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let raw = value
+        .get("__type")
+        .and_then(|value| value.as_str())
+        .or_else(|| value.get("code").and_then(|value| value.as_str()))
+        .or_else(|| value.get("error").and_then(|value| value.as_str()))?;
+    let trimmed = raw
+        .split('#')
+        .next_back()
+        .unwrap_or(raw)
+        .split(':')
+        .next_back()
+        .unwrap_or(raw)
+        .trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn ecs_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("message")
+        .and_then(|value| value.as_str())
+        .or_else(|| value.get("Message").and_then(|value| value.as_str()))
+        .map(str::to_string)
+}
+
+fn ecs_failure(action: &str, status: u16, body: &str) -> EtherError {
+    let code = ecs_error_code(body).unwrap_or_default();
+    let message = ecs_error_message(body).unwrap_or_default();
+    let detail = match (code.is_empty(), message.is_empty()) {
+        (true, true) => format!("HTTP {status}"),
+        (false, true) => format!("HTTP {status} ({code})"),
+        (true, false) => format!("HTTP {status}: {message}"),
+        (false, false) => format!("HTTP {status} ({code}): {message}"),
+    };
+    EtherError::Runtime(format!("ministack ECS {action} failed: {detail}"))
+}
+
+fn ecs_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn ecs_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|raw| {
+        raw.as_u64().or_else(|| {
+            raw.as_str()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+        })
+    })
+}
+
+fn find_named_object<'a>(
+    value: &'a serde_json::Value,
+    array_key: &str,
+    name_key: &str,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    value
+        .get(array_key)
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| ecs_str(item, name_key) == Some(name))
+        })
+}
+
+fn parse_existing_cluster(value: &serde_json::Value) -> Option<EcsClusterInstance> {
+    let name = ecs_str(value, "clusterName")?.to_string();
+    let arn = ecs_str(value, "clusterArn")?.to_string();
+    let status = ecs_str(value, "status")?.to_string();
+    Some(EcsClusterInstance { name, arn, status })
+}
+
+fn parse_ecs_cluster(value: &serde_json::Value) -> Result<EcsClusterInstance, EtherError> {
+    let name = ecs_str(value, "clusterName").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS cluster response missing clusterName".to_string())
+    })?;
+    let arn = ecs_str(value, "clusterArn").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS cluster response missing clusterArn".to_string())
+    })?;
+    let status = ecs_str(value, "status").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS cluster response missing status".to_string())
+    })?;
+    Ok(EcsClusterInstance {
+        name: name.to_string(),
+        arn: arn.to_string(),
+        status: status.to_string(),
+    })
+}
+
+fn parse_ecs_task_definition(
+    value: &serde_json::Value,
+) -> Result<EcsTaskDefinitionInstance, EtherError> {
+    let arn = ecs_str(value, "taskDefinitionArn").ok_or_else(|| {
+        EtherError::Runtime(
+            "ministack ECS task definition response missing taskDefinitionArn".to_string(),
+        )
+    })?;
+    let family = ecs_str(value, "family").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS task definition response missing family".to_string())
+    })?;
+    let status = ecs_str(value, "status").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS task definition response missing status".to_string())
+    })?;
+    let revision = ecs_u64(value, "revision").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS task definition response missing revision".to_string())
+    })?;
+    let revision = u32::try_from(revision).map_err(|_| {
+        EtherError::Runtime("ministack ECS task definition revision out of range".to_string())
+    })?;
+    Ok(EcsTaskDefinitionInstance {
+        family: family.to_string(),
+        revision,
+        arn: arn.to_string(),
+        status: status.to_string(),
+    })
+}
+
+fn ecs_register_task_definition_payload(request: &EcsTaskDefinitionRequest) -> serde_json::Value {
+    let mut container_values = Vec::with_capacity(request.containers.len());
+    for container in &request.containers {
+        let mut object = serde_json::Map::new();
+        object.insert("name".to_string(), serde_json::json!(container.name));
+        object.insert("image".to_string(), serde_json::json!(container.image));
+        object.insert(
+            "essential".to_string(),
+            serde_json::json!(container.essential),
+        );
+        if !container.command.is_empty() {
+            object.insert("command".to_string(), serde_json::json!(container.command));
+        }
+        if !container.environment.is_empty() {
+            let mut environment: Vec<_> = container.environment.clone();
+            environment.sort_by(|left, right| left.0.cmp(&right.0));
+            let values: Vec<_> = environment
+                .into_iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect();
+            object.insert("environment".to_string(), serde_json::json!(values));
+        }
+        if !container.secrets.is_empty() {
+            let mut secrets: Vec<_> = container.secrets.clone();
+            secrets.sort_by(|left, right| left.0.cmp(&right.0));
+            let values: Vec<_> = secrets
+                .into_iter()
+                .map(
+                    |(name, value_from)| serde_json::json!({"name": name, "valueFrom": value_from}),
+                )
+                .collect();
+            object.insert("secrets".to_string(), serde_json::json!(values));
+        }
+        if !container.ports.is_empty() {
+            let mut ports = container.ports.clone();
+            ports.sort_unstable();
+            let values: Vec<_> = ports
+                .into_iter()
+                .map(|port| match request.network_mode {
+                    EcsNetworkMode::Bridge => {
+                        serde_json::json!({"containerPort": port, "hostPort": port, "protocol": "tcp"})
+                    }
+                    EcsNetworkMode::Awsvpc => {
+                        serde_json::json!({"containerPort": port, "protocol": "tcp"})
+                    }
+                })
+                .collect();
+            object.insert("portMappings".to_string(), serde_json::json!(values));
+        }
+        if let Some(health) = &container.health_check {
+            object.insert(
+                "healthCheck".to_string(),
+                serde_json::json!({
+                    "command": health.command,
+                    "interval": health.interval_seconds,
+                    "timeout": health.timeout_seconds,
+                    "retries": health.retries,
+                    "startPeriod": health.start_period_seconds,
+                }),
+            );
+        }
+        container_values.push(serde_json::Value::Object(object));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("family".to_string(), serde_json::json!(request.family));
+    payload.insert(
+        "networkMode".to_string(),
+        serde_json::json!(request.network_mode.as_str()),
+    );
+    if let Some(cpu) = request.cpu {
+        payload.insert("cpu".to_string(), serde_json::json!(cpu.to_string()));
+    }
+    if let Some(memory) = request.memory {
+        payload.insert("memory".to_string(), serde_json::json!(memory.to_string()));
+    }
+    payload.insert(
+        "requiresCompatibilities".to_string(),
+        serde_json::json!(["EC2"]),
+    );
+    payload.insert(
+        "containerDefinitions".to_string(),
+        serde_json::Value::Array(container_values),
+    );
+    serde_json::Value::Object(payload)
+}
+
+fn ecs_task_definition_matches(
+    definition: &serde_json::Value,
+    request: &EcsTaskDefinitionRequest,
+) -> bool {
+    if ecs_str(definition, "family") != Some(request.family.as_str()) {
+        return false;
+    }
+    if ecs_str(definition, "networkMode").unwrap_or("bridge") != request.network_mode.as_str() {
+        return false;
+    }
+    if let Some(cpu) = request.cpu {
+        if ecs_u64(definition, "cpu").map(|value| value as u16) != Some(cpu)
+            && ecs_str(definition, "cpu").and_then(|value| value.parse::<u16>().ok()) != Some(cpu)
+        {
+            return false;
+        }
+    }
+    if let Some(memory) = request.memory {
+        if ecs_u64(definition, "memory").map(|value| value as u16) != Some(memory)
+            && ecs_str(definition, "memory").and_then(|value| value.parse::<u16>().ok())
+                != Some(memory)
+        {
+            return false;
+        }
+    }
+    let Some(containers) = definition
+        .get("containerDefinitions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    if containers.len() != request.containers.len() {
+        return false;
+    }
+    containers
+        .iter()
+        .zip(request.containers.iter())
+        .all(|(actual, expected)| {
+            ecs_container_definition_matches(actual, expected, request.network_mode)
+        })
+}
+
+fn ecs_container_definition_matches(
+    actual: &serde_json::Value,
+    expected: &EcsContainerDefinitionRequest,
+    network_mode: EcsNetworkMode,
+) -> bool {
+    if ecs_str(actual, "name") != Some(expected.name.as_str())
+        || ecs_str(actual, "image") != Some(expected.image.as_str())
+    {
+        return false;
+    }
+    let essential = actual
+        .get("essential")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if essential != expected.essential {
+        return false;
+    }
+    let actual_command: Vec<&str> = actual
+        .get("command")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    if actual_command
+        != expected
+            .command
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    {
+        return false;
+    }
+    let mut expected_env = expected.environment.clone();
+    expected_env.sort_by(|left, right| left.0.cmp(&right.0));
+    let actual_env: Vec<(String, String)> = actual
+        .get("environment")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        ecs_str(item, "name")?.to_string(),
+                        item.get("value")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if actual_env != expected_env {
+        return false;
+    }
+    let mut expected_secrets = expected.secrets.clone();
+    expected_secrets.sort_by(|left, right| left.0.cmp(&right.0));
+    let actual_secrets: Vec<(String, String)> = actual
+        .get("secrets")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        ecs_str(item, "name")?.to_string(),
+                        ecs_str(item, "valueFrom")?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if actual_secrets != expected_secrets {
+        return false;
+    }
+    let mut expected_ports = expected.ports.clone();
+    expected_ports.sort_unstable();
+    let actual_ports: Vec<(u16, Option<u16>)> = actual
+        .get("portMappings")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let container_port = ecs_u64(item, "containerPort")? as u16;
+                    let host_port = ecs_u64(item, "hostPort").map(|value| value as u16);
+                    Some((container_port, host_port))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if actual_ports.len() != expected_ports.len() {
+        return false;
+    }
+    for (port, (container_port, host_port)) in expected_ports.iter().zip(actual_ports.iter()) {
+        if container_port != port {
+            return false;
+        }
+        match network_mode {
+            EcsNetworkMode::Bridge => {
+                if *host_port != Some(*port) {
+                    return false;
+                }
+            }
+            EcsNetworkMode::Awsvpc => {
+                if matches!(host_port, Some(value) if *value != 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    match &expected.health_check {
+        None => actual
+            .get("healthCheck")
+            .map(serde_json::Value::is_null)
+            .unwrap_or(true),
+        Some(expected_health) => {
+            let Some(health) = actual.get("healthCheck") else {
+                return false;
+            };
+            let command: Vec<&str> = health
+                .get("command")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            command
+                == expected_health
+                    .command
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                && ecs_u64(health, "interval") == Some(u64::from(expected_health.interval_seconds))
+                && ecs_u64(health, "timeout") == Some(u64::from(expected_health.timeout_seconds))
+                && ecs_u64(health, "retries") == Some(u64::from(expected_health.retries))
+                && ecs_u64(health, "startPeriod")
+                    == Some(u64::from(expected_health.start_period_seconds))
+        }
+    }
+}
+
+fn ecs_failure_entry(value: &serde_json::Value) -> Option<String> {
+    let failures = value
+        .get("failures")
+        .and_then(serde_json::Value::as_array)?;
+    if failures.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for failure in failures {
+        let arn = ecs_str(failure, "arn").unwrap_or("<unknown>");
+        let reason = ecs_str(failure, "reason").unwrap_or("UNKNOWN");
+        let detail = ecs_str(failure, "detail").unwrap_or_default();
+        if detail.is_empty() {
+            parts.push(format!("{arn}: {reason}"));
+        } else {
+            parts.push(format!("{arn}: {reason}: {detail}"));
+        }
+    }
+    Some(parts.join("; "))
+}
+
+fn parse_ecs_task(value: &serde_json::Value) -> Result<EcsTaskInstance, EtherError> {
+    let arn = ecs_str(value, "taskArn").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS task response missing taskArn".to_string())
+    })?;
+    let raw_containers = value
+        .get("containers")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            EtherError::Runtime(format!(
+                "ministack ECS task {arn} response missing containers"
+            ))
+        })?;
+    let mut containers = Vec::with_capacity(raw_containers.len());
+    for container in raw_containers {
+        let name = ecs_str(container, "name").ok_or_else(|| {
+            EtherError::Runtime(format!("ministack ECS task {arn} container missing name"))
+        })?;
+        let arn_value = ecs_str(container, "containerArn").map(str::to_string);
+        let runtime_id = ecs_str(container, "runtimeId").map(str::to_string);
+        let last_status = ecs_str(container, "lastStatus")
+            .unwrap_or_default()
+            .to_string();
+        let health_status = ecs_str(container, "healthStatus").map(str::to_string);
+        let exit_code = container
+            .get("exitCode")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok());
+        let private_ip = container
+            .get("networkInterfaces")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|interfaces| {
+                interfaces.iter().find_map(|interface| {
+                    ecs_str(interface, "privateIpv4Address").map(str::to_string)
+                })
+            });
+        let mut ports = Vec::new();
+        if let Some(bindings) = container
+            .get("networkBindings")
+            .and_then(serde_json::Value::as_array)
+        {
+            for binding in bindings {
+                let Some(container_port) = ecs_u64(binding, "containerPort") else {
+                    continue;
+                };
+                let Ok(container_port) = u16::try_from(container_port) else {
+                    continue;
+                };
+                let host_port =
+                    ecs_u64(binding, "hostPort").and_then(|value| u16::try_from(value).ok());
+                ports.push(EcsPortBinding {
+                    container_port,
+                    host_port,
+                });
+            }
+        }
+        containers.push(EcsContainerInstance {
+            name: name.to_string(),
+            arn: arn_value,
+            runtime_id,
+            last_status,
+            health_status,
+            exit_code,
+            private_ip,
+            ports,
+        });
+    }
+    let private_ip = value
+        .get("attachments")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|attachments| {
+            attachments.iter().find_map(|attachment| {
+                attachment
+                    .get("details")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|details| {
+                        details.iter().find_map(|detail| {
+                            if ecs_str(detail, "name") == Some("privateIPv4Address") {
+                                ecs_str(detail, "value").map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            })
+        });
+    Ok(EcsTaskInstance {
+        arn: arn.to_string(),
+        task_definition_arn: ecs_str(value, "taskDefinitionArn")
+            .unwrap_or_default()
+            .to_string(),
+        last_status: ecs_str(value, "lastStatus").unwrap_or_default().to_string(),
+        desired_status: ecs_str(value, "desiredStatus")
+            .unwrap_or_default()
+            .to_string(),
+        stop_code: ecs_str(value, "stopCode").map(str::to_string),
+        stopped_reason: ecs_str(value, "stoppedReason").map(str::to_string),
+        private_ip,
+        containers,
+    })
+}
+
+fn parse_ecs_service(value: &serde_json::Value) -> Result<EcsServiceInstance, EtherError> {
+    let arn = ecs_str(value, "serviceArn").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS service response missing serviceArn".to_string())
+    })?;
+    let name = ecs_str(value, "serviceName").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS service response missing serviceName".to_string())
+    })?;
+    Ok(EcsServiceInstance {
+        name: name.to_string(),
+        arn: arn.to_string(),
+        task_definition_arn: ecs_str(value, "taskDefinition")
+            .unwrap_or_default()
+            .to_string(),
+        status: ecs_str(value, "status").unwrap_or_default().to_string(),
+        desired_count: ecs_u64(value, "desiredCount")
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(0),
+        running_count: ecs_u64(value, "runningCount")
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(0),
+        pending_count: ecs_u64(value, "pendingCount")
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(0),
+    })
+}
+
+fn ecs_network_configuration(request: &EcsLaunchRequest) -> serde_json::Value {
+    serde_json::json!({
+        "awsvpcConfiguration": {
+            "subnets": request.subnets,
+            "securityGroups": request.security_groups,
+            "assignPublicIp": DEFAULT_ECS_ASSIGN_PUBLIC_IP,
+        }
+    })
+}
+
+fn ecs_service_matches(service: &serde_json::Value, request: &EcsLaunchRequest) -> bool {
+    if ecs_str(service, "taskDefinition") != Some(request.task_definition.as_str()) {
+        return false;
+    }
+    if ecs_u64(service, "desiredCount") != Some(u64::from(request.desired_count)) {
+        return false;
+    }
+    let Some(configuration) = service
+        .get("networkConfiguration")
+        .and_then(|value| value.get("awsvpcConfiguration"))
+    else {
+        return false;
+    };
+    let subnets: Vec<&str> = configuration
+        .get("subnets")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let security_groups: Vec<&str> = configuration
+        .get("securityGroups")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let assign_public_ip = ecs_str(configuration, "assignPublicIp").unwrap_or("DISABLED");
+    subnets
+        == request
+            .subnets
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+        && security_groups
+            == request
+                .security_groups
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        && assign_public_ip == DEFAULT_ECS_ASSIGN_PUBLIC_IP
+}
+
+fn describe_ecs_service(
+    endpoint_url: &str,
+    cluster: &str,
+    service_name: &str,
+) -> Result<Option<serde_json::Value>, EtherError> {
+    let response = ecs_call(
+        endpoint_url,
+        "DescribeServices",
+        &serde_json::json!({"cluster": cluster, "services": [service_name]}),
+    )?;
+    if !(200..300).contains(&response.status) {
+        return Err(ecs_failure(
+            "DescribeServices",
+            response.status,
+            &response.body,
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+        EtherError::Runtime(
+            "ministack ECS DescribeServices response was not valid JSON".to_string(),
+        )
+    })?;
+    Ok(find_named_object(&value, "services", "serviceName", service_name).cloned())
+}
+
+fn update_ecs_service(
+    endpoint_url: &str,
+    request: &EcsLaunchRequest,
+    service_name: &str,
+) -> Result<EcsServiceInstance, EtherError> {
+    let response = ecs_call(
+        endpoint_url,
+        "UpdateService",
+        &serde_json::json!({
+            "cluster": request.cluster,
+            "service": service_name,
+            "taskDefinition": request.task_definition,
+            "desiredCount": request.desired_count,
+            "networkConfiguration": ecs_network_configuration(request),
+        }),
+    )?;
+    if !(200..300).contains(&response.status) {
+        return Err(ecs_failure(
+            "UpdateService",
+            response.status,
+            &response.body,
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+        EtherError::Runtime("ministack ECS UpdateService response was not valid JSON".to_string())
+    })?;
+    let service = value.get("service").ok_or_else(|| {
+        EtherError::Runtime("ministack ECS UpdateService response missing service".to_string())
+    })?;
+    parse_ecs_service(service)
+}
+
+fn list_ecs_tasks(
+    endpoint_url: &str,
+    cluster: &str,
+    service_name: &str,
+    desired_status: &str,
+) -> Result<Vec<String>, EtherError> {
+    let response = ecs_call(
+        endpoint_url,
+        "ListTasks",
+        &serde_json::json!({
+            "cluster": cluster,
+            "serviceName": service_name,
+            "desiredStatus": desired_status,
+        }),
+    )?;
+    if !(200..300).contains(&response.status) {
+        return Err(ecs_failure("ListTasks", response.status, &response.body));
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+        EtherError::Runtime("ministack ECS ListTasks response was not valid JSON".to_string())
+    })?;
+    if let Some(failure) = ecs_failure_entry(&value) {
+        return Err(EtherError::Runtime(format!(
+            "ministack ECS ListTasks failed: {failure}"
+        )));
+    }
+    Ok(value
+        .get("taskArns")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn describe_ecs_tasks(
+    endpoint_url: &str,
+    cluster: &str,
+    task_arns: &[String],
+) -> Result<Vec<EcsTaskInstance>, EtherError> {
+    if task_arns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response = ecs_call(
+        endpoint_url,
+        "DescribeTasks",
+        &serde_json::json!({"cluster": cluster, "tasks": task_arns}),
+    )?;
+    if !(200..300).contains(&response.status) {
+        return Err(ecs_failure(
+            "DescribeTasks",
+            response.status,
+            &response.body,
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+        EtherError::Runtime("ministack ECS DescribeTasks response was not valid JSON".to_string())
+    })?;
+    if let Some(failure) = ecs_failure_entry(&value) {
+        return Err(EtherError::Runtime(format!(
+            "ministack ECS DescribeTasks failed: {failure}"
+        )));
+    }
+    let tasks = value
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    tasks.iter().map(parse_ecs_task).collect()
 }
 
 fn parse_secret_arn(body: &str, name: &str) -> Result<String, EtherError> {
@@ -2494,7 +3817,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::domain::EventRuleState;
+    use crate::domain::{EcsHealthCheckRequest, EcsLaunchMode, EventRuleState};
 
     #[derive(Debug, Clone)]
     struct RecordedHttpRequest {
@@ -4394,5 +5717,926 @@ mod tests {
             })
             .expect("remove targets request");
         assert!(remove_targets.body.contains("\"Ids\":[\"target\"]"));
+    }
+
+    fn ecs_container_request(
+        name: &str,
+        image: &str,
+        ports: Vec<u16>,
+    ) -> EcsContainerDefinitionRequest {
+        EcsContainerDefinitionRequest {
+            name: name.to_string(),
+            image: image.to_string(),
+            command: vec![
+                "redis-server".to_string(),
+                "--save".to_string(),
+                String::new(),
+            ],
+            environment: vec![
+                ("B".to_string(), "2".to_string()),
+                ("A".to_string(), "1".to_string()),
+            ],
+            secrets: vec![(
+                "SECRET".to_string(),
+                "arn:aws:secretsmanager:us-east-1:0:secret:app/known".to_string(),
+            )],
+            ports,
+            essential: true,
+            health_check: Some(EcsHealthCheckRequest {
+                command: vec!["CMD-SHELL".to_string(), "true".to_string()],
+                interval_seconds: 5,
+                timeout_seconds: 3,
+                retries: 4,
+                start_period_seconds: 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn ministack_ecs_cluster_and_task_definition_idempotency_requests() {
+        #[derive(Default)]
+        struct ClusterState {
+            created: bool,
+        }
+        #[derive(Default)]
+        struct DefinitionState {
+            payloads: Vec<serde_json::Value>,
+        }
+        let cluster_state = Arc::new(Mutex::new(ClusterState::default()));
+        let definition_state = Arc::new(Mutex::new(DefinitionState::default()));
+        let cluster_handler = cluster_state.clone();
+        let definition_handler = definition_state.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let action = target.rsplit('.').next().unwrap_or_default();
+            let body: serde_json::Value =
+                serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+            match action {
+                "DescribeClusters" => {
+                    let name = body["clusters"][0].as_str().unwrap_or_default();
+                    if name == "boom" {
+                        return (
+                            400,
+                            "{\"__type\":\"com.amazonaws.ecs#AccessDeniedException\",\"message\":\"denied secret-value\"}"
+                                .to_string(),
+                        );
+                    }
+                    let guard = cluster_handler.lock().expect("cluster mutex");
+                    if guard.created {
+                        (
+                            200,
+                            serde_json::json!({
+                                "clusters": [{
+                                    "clusterName": name,
+                                    "clusterArn": format!("arn:aws:ecs:us-east-1:0:cluster/{name}"),
+                                    "status": "ACTIVE"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (200, "{\"clusters\":[],\"failures\":[]}".to_string())
+                    }
+                }
+                "CreateCluster" => {
+                    let name = body["clusterName"].as_str().unwrap_or_default();
+                    cluster_handler.lock().expect("cluster mutex").created = true;
+                    (
+                        200,
+                        serde_json::json!({
+                            "cluster": {
+                                "clusterName": name,
+                                "clusterArn": format!("arn:aws:ecs:us-east-1:0:cluster/{name}"),
+                                "status": "ACTIVE"
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                "DeleteCluster" => {
+                    let name = body["cluster"].as_str().unwrap_or_default();
+                    if name == "missing" {
+                        (
+                            400,
+                            "{\"__type\":\"com.amazonaws.ecs#ClusterNotFoundException\",\"message\":\"missing\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (200, "{\"cluster\":{\"status\":\"INACTIVE\"}}".to_string())
+                    }
+                }
+                "DescribeTaskDefinition" => {
+                    let guard = definition_handler.lock().expect("definition mutex");
+                    let Some(payload) = guard.payloads.last() else {
+                        return (
+                            400,
+                            "{\"__type\":\"ClientException\",\"message\":\"Unable to describe task definition.\"}"
+                                .to_string(),
+                        );
+                    };
+                    let mut definition = payload.clone();
+                    definition["taskDefinitionArn"] =
+                        serde_json::json!("arn:aws:ecs:us-east-1:0:task-definition/f:1");
+                    definition["family"] = payload["family"].clone();
+                    definition["revision"] = serde_json::json!(guard.payloads.len());
+                    definition["status"] = serde_json::json!("ACTIVE");
+                    (
+                        200,
+                        serde_json::json!({"taskDefinition": definition}).to_string(),
+                    )
+                }
+                "RegisterTaskDefinition" => {
+                    let mut guard = definition_handler.lock().expect("definition mutex");
+                    guard.payloads.push(body.clone());
+                    let revision = guard.payloads.len();
+                    let family = body["family"].as_str().unwrap_or_default();
+                    (
+                        200,
+                        serde_json::json!({
+                            "taskDefinition": {
+                                "taskDefinitionArn": format!("arn:aws:ecs:us-east-1:0:task-definition/{family}:{revision}"),
+                                "family": family,
+                                "revision": revision,
+                                "status": "ACTIVE"
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                "DeregisterTaskDefinition" => {
+                    let arn = body["taskDefinition"].as_str().unwrap_or_default();
+                    if arn.starts_with("missing") {
+                        (
+                            400,
+                            "{\"__type\":\"ClientException\",\"message\":\"Unable to describe task definition.\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "{\"taskDefinition\":{\"taskDefinitionArn\":\"arn:aws:ecs:us-east-1:0:task-definition/f:1\",\"family\":\"f\",\"revision\":1,\"status\":\"INACTIVE\"}}".to_string(),
+                        )
+                    }
+                }
+                other => (404, format!("{{\"message\":\"unhandled {other}\"}}")),
+            }
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let cluster = client
+            .ensure_ecs_cluster(&endpoint, "ecs-demo")
+            .expect("create cluster");
+        assert_eq!(cluster.name, "ecs-demo");
+        assert_eq!(cluster.arn, "arn:aws:ecs:us-east-1:0:cluster/ecs-demo");
+        assert_eq!(cluster.status, "ACTIVE");
+        let again = client
+            .ensure_ecs_cluster(&endpoint, "ecs-demo")
+            .expect("reuse cluster");
+        assert_eq!(again, cluster);
+        assert!(client
+            .delete_ecs_cluster(&endpoint, "ecs-demo")
+            .expect("delete"));
+        assert!(!client
+            .delete_ecs_cluster(&endpoint, "missing")
+            .expect("missing"));
+
+        let error = client
+            .ensure_ecs_cluster(&endpoint, "boom")
+            .expect_err("api error");
+        let message = error.to_string();
+        assert!(
+            message.contains("ministack ECS DescribeClusters failed"),
+            "{message}"
+        );
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("(AccessDeniedException)"), "{message}");
+        assert!(!message.contains("com.amazonaws"), "{message}");
+        assert!(message.contains("denied"), "{message}");
+        assert!(!message.contains("\"clusters\""), "{message}");
+
+        let request = EcsTaskDefinitionRequest {
+            family: "web".to_string(),
+            network_mode: EcsNetworkMode::Bridge,
+            cpu: Some(256),
+            memory: Some(512),
+            containers: vec![ecs_container_request(
+                "web",
+                "redis:7-alpine",
+                vec![18080, 6379],
+            )],
+        };
+        let first = client
+            .ensure_ecs_task_definition(&endpoint, &request)
+            .expect("register");
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.arn, "arn:aws:ecs:us-east-1:0:task-definition/web:1");
+        let reused = client
+            .ensure_ecs_task_definition(&endpoint, &request)
+            .expect("reuse");
+        assert_eq!(reused.revision, 1);
+        let mut changed = request.clone();
+        changed.containers[0].image = "redis:7.1-alpine".to_string();
+        let next = client
+            .ensure_ecs_task_definition(&endpoint, &changed)
+            .expect("reregister");
+        assert_eq!(next.revision, 2);
+        let awsvpc = EcsTaskDefinitionRequest {
+            family: "api".to_string(),
+            network_mode: EcsNetworkMode::Awsvpc,
+            cpu: None,
+            memory: None,
+            containers: vec![ecs_container_request("api", "redis:7-alpine", vec![6379])],
+        };
+        client
+            .ensure_ecs_task_definition(&endpoint, &awsvpc)
+            .expect("awsvpc");
+        assert!(client
+            .deregister_ecs_task_definition(
+                &endpoint,
+                "arn:aws:ecs:us-east-1:0:task-definition/web:1"
+            )
+            .expect("deregister"));
+        assert!(!client
+            .deregister_ecs_task_definition(&endpoint, "missing-arn")
+            .expect("missing deregister"));
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        assert!(recorded.iter().all(|request| request
+            .headers
+            .get("x-amz-target")
+            .is_some_and(|target| target.starts_with("AmazonEC2ContainerServiceV20141113."))));
+        let create_clusters: Vec<_> = recorded
+            .iter()
+            .filter(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.CreateCluster")
+            })
+            .collect();
+        assert_eq!(create_clusters.len(), 1);
+        let register_requests: Vec<_> = recorded
+            .iter()
+            .filter(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.RegisterTaskDefinition")
+            })
+            .collect();
+        assert_eq!(register_requests.len(), 3);
+        let bridge_body: serde_json::Value =
+            serde_json::from_str(&register_requests[0].body).expect("bridge body");
+        assert_eq!(bridge_body["family"], "web");
+        assert_eq!(bridge_body["networkMode"], "bridge");
+        assert_eq!(bridge_body["cpu"], "256");
+        assert_eq!(bridge_body["memory"], "512");
+        assert_eq!(bridge_body["requiresCompatibilities"][0], "EC2");
+        let container = &bridge_body["containerDefinitions"][0];
+        let keys: Vec<&str> = container
+            .as_object()
+            .expect("container object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "command",
+                "environment",
+                "essential",
+                "healthCheck",
+                "image",
+                "name",
+                "portMappings",
+                "secrets"
+            ]
+        );
+        assert_eq!(container["environment"][0]["name"], "A");
+        assert_eq!(container["environment"][1]["name"], "B");
+        assert_eq!(container["secrets"][0]["name"], "SECRET");
+        assert_eq!(
+            container["secrets"][0]["valueFrom"],
+            "arn:aws:secretsmanager:us-east-1:0:secret:app/known"
+        );
+        assert_eq!(container["portMappings"][0]["containerPort"], 6379);
+        assert_eq!(container["portMappings"][0]["hostPort"], 6379);
+        assert_eq!(container["portMappings"][0]["protocol"], "tcp");
+        assert_eq!(container["healthCheck"]["interval"], 5);
+        assert_eq!(container["healthCheck"]["timeout"], 3);
+        assert_eq!(container["healthCheck"]["retries"], 4);
+        assert_eq!(container["healthCheck"]["startPeriod"], 2);
+        let aws_body: serde_json::Value =
+            serde_json::from_str(&register_requests[2].body).expect("aws body");
+        let aws_container = &aws_body["containerDefinitions"][0];
+        assert_eq!(aws_container["portMappings"][0]["containerPort"], 6379);
+        assert!(aws_container["portMappings"][0].get("hostPort").is_none());
+        assert!(!register_requests[0].body.contains("secret-value"));
+    }
+
+    #[test]
+    fn ministack_ecs_run_task_service_wait_and_stop_requests() {
+        let poll_counter = Arc::new(AtomicUsize::new(0));
+        let service_poll_counter = Arc::new(AtomicUsize::new(0));
+        let race_poll_counter = Arc::new(AtomicUsize::new(0));
+        let new_service_poll_counter = Arc::new(AtomicUsize::new(0));
+        let poll_handler = poll_counter.clone();
+        let service_handler = service_poll_counter.clone();
+        let race_handler = race_poll_counter.clone();
+        let new_service_handler = new_service_poll_counter.clone();
+        let (port, requests) = spawn_server(move |request, _| {
+            let target = request
+                .headers
+                .get("x-amz-target")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let action = target.rsplit('.').next().unwrap_or_default();
+            let body: serde_json::Value =
+                serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+            let cluster = body["cluster"].as_str().unwrap_or_default();
+            let running_task = |last_status: &str,
+                                desired: &str,
+                                health: &str,
+                                stop_code: Option<&str>,
+                                reason: Option<&str>| {
+                let mut task = serde_json::json!({
+                    "taskArn": "arn:aws:ecs:us-east-1:0:task/c/web-0",
+                    "taskDefinitionArn": "td-arn",
+                    "lastStatus": last_status,
+                    "desiredStatus": desired,
+                    "attachments": [{"details": [{"name": "privateIPv4Address", "value": "172.18.0.10"}]}],
+                    "containers": [{
+                        "name": "web",
+                        "containerArn": "container-arn",
+                        "runtimeId": "runtime-1",
+                        "lastStatus": last_status,
+                        "healthStatus": health,
+                        "exitCode": 0,
+                        "networkInterfaces": [{"privateIpv4Address": "172.18.0.11"}],
+                        "networkBindings": [{"containerPort": 18080, "hostPort": 18080}]
+                    }]
+                });
+                if let Some(code) = stop_code {
+                    task["stopCode"] = serde_json::json!(code);
+                }
+                if let Some(reason) = reason {
+                    task["stoppedReason"] = serde_json::json!(reason);
+                }
+                task
+            };
+            match action {
+                "RunTask" => {
+                    if body["taskDefinition"] == "bad" {
+                        return (
+                            200,
+                            serde_json::json!({
+                                "tasks": [],
+                                "failures": [{"arn": "td-bad", "reason": "RESOURCE:CPU"}]
+                            })
+                            .to_string(),
+                        );
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "tasks": [running_task("PENDING", "RUNNING", "UNKNOWN", None, None)],
+                            "failures": []
+                        })
+                        .to_string(),
+                    )
+                }
+                "DescribeTasks" => match cluster {
+                    "stop" => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [running_task("STOPPED", "STOPPED", "UNKNOWN", Some("EssentialContainerExited"), Some("boom"))],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                    "unhealthy" => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [running_task("RUNNING", "RUNNING", "UNHEALTHY", None, None)],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                    "missing" => (200, "{\"tasks\":[],\"failures\":[]}".to_string()),
+                    "timeout" => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [running_task("PENDING", "RUNNING", "UNKNOWN", None, None)],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                    "poll" => {
+                        let count = poll_handler.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "tasks": [running_task("ACTIVATING", "RUNNING", "UNKNOWN", None, None)],
+                                    "failures": []
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "tasks": [running_task("RUNNING", "RUNNING", "UNKNOWN", None, None)],
+                                    "failures": []
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    "service-ok" => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [{
+                                "taskArn": "arn:aws:ecs:us-east-1:0:task/service-ok/web-0",
+                                "taskDefinitionArn": "td-arn",
+                                "lastStatus": "RUNNING",
+                                "desiredStatus": "RUNNING",
+                                "containers": [{"name": "web", "lastStatus": "RUNNING", "healthStatus": "UNKNOWN"}]
+                            }],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                    "service-failed" => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [{
+                                "taskArn": "arn:aws:ecs:us-east-1:0:task/service-failed/web-0",
+                                "taskDefinitionArn": "td-arn",
+                                "lastStatus": "STOPPED",
+                                "desiredStatus": "STOPPED",
+                                "stopCode": "TaskFailedToStart",
+                                "stoppedReason": "exited 1",
+                                "containers": [{"name": "web", "lastStatus": "STOPPED", "exitCode": 1}]
+                            }],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                    _ => (
+                        200,
+                        serde_json::json!({
+                            "tasks": [running_task("RUNNING", "RUNNING", "UNKNOWN", None, None)],
+                            "failures": []
+                        })
+                        .to_string(),
+                    ),
+                },
+                "DeleteService" => {
+                    let name = body["service"].as_str().unwrap_or_default();
+                    if name == "not-found" || name == "cluster-missing" {
+                        let code = if name == "cluster-missing" {
+                            "ClusterNotFoundException"
+                        } else {
+                            "ServiceNotFoundException"
+                        };
+                        return (
+                            400,
+                            format!("{{\"__type\":\"com.amazonaws.ecs#{code}\",\"message\":\"missing\"}}"),
+                        );
+                    }
+                    (200, "{}".to_string())
+                }
+                "StopTask" => {
+                    let task = body["task"].as_str().unwrap_or_default();
+                    if task == "missing" {
+                        (
+                            400,
+                            "{\"__type\":\"com.amazonaws.ecs#InvalidParameterException\",\"message\":\"not found\"}"
+                                .to_string(),
+                        )
+                    } else {
+                        (200, "{\"task\":{\"lastStatus\":\"STOPPED\"}}".to_string())
+                    }
+                }
+                "CreateService" => {
+                    let name = body["serviceName"].as_str().unwrap_or_default();
+                    if cluster == "race" {
+                        return (
+                            400,
+                            "{\"__type\":\"ClientException\",\"message\":\"Creation of service was not idempotent.\"}"
+                                .to_string(),
+                        );
+                    }
+                    if cluster == "conflict" {
+                        return (
+                            400,
+                            "{\"__type\":\"ClientException\",\"message\":\"Creation of service was not idempotent.\"}"
+                                .to_string(),
+                        );
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "service": {
+                                "serviceName": name,
+                                "serviceArn": format!("arn:service/{name}"),
+                                "taskDefinition": body["taskDefinition"],
+                                "status": "ACTIVE",
+                                "desiredCount": body["desiredCount"],
+                                "runningCount": 0,
+                                "pendingCount": 0,
+                                "networkConfiguration": body["networkConfiguration"]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                "UpdateService" => (
+                    200,
+                    serde_json::json!({
+                        "service": {
+                            "serviceName": body["service"],
+                            "serviceArn": format!("arn:service/{}", body["service"].as_str().unwrap_or_default()),
+                            "taskDefinition": body["taskDefinition"],
+                            "status": "ACTIVE",
+                            "desiredCount": body["desiredCount"],
+                            "runningCount": 0,
+                            "pendingCount": 1,
+                            "networkConfiguration": body["networkConfiguration"]
+                        }
+                    })
+                    .to_string(),
+                ),
+                "DescribeServices" => {
+                    let name = body["services"][0].as_str().unwrap_or_default();
+                    match cluster {
+                        "missing-service" => (
+                            200,
+                            serde_json::json!({"services": [], "failures": [{"arn": name, "reason": "MISSING"}]}).to_string(),
+                        ),
+                        "service-new" => {
+                            let count = new_service_handler.fetch_add(1, Ordering::SeqCst);
+                            if count == 0 {
+                                (
+                                    200,
+                                    serde_json::json!({"services": [], "failures": [{"arn": name, "reason": "MISSING"}]}).to_string(),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    serde_json::json!({
+                                        "services": [{
+                                            "serviceName": name,
+                                            "serviceArn": "arn:service/web",
+                                            "taskDefinition": "td-arn",
+                                            "status": "ACTIVE",
+                                            "desiredCount": 1,
+                                            "runningCount": 1,
+                                            "pendingCount": 0,
+                                            "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                        }],
+                                        "failures": []
+                                    }).to_string(),
+                                )
+                            }
+                        }
+                        "race" | "conflict" => {
+                            let count = race_handler.fetch_add(1, Ordering::SeqCst);
+                            if cluster == "race" && count == 0 {
+                                (
+                                    200,
+                                    serde_json::json!({"services": [], "failures": [{"arn": name, "reason": "MISSING"}]}).to_string(),
+                                )
+                            } else {
+                                let matching = body["services"][0].as_str().unwrap_or_default();
+                                let desired = if cluster == "conflict" { 2 } else { 1 };
+                                (
+                                    200,
+                                    serde_json::json!({
+                                        "services": [{
+                                            "serviceName": matching,
+                                            "serviceArn": format!("arn:service/{matching}"),
+                                            "taskDefinition": "td-arn",
+                                            "status": "ACTIVE",
+                                            "desiredCount": desired,
+                                            "runningCount": 1,
+                                            "pendingCount": 0,
+                                            "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                        }],
+                                        "failures": []
+                                    }).to_string(),
+                                )
+                            }
+                        }
+                        "service-inactive" => (
+                            200,
+                            serde_json::json!({
+                                "services": [{
+                                    "serviceName": name,
+                                    "serviceArn": "arn:service/inactive",
+                                    "taskDefinition": "td-arn",
+                                    "status": "INACTIVE",
+                                    "desiredCount": 1,
+                                    "runningCount": 0,
+                                    "pendingCount": 0,
+                                    "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                }],
+                                "failures": []
+                            }).to_string(),
+                        ),
+                        "service-deployment" => (
+                            200,
+                            serde_json::json!({
+                                "services": [{
+                                    "serviceName": name,
+                                    "serviceArn": "arn:service/deployment",
+                                    "taskDefinition": "td-arn",
+                                    "status": "ACTIVE",
+                                    "desiredCount": 1,
+                                    "runningCount": 0,
+                                    "pendingCount": 1,
+                                    "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}},
+                                    "deployments": [{"rolloutState": "FAILED", "rolloutStateReason": "no capacity"}]
+                                }],
+                                "failures": []
+                            }).to_string(),
+                        ),
+                        "service-timeout" => (
+                            200,
+                            serde_json::json!({
+                                "services": [{
+                                    "serviceName": name,
+                                    "serviceArn": "arn:service/timeout",
+                                    "taskDefinition": "td-arn",
+                                    "status": "ACTIVE",
+                                    "desiredCount": 1,
+                                    "runningCount": 0,
+                                    "pendingCount": 1,
+                                    "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                }],
+                                "failures": []
+                            }).to_string(),
+                        ),
+                        "service-ok" | "service-failed" => {
+                            let initialized = service_handler.fetch_add(1, Ordering::SeqCst) > 0;
+                            let running = if initialized { 1 } else { 0 };
+                            let pending = if initialized { 0 } else { 1 };
+                            (
+                                200,
+                                serde_json::json!({
+                                    "services": [{
+                                        "serviceName": name,
+                                        "serviceArn": "arn:service/ok",
+                                        "taskDefinition": "td-arn",
+                                        "status": "ACTIVE",
+                                        "desiredCount": 1,
+                                        "runningCount": running,
+                                        "pendingCount": pending,
+                                        "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                    }],
+                                    "failures": []
+                                })
+                                .to_string(),
+                            )
+                        }
+                        _ => (
+                            200,
+                            serde_json::json!({
+                                "services": [{
+                                    "serviceName": name,
+                                    "serviceArn": "arn:service/web",
+                                    "taskDefinition": body["services"][0],
+                                    "status": "ACTIVE",
+                                    "desiredCount": 1,
+                                    "runningCount": 1,
+                                    "pendingCount": 0,
+                                    "networkConfiguration": {"awsvpcConfiguration": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"], "assignPublicIp": "DISABLED"}}
+                                }],
+                                "failures": []
+                            })
+                            .to_string(),
+                        ),
+                    }
+                }
+                "ListTasks" => {
+                    let desired = body["desiredStatus"].as_str().unwrap_or_default();
+                    match cluster {
+                        "service-failed" if desired == "STOPPED" => (
+                            200,
+                            "{\"taskArns\":[\"arn:aws:ecs:us-east-1:0:task/service-failed/web-0\"]}"
+                                .to_string(),
+                        ),
+                        "service-failed" => (200, "{\"taskArns\":[]}".to_string()),
+                        "service-ok" if desired == "STOPPED" => {
+                            (200, "{\"taskArns\":[]}".to_string())
+                        }
+                        "service-ok" => (
+                            200,
+                            "{\"taskArns\":[\"arn:aws:ecs:us-east-1:0:task/service-ok/web-0\"]}"
+                                .to_string(),
+                        ),
+                        _ => (200, "{\"taskArns\":[]}".to_string()),
+                    }
+                }
+                other => (404, format!("{{\"message\":\"unhandled {other}\"}}")),
+            }
+        });
+        let endpoint = format!("http://localhost:{port}");
+        let client = HttpMinistackClient::new();
+        let launch = EcsLaunchRequest {
+            cluster: "poll".to_string(),
+            task_definition: "td-arn".to_string(),
+            launch: EcsLaunchMode::RunTask,
+            desired_count: 1,
+            service_name: None,
+            network_mode: EcsNetworkMode::Awsvpc,
+            subnets: vec!["subnet-a".to_string()],
+            security_groups: vec!["sg-a".to_string()],
+        };
+        let tasks = client.run_ecs_tasks(&endpoint, &launch).expect("run");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].arn, "arn:aws:ecs:us-east-1:0:task/c/web-0");
+        assert_eq!(tasks[0].private_ip.as_deref(), Some("172.18.0.10"));
+        let container = &tasks[0].containers[0];
+        assert_eq!(container.private_ip.as_deref(), Some("172.18.0.11"));
+        assert_eq!(container.arn.as_deref(), Some("container-arn"));
+        assert_eq!(container.runtime_id.as_deref(), Some("runtime-1"));
+        assert_eq!(container.health_status.as_deref(), Some("UNKNOWN"));
+        assert_eq!(container.exit_code, Some(0));
+        assert_eq!(container.ports[0].host_port, Some(18080));
+        let polled = client
+            .wait_until_ecs_tasks_running(&endpoint, "poll", &[tasks[0].arn.clone()], 1000)
+            .expect("poll");
+        assert_eq!(polled[0].last_status, "RUNNING");
+        assert_eq!(polled[0].containers[0].last_status, "RUNNING");
+        assert!(client
+            .wait_until_ecs_tasks_running(&endpoint, "stop", &[tasks[0].arn.clone()], 100)
+            .expect_err("stopped")
+            .to_string()
+            .contains("EssentialContainerExited"));
+        assert!(client
+            .wait_until_ecs_tasks_running(&endpoint, "unhealthy", &[tasks[0].arn.clone()], 100)
+            .expect_err("unhealthy")
+            .to_string()
+            .contains("UNHEALTHY"));
+        assert!(client
+            .wait_until_ecs_tasks_running(&endpoint, "missing", &[tasks[0].arn.clone()], 100)
+            .is_err());
+        assert!(client
+            .wait_until_ecs_tasks_running(&endpoint, "timeout", &[tasks[0].arn.clone()], 40)
+            .is_err());
+        let bad_launch = EcsLaunchRequest {
+            task_definition: "bad".to_string(),
+            ..launch.clone()
+        };
+        assert!(client.run_ecs_tasks(&endpoint, &bad_launch).is_err());
+
+        let service_launch = EcsLaunchRequest {
+            cluster: "service-new".to_string(),
+            task_definition: "td-arn".to_string(),
+            launch: EcsLaunchMode::Service,
+            desired_count: 1,
+            service_name: Some("web".to_string()),
+            network_mode: EcsNetworkMode::Awsvpc,
+            subnets: vec!["subnet-a".to_string()],
+            security_groups: vec!["sg-a".to_string()],
+        };
+        let created = client
+            .ensure_ecs_service(&endpoint, &service_launch)
+            .expect("create service");
+        assert_eq!(created.name, "web");
+        let mut changed = service_launch.clone();
+        changed.desired_count = 2;
+        client
+            .ensure_ecs_service(&endpoint, &changed)
+            .expect("update service");
+        let race_launch = EcsLaunchRequest {
+            cluster: "race".to_string(),
+            ..service_launch.clone()
+        };
+        let raced = client
+            .ensure_ecs_service(&endpoint, &race_launch)
+            .expect("race fallback");
+        assert_eq!(raced.name, "web");
+        let conflict_launch = EcsLaunchRequest {
+            cluster: "conflict".to_string(),
+            ..service_launch.clone()
+        };
+        client
+            .ensure_ecs_service(&endpoint, &conflict_launch)
+            .expect("conflict update");
+
+        let ok_service = EcsLaunchRequest {
+            cluster: "service-ok".to_string(),
+            ..service_launch.clone()
+        };
+        let (service, service_tasks) = client
+            .wait_until_ecs_service_ready(&endpoint, "service-ok", "web", "td-arn", 1, 1000)
+            .expect("service ready");
+        assert_eq!(service.name, "web");
+        assert_eq!(service_tasks.len(), 1);
+        assert_eq!(
+            service_tasks[0].arn,
+            "arn:aws:ecs:us-east-1:0:task/service-ok/web-0"
+        );
+        let failed_error = client
+            .wait_until_ecs_service_ready(&endpoint, "service-failed", "web", "td-arn", 1, 1000)
+            .expect_err("failed service");
+        assert!(failed_error.to_string().contains("TaskFailedToStart"));
+        assert!(client
+            .wait_until_ecs_service_ready(&endpoint, "service-deployment", "web", "td-arn", 1, 100)
+            .expect_err("deployment")
+            .to_string()
+            .contains("no capacity"));
+        assert!(client
+            .wait_until_ecs_service_ready(&endpoint, "service-inactive", "web", "td-arn", 1, 100)
+            .is_err());
+        assert!(client
+            .wait_until_ecs_service_ready(&endpoint, "service-timeout", "web", "td-arn", 1, 40)
+            .is_err());
+        let _ = ok_service;
+
+        assert!(client
+            .delete_ecs_service(&endpoint, "c", "web")
+            .expect("delete"));
+        assert!(!client
+            .delete_ecs_service(&endpoint, "c", "not-found")
+            .expect("not found"));
+        assert!(!client
+            .delete_ecs_service(&endpoint, "c", "cluster-missing")
+            .expect("cluster missing"));
+        assert!(client
+            .stop_ecs_task(&endpoint, "c", "arn:task")
+            .expect("stop"));
+        assert!(!client
+            .stop_ecs_task(&endpoint, "c", "missing")
+            .expect("stop missing"));
+
+        let recorded = requests.lock().expect("requests mutex").clone();
+        let run_request = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.RunTask")
+            })
+            .expect("run task request");
+        let run_body: serde_json::Value =
+            serde_json::from_str(&run_request.body).expect("run body");
+        assert_eq!(run_body["cluster"], "poll");
+        assert_eq!(run_body["taskDefinition"], "td-arn");
+        assert_eq!(run_body["count"], 1);
+        assert_eq!(run_body["launchType"], "EC2");
+        assert_eq!(
+            run_body["networkConfiguration"]["awsvpcConfiguration"]["subnets"][0],
+            "subnet-a"
+        );
+        assert_eq!(
+            run_body["networkConfiguration"]["awsvpcConfiguration"]["securityGroups"][0],
+            "sg-a"
+        );
+        assert_eq!(
+            run_body["networkConfiguration"]["awsvpcConfiguration"]["assignPublicIp"],
+            "DISABLED"
+        );
+        let create_service = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.CreateService")
+            })
+            .expect("create service request");
+        let create_body: serde_json::Value =
+            serde_json::from_str(&create_service.body).expect("create body");
+        assert_eq!(create_body["serviceName"], "web");
+        assert_eq!(create_body["taskDefinition"], "td-arn");
+        assert_eq!(create_body["desiredCount"], 1);
+        assert_eq!(create_body["launchType"], "EC2");
+        let update_service = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.UpdateService")
+            })
+            .expect("update service request");
+        let update_body: serde_json::Value =
+            serde_json::from_str(&update_service.body).expect("update body");
+        assert_eq!(update_body["desiredCount"], 2);
+        let stop_request = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.StopTask")
+            })
+            .expect("stop request");
+        assert!(stop_request.body.contains("\"reason\":\"ether cleanup\""));
+        let delete_request = recorded
+            .iter()
+            .find(|request| {
+                request.headers.get("x-amz-target").map(String::as_str)
+                    == Some("AmazonEC2ContainerServiceV20141113.DeleteService")
+            })
+            .expect("delete service request");
+        assert!(delete_request.body.contains("\"force\":true"));
     }
 }

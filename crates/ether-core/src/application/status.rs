@@ -175,6 +175,7 @@ impl<'a> StatusUseCase<'a> {
                 redis,
                 memcached,
                 resources: record.resources.clone(),
+                ecs: record.ecs.clone(),
             };
 
             if let Some(mut existing) = persisted {
@@ -823,5 +824,104 @@ mod tests {
             .snapshot()
             .iter()
             .any(|call| call.starts_with("cloud.describe")));
+    }
+
+    #[test]
+    fn status_reports_ecs_metadata_without_extra_cloud_calls() {
+        use crate::domain::{
+            EcsClusterRecord, EcsContainerRecord, EcsPortRecord, EcsRecord, EcsServiceRecord,
+            EcsTaskDefinitionRecord, EcsTaskRecord,
+        };
+        let ecs = EcsRecord {
+            cluster: Some(EcsClusterRecord {
+                name: "cluster".to_string(),
+                arn: "cluster-arn".to_string(),
+                status: "available".to_string(),
+            }),
+            task_definitions: vec![EcsTaskDefinitionRecord {
+                family: "web".to_string(),
+                revision: 1,
+                arn: "td-arn".to_string(),
+                status: "available".to_string(),
+            }],
+            services: vec![EcsServiceRecord {
+                family: "web".to_string(),
+                name: "web".to_string(),
+                arn: "svc-arn".to_string(),
+                task_definition: "td-arn".to_string(),
+                desired_count: 1,
+                running_count: 1,
+                pending_count: 0,
+                status: "available".to_string(),
+            }],
+            tasks: vec![EcsTaskRecord {
+                family: "web".to_string(),
+                arn: "task-arn".to_string(),
+                task_definition: "td-arn".to_string(),
+                service_arn: Some("svc-arn".to_string()),
+                last_status: "RUNNING".to_string(),
+                desired_status: "RUNNING".to_string(),
+                status: "available".to_string(),
+                containers: vec![EcsContainerRecord {
+                    name: "web".to_string(),
+                    image: "redis:7-alpine".to_string(),
+                    arn: Some("container-arn".to_string()),
+                    runtime_id: Some("runtime-1".to_string()),
+                    last_status: "RUNNING".to_string(),
+                    health_status: Some("UNKNOWN".to_string()),
+                    exit_code: None,
+                    private_ip: None,
+                    ports: vec![EcsPortRecord {
+                        container_port: 18080,
+                        host_port: Some(18080),
+                        url: Some("http://127.0.0.1:18080".to_string()),
+                    }],
+                }],
+            }],
+        };
+        let calls = CallLog::new();
+        let id = SandboxId::new("sbx-1").expect("id");
+        let container_name = ministack_container_name(&id);
+        let record = running_record("sbx-1", 1000).with_ecs(ecs.clone());
+        let mut repository = RecordingRepository::new(calls.clone()).with_records(vec![record]);
+        let runtime = RecordingRuntime::new(calls.clone())
+            .with_inspect(Some(running_status(&container_name)));
+        let cloud = RecordingCloudProvisioner::new(calls.clone());
+        let clock = FixedClock::new(1_120_000);
+        let reports = block_on(
+            StatusUseCase::new(Some(&runtime), &mut repository, &cloud, &clock).execute(Some(&id)),
+        )
+        .expect("status succeeds");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].ecs, ecs);
+        assert_eq!(reports[0].state, SandboxState::Running);
+        let logged = calls.snapshot();
+        assert!(!logged.iter().any(|call| call.contains("ecs")));
+        let debug = format!("{:?}", reports[0]);
+        assert!(!debug.contains("secret-value"), "{debug}");
+
+        let empty_calls = CallLog::new();
+        let empty_id = SandboxId::new("sbx-2").expect("id");
+        let empty_container = ministack_container_name(&empty_id);
+        let mut empty_repository = RecordingRepository::new(empty_calls.clone())
+            .with_records(vec![running_record("sbx-2", 1000)]);
+        let empty_runtime = RecordingRuntime::new(empty_calls.clone())
+            .with_inspect(Some(running_status(&empty_container)));
+        let empty_cloud = RecordingCloudProvisioner::new(empty_calls.clone());
+        let reports = block_on(
+            StatusUseCase::new(
+                Some(&empty_runtime),
+                &mut empty_repository,
+                &empty_cloud,
+                &clock,
+            )
+            .execute(Some(&empty_id)),
+        )
+        .expect("status empty ecs");
+        assert!(reports[0].ecs.is_empty());
+        assert!(!empty_calls
+            .snapshot()
+            .iter()
+            .any(|call| call.contains("ecs")));
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -219,7 +220,27 @@ fn parse_container_status(
             }
         }
     }
-    Ok(ContainerStatus::new(id, name, running, state, exit_code).with_details(started_at, ports))
+    let labels = parse_labels(value);
+    Ok(ContainerStatus::new(id, name, running, state, exit_code)
+        .with_details(started_at, ports)
+        .with_labels(labels))
+}
+
+fn parse_labels(value: &Value) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let object = value
+        .get("Config")
+        .and_then(|config| config.get("Labels"))
+        .and_then(Value::as_object)
+        .or_else(|| value.get("Labels").and_then(Value::as_object));
+    if let Some(object) = object {
+        for (key, value) in object {
+            if let Some(text) = value.as_str() {
+                labels.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    labels
 }
 
 pub struct SocketContainerRuntime {
@@ -834,7 +855,9 @@ impl ContainerRuntime for SocketContainerRuntime {
                 .to_string();
             let running = state.eq_ignore_ascii_case("running")
                 || state.to_ascii_lowercase().starts_with("up");
-            containers.push(ContainerStatus::new(id, name, running, state, None));
+            let labels = parse_labels(item);
+            containers
+                .push(ContainerStatus::new(id, name, running, state, None).with_labels(labels));
         }
         Ok(containers)
     }
@@ -2171,5 +2194,68 @@ mod tests {
         assert_eq!(instance.id, "ctr-existing");
         let recorded = requests.lock().expect("requests mutex").clone();
         assert_eq!(recorded[2].path, "/containers/ctr-existing/start");
+    }
+
+    #[test]
+    fn container_runtime_parses_container_labels_for_ecs_cleanup() {
+        let inspect = serde_json::json!({
+            "Id": "ctr-1",
+            "Name": "/ministack-ecs-abcdef12-web",
+            "State": {"Running": true, "Status": "running", "ExitCode": 0},
+            "Config": {"Labels": {"ministack": "ecs", "ministack.instance": "sbx-1:4566", "bad": 5}},
+            "NetworkSettings": {"Ports": {"4566/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4566"}]}},
+        });
+        let status = parse_container_status(&inspect, "fallback").expect("inspect");
+        assert_eq!(
+            status.labels.get("ministack").map(String::as_str),
+            Some("ecs")
+        );
+        assert_eq!(
+            status.labels.get("ministack.instance").map(String::as_str),
+            Some("sbx-1:4566")
+        );
+        assert!(!status.labels.contains_key("bad"));
+        assert_eq!(status.ports, vec![PortBinding::new(4566, 4566)]);
+        let top_level = serde_json::json!({
+            "Id": "ctr-2",
+            "Name": "/other",
+            "State": {"Running": false, "Status": "exited", "ExitCode": 7},
+            "Labels": {"a": "b"},
+        });
+        let status = parse_container_status(&top_level, "other").expect("top labels");
+        assert_eq!(status.labels.get("a").map(String::as_str), Some("b"));
+        assert_eq!(status.exit_code, Some(7));
+        let no_labels = serde_json::json!({"Id": "ctr-3", "Name": "/third"});
+        let status = parse_container_status(&no_labels, "third").expect("no labels");
+        assert!(status.labels.is_empty());
+
+        let listed = serde_json::json!([
+            {"Id": "list-1", "Names": ["/ministack-ecs-abcdef12-web"], "State": "running", "Labels": {"com.amazonaws.ecs.task-arn": "arn:1", "ignored": 1}},
+            {"Id": "list-2", "Names": ["/plain"], "State": "exited"},
+            {"Id": "list-3", "Names": ["/bad"], "State": "running", "Labels": "nope"},
+        ]);
+        let transport = MockTransport::new(vec![Ok(json_response(200, listed))]);
+        let runtime = SocketContainerRuntime::new(
+            podman_detected("/run/user/1000/podman/podman.sock"),
+            Arc::new(transport),
+            Arc::new(RecordingCommandRunner::new()),
+        );
+        let statuses = block_on(runtime.list_containers()).expect("list");
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(
+            statuses[0]
+                .labels
+                .get("com.amazonaws.ecs.task-arn")
+                .map(String::as_str),
+            Some("arn:1")
+        );
+        assert_eq!(statuses[0].labels.len(), 1);
+        assert!(statuses[1].labels.is_empty());
+        assert!(statuses[2].labels.is_empty());
+
+        let default = ContainerStatus::new("id", "name", true, "running", None);
+        assert!(default.labels.is_empty());
+        let labels = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        assert_eq!(default.clone().with_labels(labels.clone()).labels, labels);
     }
 }

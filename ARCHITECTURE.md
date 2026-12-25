@@ -332,6 +332,51 @@ emits a redacted `SANDBOX_ERROR` and keeps checkpoints retryable; no secret
 value is ever persisted or emitted beyond the explicit local dummy
 `ether-local` binding.
 
+## ECS Provisioning Flow
+
+`domain::ecs` defines validated `EcsConfig` values (cluster name, subnets,
+security groups, sorted task definitions with ordered container definitions,
+ports, env/secrets maps, flags, and health-check metadata), deterministic
+`ecs_cluster_name` plus default subnet/security-group identifiers, request and
+instance types, and persisted `EcsRecord` records (`cluster`,
+`task_definitions`, `services`, `tasks`, containers, ports) with canonical
+ordering and compact `event_detail_json`. `services.ecs` is optional and
+`enabled = false` leaves existing behavior unchanged; ECS requires
+`[cloud.ministack].nested_containers = true` and automatically adds `ecs` to
+`SERVICES`. `domain::manifest` exposes `ServicesConfig::with_ecs` and
+`ecs()`, `infrastructure::manifest` maps nested `[services.ecs]` DTOs and
+validates secret references against `[[secrets]]`, and `contract::
+ecs_environment_pairs` emits ordered `ECS_CLUSTER`, `ECS_CLUSTER_ARN`,
+`ECS_TASK_DEFINITION_<KEY>`, service/task/URL bindings with no container env or
+secret values.
+
+`ports::CloudProvisioner` adds default `NotImplemented` ECS ensure/wait/stop/
+delete methods. `HttpMinistackClient` implements them over AWS JSON 1.1 with
+`X-Amz-Target: AmazonEC2ContainerServiceV20141113.<Action>` using
+`DescribeClusters`/`CreateCluster`/`DeleteCluster`,
+`DescribeTaskDefinition`/`RegisterTaskDefinition`/`DeregisterTaskDefinition`,
+`RunTask`, `DescribeTasks`, `CreateService`/`DescribeServices`/`UpdateService`/
+`DeleteService`, `ListTasks`, and `StopTask`; task definitions send secrets as
+`valueFrom` ARNs, bridge port mappings include `hostPort`, `awsvpc` omits it,
+and `networkConfiguration.awsvpcConfiguration` carries configured subnets,
+security groups, and `assignPublicIp = "DISABLED"`. Task waits poll their state
+boundedly and fail fast on stopped or unhealthy tasks; service waits fail fast
+on stopped service tasks, failed deployments, or inactive services.
+
+`application::ecs` provisions cluster, task definitions, RunTask or service
+launches, and waits for running tasks after resources and before
+`SEED_COMPLETED`, emitting `ECS_PROVISIONED`; failures and `down`/`prune` clean
+services, tasks, task definitions, and cluster in reverse dependency order via
+`StopTask`, `DeleteService` with `force: true`, `DeregisterTaskDefinition`, and
+`DeleteCluster`, tolerating missing resources. Cleanup also sweeps MiniStack
+task containers by `ministack-ecs-` task prefix, `com.amazonaws.ecs.task-arn`,
+and `ministack`/`ministack.instance` labels before network removal so failed
+launches leave zero orphans; `ECS_CLEANED` is emitted before
+`RESOURCES_CLEANED` and `SANDBOX_STOPPED`, `status` passes ECS metadata through
+without extra cloud calls, and `prune` reports sorted `removed_ecs_clusters`,
+`removed_ecs_services`, `removed_ecs_tasks`, and
+`removed_ecs_task_definitions` while keeping failed checkpoints retryable.
+
 ## Release and Versioning
 
 - Workspace version is `0.1.0` in `Cargo.toml` `[workspace.package]`; both crates

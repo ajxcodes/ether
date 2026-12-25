@@ -773,6 +773,50 @@ mod mock_support {
         pub input: Option<String>,
     }
 
+    #[derive(Clone)]
+    pub struct MockEcsCluster {
+        pub arn: String,
+        pub status: String,
+    }
+
+    #[derive(Clone)]
+    pub struct MockEcsTaskDefinition {
+        pub arn: String,
+        pub family: String,
+        pub revision: u32,
+        pub status: String,
+        pub payload: serde_json::Value,
+    }
+
+    #[derive(Clone)]
+    pub struct MockEcsService {
+        pub arn: String,
+        pub task_definition: String,
+        pub status: String,
+        pub desired_count: u16,
+        pub network_configuration: serde_json::Value,
+        pub polls: u32,
+    }
+
+    #[derive(Clone)]
+    pub struct MockEcsTask {
+        pub arn: String,
+        pub task_definition_arn: String,
+        pub family: String,
+        pub cluster: String,
+        pub last_status: String,
+        pub desired_status: String,
+        pub stop_code: Option<String>,
+        pub stopped_reason: Option<String>,
+        pub private_ip: Option<String>,
+        pub network_mode: String,
+        pub container_defs: Vec<serde_json::Value>,
+        pub container_status: String,
+        pub health_status: String,
+        pub describe_ticks: u32,
+        pub service: Option<String>,
+    }
+
     pub struct MockState {
         pub alive: bool,
         pub port: u16,
@@ -794,6 +838,12 @@ mod mock_support {
         pub event_buses: BTreeMap<String, bool>,
         pub event_rules: BTreeMap<(String, String), MockEventRule>,
         pub event_targets: BTreeMap<(String, String, String), MockEventTarget>,
+        pub ecs_clusters: BTreeMap<String, MockEcsCluster>,
+        pub ecs_task_definitions: BTreeMap<String, Vec<MockEcsTaskDefinition>>,
+        pub ecs_services: BTreeMap<(String, String), MockEcsService>,
+        pub ecs_tasks: BTreeMap<String, MockEcsTask>,
+        pub ecs_delete_not_found: bool,
+        pub ecs_mutation_error: Option<String>,
         pub api_calls: Vec<String>,
     }
 
@@ -1157,6 +1207,777 @@ mod mock_support {
                 "application/x-amz-json-1.1",
                 json_error("UnknownOperationException", target).into_bytes(),
             ),
+        }
+    }
+
+    fn ecs_family_from_reference(reference: &str) -> String {
+        let after_slash = reference.rsplit('/').next().unwrap_or(reference);
+        after_slash
+            .split(':')
+            .next()
+            .unwrap_or(after_slash)
+            .to_string()
+    }
+
+    fn ecs_task_definition_json(definition: &MockEcsTaskDefinition) -> serde_json::Value {
+        let mut object = match &definition.payload {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        object.insert(
+            "taskDefinitionArn".to_string(),
+            serde_json::json!(definition.arn),
+        );
+        object.insert("family".to_string(), serde_json::json!(definition.family));
+        object.insert(
+            "revision".to_string(),
+            serde_json::json!(definition.revision),
+        );
+        object.insert("status".to_string(), serde_json::json!(definition.status));
+        serde_json::Value::Object(object)
+    }
+
+    fn ecs_find_task_definition<'a>(
+        state: &'a MockState,
+        reference: &str,
+    ) -> Option<&'a MockEcsTaskDefinition> {
+        if reference.contains("task-definition/") {
+            return state
+                .ecs_task_definitions
+                .values()
+                .flat_map(|items| items.iter())
+                .find(|item| item.arn == reference);
+        }
+        let family = ecs_family_from_reference(reference);
+        state
+            .ecs_task_definitions
+            .get(&family)
+            .and_then(|items| items.last())
+    }
+
+    fn ecs_task_def_parts(
+        state: &MockState,
+        task_definition: &str,
+        fallback_family: &str,
+    ) -> (Vec<serde_json::Value>, String, String) {
+        match ecs_find_task_definition(state, task_definition) {
+            Some(definition) => {
+                let containers = definition
+                    .payload
+                    .get("containerDefinitions")
+                    .and_then(|value| value.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let network_mode = definition
+                    .payload
+                    .get("networkMode")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("bridge")
+                    .to_string();
+                let family = definition.family.clone();
+                (containers, network_mode, family)
+            }
+            None => (
+                vec![serde_json::json!({"name": fallback_family, "image": "redis:7-alpine"})],
+                "bridge".to_string(),
+                fallback_family.to_string(),
+            ),
+        }
+    }
+
+    fn ecs_container_json(template: &serde_json::Value, task: &MockEcsTask) -> serde_json::Value {
+        let name = template
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("container");
+        let task_suffix = task.arn.rsplit('/').next().unwrap_or(&task.arn);
+        let mut object = serde_json::Map::new();
+        object.insert("name".to_string(), serde_json::json!(name));
+        object.insert(
+            "containerArn".to_string(),
+            serde_json::json!(format!(
+                "arn:aws:ecs:us-east-1:000000000000:container/{task_suffix}/{name}"
+            )),
+        );
+        object.insert(
+            "runtimeId".to_string(),
+            serde_json::json!(format!("runtime-{task_suffix}-{name}")),
+        );
+        object.insert(
+            "lastStatus".to_string(),
+            serde_json::json!(task.container_status),
+        );
+        object.insert(
+            "healthStatus".to_string(),
+            serde_json::json!(task.health_status),
+        );
+        if let Some(bindings) = template
+            .get("portMappings")
+            .and_then(|value| value.as_array())
+        {
+            let mut network_bindings = Vec::new();
+            for binding in bindings {
+                let Some(container_port) = binding
+                    .get("containerPort")
+                    .and_then(|value| value.as_u64())
+                else {
+                    continue;
+                };
+                if task.network_mode == "bridge" {
+                    let host_port = binding
+                        .get("hostPort")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(container_port);
+                    network_bindings.push(serde_json::json!({
+                        "containerPort": container_port,
+                        "hostPort": host_port,
+                        "protocol": "tcp",
+                    }));
+                } else {
+                    network_bindings.push(serde_json::json!({
+                        "containerPort": container_port,
+                        "protocol": "tcp",
+                    }));
+                }
+            }
+            if !network_bindings.is_empty() {
+                object.insert(
+                    "networkBindings".to_string(),
+                    serde_json::Value::Array(network_bindings),
+                );
+            }
+        }
+        if task.network_mode == "awsvpc" {
+            if let Some(ip) = &task.private_ip {
+                object.insert(
+                    "networkInterfaces".to_string(),
+                    serde_json::json!([{"privateIpv4Address": ip}]),
+                );
+            }
+        }
+        serde_json::Value::Object(object)
+    }
+
+    fn ecs_task_json(task: &MockEcsTask) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        object.insert("taskArn".to_string(), serde_json::json!(task.arn));
+        object.insert(
+            "taskDefinitionArn".to_string(),
+            serde_json::json!(task.task_definition_arn),
+        );
+        object.insert(
+            "lastStatus".to_string(),
+            serde_json::json!(task.last_status),
+        );
+        object.insert(
+            "desiredStatus".to_string(),
+            serde_json::json!(task.desired_status),
+        );
+        if let Some(stop_code) = &task.stop_code {
+            object.insert("stopCode".to_string(), serde_json::json!(stop_code));
+        }
+        if let Some(reason) = &task.stopped_reason {
+            object.insert("stoppedReason".to_string(), serde_json::json!(reason));
+        }
+        if task.network_mode == "awsvpc" {
+            if let Some(ip) = &task.private_ip {
+                object.insert(
+                    "attachments".to_string(),
+                    serde_json::json!([{
+                        "type": "ElasticNetworkInterface",
+                        "details": [{"name": "privateIPv4Address", "value": ip}],
+                    }]),
+                );
+            }
+        }
+        let containers: Vec<serde_json::Value> = task
+            .container_defs
+            .iter()
+            .map(|template| ecs_container_json(template, task))
+            .collect();
+        object.insert(
+            "containers".to_string(),
+            serde_json::Value::Array(containers),
+        );
+        serde_json::Value::Object(object)
+    }
+
+    fn ecs_service_json(
+        service: &MockEcsService,
+        service_name: &str,
+        running_count: u16,
+        pending_count: u16,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "serviceName": service_name,
+            "serviceArn": service.arn,
+            "taskDefinition": service.task_definition,
+            "status": service.status,
+            "desiredCount": service.desired_count,
+            "runningCount": running_count,
+            "pendingCount": pending_count,
+            "networkConfiguration": service.network_configuration,
+            "deployments": [{"rolloutState": "COMPLETED", "rolloutStateReason": ""}],
+        })
+    }
+
+    fn ecs_service_counts(state: &MockState, cluster: &str, service_name: &str) -> (u16, u16) {
+        let mut running = 0u16;
+        let mut pending = 0u16;
+        for task in state.ecs_tasks.values() {
+            if task.cluster == cluster && task.service.as_deref() == Some(service_name) {
+                match task.last_status.as_str() {
+                    "RUNNING" => running += 1,
+                    "STOPPED" => {}
+                    _ => pending += 1,
+                }
+            }
+        }
+        (running, pending)
+    }
+
+    fn ecs_ensure_service_tasks(state: &mut MockState, cluster: &str, service_name: &str) {
+        let Some(service) = state
+            .ecs_services
+            .get(&(cluster.to_string(), service_name.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        let existing: Vec<String> = state
+            .ecs_tasks
+            .values()
+            .filter(|task| task.cluster == cluster && task.service.as_deref() == Some(service_name))
+            .map(|task| task.arn.clone())
+            .collect();
+        let mut index = existing.len();
+        while index < usize::from(service.desired_count) {
+            let fallback_family = ecs_family_from_reference(&service.task_definition);
+            let (container_defs, network_mode, family) =
+                ecs_task_def_parts(state, &service.task_definition, &fallback_family);
+            let arn = format!("arn:aws:ecs:us-east-1:000000000000:task/{cluster}/{family}-{index}");
+            let private_ip = if network_mode == "awsvpc" {
+                Some(format!("172.18.0.{}", 10 + index))
+            } else {
+                None
+            };
+            state.ecs_tasks.insert(
+                arn.clone(),
+                MockEcsTask {
+                    arn,
+                    task_definition_arn: service.task_definition.clone(),
+                    family,
+                    cluster: cluster.to_string(),
+                    last_status: "PENDING".to_string(),
+                    desired_status: "RUNNING".to_string(),
+                    stop_code: None,
+                    stopped_reason: None,
+                    private_ip,
+                    network_mode,
+                    container_defs,
+                    container_status: "PENDING".to_string(),
+                    health_status: "UNKNOWN".to_string(),
+                    describe_ticks: 0,
+                    service: Some(service_name.to_string()),
+                },
+            );
+            index += 1;
+        }
+    }
+
+    fn ecs_advance_service(state: &mut MockState, cluster: &str, service_name: &str) {
+        let key = (cluster.to_string(), service_name.to_string());
+        let ready = {
+            let Some(service) = state.ecs_services.get_mut(&key) else {
+                return;
+            };
+            service.polls += 1;
+            service.polls >= 2
+        };
+        let task_arns: Vec<String> = if ready {
+            state
+                .ecs_tasks
+                .values()
+                .filter(|task| {
+                    task.cluster == cluster && task.service.as_deref() == Some(service_name)
+                })
+                .map(|task| task.arn.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for arn in task_arns {
+            if let Some(task) = state.ecs_tasks.get_mut(&arn) {
+                if task.last_status != "STOPPED" {
+                    task.last_status = "RUNNING".to_string();
+                    task.desired_status = "RUNNING".to_string();
+                    task.container_status = "RUNNING".to_string();
+                }
+            }
+        }
+    }
+
+    fn route_ecs(
+        action: &str,
+        body: &[u8],
+        state: &Arc<Mutex<MockState>>,
+    ) -> (u16, &'static str, Vec<u8>) {
+        let content_type = "application/x-amz-json-1.1";
+        let payload = json_body(body);
+        let mut guard = state.lock().expect("state mutex");
+        guard.api_calls.push(format!(
+            "target=AmazonEC2ContainerServiceV20141113.{action} body={}",
+            String::from_utf8_lossy(body)
+        ));
+        let string_field = |key: &str| {
+            payload
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let error = |code: &str, message: &str| -> (u16, &'static str, Vec<u8>) {
+            (400, content_type, json_error(code, message).into_bytes())
+        };
+        if let Some(message) = guard.ecs_mutation_error.clone() {
+            if matches!(
+                action,
+                "CreateCluster"
+                    | "DeleteCluster"
+                    | "RegisterTaskDefinition"
+                    | "DeregisterTaskDefinition"
+                    | "RunTask"
+                    | "CreateService"
+                    | "UpdateService"
+                    | "DeleteService"
+                    | "StopTask"
+            ) {
+                return error("ServerException", &message);
+            }
+        }
+        match action {
+            "DescribeClusters" => {
+                let names: Vec<String> = payload
+                    .get("clusters")
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut clusters = Vec::new();
+                let mut failures = Vec::new();
+                for name in names {
+                    if let Some(cluster) = guard.ecs_clusters.get(&name) {
+                        clusters.push(serde_json::json!({
+                            "clusterName": name,
+                            "clusterArn": cluster.arn,
+                            "status": cluster.status,
+                        }));
+                    } else {
+                        failures.push(serde_json::json!({"arn": name, "reason": "MISSING"}));
+                    }
+                }
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"clusters": clusters, "failures": failures})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "CreateCluster" => {
+                let name = string_field("clusterName");
+                let arn = format!("arn:aws:ecs:us-east-1:000000000000:cluster/{name}");
+                guard
+                    .ecs_clusters
+                    .entry(name.clone())
+                    .or_insert_with(|| MockEcsCluster {
+                        arn: arn.clone(),
+                        status: "ACTIVE".to_string(),
+                    });
+                let cluster = guard.ecs_clusters.get(&name).cloned().expect("cluster");
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({
+                        "cluster": {
+                            "clusterName": name,
+                            "clusterArn": cluster.arn,
+                            "status": cluster.status,
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            "DeleteCluster" => {
+                let name = string_field("cluster");
+                if guard.ecs_delete_not_found || guard.ecs_clusters.remove(&name).is_none() {
+                    return error("ClusterNotFoundException", "cluster not found");
+                }
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({
+                        "cluster": {
+                            "clusterName": name,
+                            "clusterArn": format!("arn:aws:ecs:us-east-1:000000000000:cluster/{name}"),
+                            "status": "INACTIVE",
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            "DescribeTaskDefinition" => {
+                let reference = string_field("taskDefinition");
+                let Some(definition) = ecs_find_task_definition(&guard, &reference) else {
+                    return error("ClientException", "Unable to describe task definition.");
+                };
+                let json = ecs_task_definition_json(definition);
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"taskDefinition": json})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "RegisterTaskDefinition" => {
+                let family = string_field("family");
+                let entries = guard
+                    .ecs_task_definitions
+                    .entry(family.clone())
+                    .or_default();
+                let revision = entries.len() as u32 + 1;
+                let arn = format!(
+                    "arn:aws:ecs:us-east-1:000000000000:task-definition/{family}:{revision}"
+                );
+                let definition = MockEcsTaskDefinition {
+                    arn,
+                    family,
+                    revision,
+                    status: "ACTIVE".to_string(),
+                    payload: payload.clone(),
+                };
+                let json = ecs_task_definition_json(&definition);
+                entries.push(definition);
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"taskDefinition": json})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "DeregisterTaskDefinition" => {
+                let arn = string_field("taskDefinition");
+                if guard.ecs_delete_not_found {
+                    return error("ClientException", "Unable to describe task definition.");
+                }
+                let mut found = None;
+                for definitions in guard.ecs_task_definitions.values_mut() {
+                    if let Some(definition) = definitions.iter_mut().find(|item| item.arn == arn) {
+                        definition.status = "INACTIVE".to_string();
+                        found = Some(ecs_task_definition_json(definition));
+                        break;
+                    }
+                }
+                let Some(json) = found else {
+                    return error("ClientException", "Unable to describe task definition.");
+                };
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"taskDefinition": json})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "RunTask" => {
+                let cluster = string_field("cluster");
+                let task_definition = string_field("taskDefinition");
+                let desired = payload
+                    .get("count")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(1) as u16;
+                let fallback_family = ecs_family_from_reference(&task_definition);
+                let existing: Vec<String> = guard
+                    .ecs_tasks
+                    .values()
+                    .filter(|task| {
+                        task.cluster == cluster
+                            && task.family == fallback_family
+                            && task.service.is_none()
+                            && task.task_definition_arn == task_definition
+                            && task.last_status != "STOPPED"
+                    })
+                    .map(|task| task.arn.clone())
+                    .collect();
+                if existing.len() < usize::from(desired) {
+                    let (container_defs, network_mode, family) =
+                        ecs_task_def_parts(&guard, &task_definition, &fallback_family);
+                    let mut index = existing.len();
+                    while index < usize::from(desired) {
+                        let arn = format!(
+                            "arn:aws:ecs:us-east-1:000000000000:task/{cluster}/{family}-{index}"
+                        );
+                        let private_ip = if network_mode == "awsvpc" {
+                            Some(format!("172.18.0.{}", 10 + index))
+                        } else {
+                            None
+                        };
+                        guard.ecs_tasks.insert(
+                            arn.clone(),
+                            MockEcsTask {
+                                arn,
+                                task_definition_arn: task_definition.clone(),
+                                family: family.clone(),
+                                cluster: cluster.clone(),
+                                last_status: "PENDING".to_string(),
+                                desired_status: "RUNNING".to_string(),
+                                stop_code: None,
+                                stopped_reason: None,
+                                private_ip,
+                                network_mode: network_mode.clone(),
+                                container_defs: container_defs.clone(),
+                                container_status: "PENDING".to_string(),
+                                health_status: "UNKNOWN".to_string(),
+                                describe_ticks: 0,
+                                service: None,
+                            },
+                        );
+                        index += 1;
+                    }
+                }
+                let tasks: Vec<serde_json::Value> = guard
+                    .ecs_tasks
+                    .values()
+                    .filter(|task| {
+                        task.cluster == cluster
+                            && task.family == fallback_family
+                            && task.service.is_none()
+                            && task.task_definition_arn == task_definition
+                            && task.last_status != "STOPPED"
+                    })
+                    .map(ecs_task_json)
+                    .collect();
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"tasks": tasks, "failures": []})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "DescribeTasks" => {
+                let arns: Vec<String> = payload
+                    .get("tasks")
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut tasks = Vec::new();
+                let mut failures = Vec::new();
+                for arn in arns {
+                    let Some(task) = guard.ecs_tasks.get_mut(&arn) else {
+                        failures.push(serde_json::json!({"arn": arn, "reason": "MISSING"}));
+                        continue;
+                    };
+                    if task.service.is_none()
+                        && task.last_status != "STOPPED"
+                        && task.last_status != "RUNNING"
+                    {
+                        if task.describe_ticks == 0 {
+                            task.last_status = "ACTIVATING".to_string();
+                            task.container_status = "PENDING".to_string();
+                            task.describe_ticks = 1;
+                        } else {
+                            task.last_status = "RUNNING".to_string();
+                            task.desired_status = "RUNNING".to_string();
+                            task.container_status = "RUNNING".to_string();
+                            task.describe_ticks = 2;
+                        }
+                    }
+                    tasks.push(ecs_task_json(task));
+                }
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"tasks": tasks, "failures": failures})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "CreateService" => {
+                let cluster = string_field("cluster");
+                let name = string_field("serviceName");
+                let key = (cluster.clone(), name.clone());
+                if guard.ecs_services.contains_key(&key) {
+                    return error("ClientException", "Creation of service was not idempotent.");
+                }
+                let service = MockEcsService {
+                    arn: format!("arn:aws:ecs:us-east-1:000000000000:service/{cluster}/{name}"),
+                    task_definition: string_field("taskDefinition"),
+                    status: "ACTIVE".to_string(),
+                    desired_count: payload
+                        .get("desiredCount")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0) as u16,
+                    network_configuration: payload
+                        .get("networkConfiguration")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    polls: 0,
+                };
+                let json = ecs_service_json(&service, &name, 0, 0);
+                guard.ecs_services.insert(key, service);
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"service": json})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "UpdateService" => {
+                let cluster = string_field("cluster");
+                let name = string_field("service");
+                let key = (cluster.clone(), name.clone());
+                let Some(service) = guard.ecs_services.get_mut(&key) else {
+                    return error("ServiceNotFoundException", "service not found");
+                };
+                service.task_definition = string_field("taskDefinition");
+                service.desired_count = payload
+                    .get("desiredCount")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(u64::from(service.desired_count))
+                    as u16;
+                if let Some(configuration) = payload.get("networkConfiguration") {
+                    service.network_configuration = configuration.clone();
+                }
+                service.status = "ACTIVE".to_string();
+                service.polls = 0;
+                let json = ecs_service_json(service, &name, 0, 0);
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"service": json})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "DescribeServices" => {
+                let cluster = string_field("cluster");
+                let names: Vec<String> = payload
+                    .get("services")
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for name in &names {
+                    ecs_ensure_service_tasks(&mut guard, &cluster, name);
+                    ecs_advance_service(&mut guard, &cluster, name);
+                }
+                let mut services = Vec::new();
+                let mut failures = Vec::new();
+                for name in names {
+                    let key = (cluster.clone(), name.clone());
+                    let Some(service) = guard.ecs_services.get(&key).cloned() else {
+                        failures.push(serde_json::json!({"arn": name, "reason": "MISSING"}));
+                        continue;
+                    };
+                    let (running, pending) = ecs_service_counts(&guard, &cluster, &name);
+                    services.push(ecs_service_json(&service, &name, running, pending));
+                }
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"services": services, "failures": failures})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "ListTasks" => {
+                let cluster = string_field("cluster");
+                let service_name = string_field("serviceName");
+                let desired_status = string_field("desiredStatus");
+                ecs_ensure_service_tasks(&mut guard, &cluster, &service_name);
+                let mut arns: Vec<String> = guard
+                    .ecs_tasks
+                    .values()
+                    .filter(|task| {
+                        task.cluster == cluster
+                            && task.service.as_deref() == Some(service_name.as_str())
+                            && if desired_status == "STOPPED" {
+                                task.last_status == "STOPPED"
+                            } else {
+                                task.last_status != "STOPPED"
+                            }
+                    })
+                    .map(|task| task.arn.clone())
+                    .collect();
+                arns.sort();
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"taskArns": arns})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            "DeleteService" => {
+                let cluster = string_field("cluster");
+                let name = string_field("service");
+                if guard.ecs_delete_not_found {
+                    return error("ServiceNotFoundException", "service not found");
+                }
+                let key = (cluster, name);
+                if guard.ecs_services.remove(&key).is_none() {
+                    return error("ServiceNotFoundException", "service not found");
+                }
+                (200, content_type, b"{}".to_vec())
+            }
+            "StopTask" => {
+                let cluster = string_field("cluster");
+                let arn = string_field("task");
+                if guard.ecs_delete_not_found {
+                    return error(
+                        "InvalidParameterException",
+                        "The referenced task was not found.",
+                    );
+                }
+                let Some(task) = guard.ecs_tasks.get_mut(&arn) else {
+                    return error(
+                        "InvalidParameterException",
+                        "The referenced task was not found.",
+                    );
+                };
+                task.last_status = "STOPPED".to_string();
+                task.desired_status = "STOPPED".to_string();
+                task.container_status = "STOPPED".to_string();
+                task.stop_code = Some("UserInitiated".to_string());
+                task.stopped_reason = Some("ether cleanup".to_string());
+                let json = ecs_task_json(task);
+                let _ = cluster;
+                (
+                    200,
+                    content_type,
+                    serde_json::json!({"task": json}).to_string().into_bytes(),
+                )
+            }
+            _ => error("UnknownOperationException", action),
         }
     }
 
@@ -1814,6 +2635,9 @@ mod mock_support {
                 if target.starts_with("secretsmanager.") || target.starts_with("AWSEvents.") {
                     return route_json(target, body, state);
                 }
+                if let Some(action) = target.strip_prefix("AmazonEC2ContainerServiceV20141113.") {
+                    return route_ecs(action, body, state);
+                }
                 if target.starts_with("DynamoDB") {
                     return (
                         200,
@@ -1934,6 +2758,12 @@ mod mock_support {
             event_buses: BTreeMap::new(),
             event_rules: BTreeMap::new(),
             event_targets: BTreeMap::new(),
+            ecs_clusters: BTreeMap::new(),
+            ecs_task_definitions: BTreeMap::new(),
+            ecs_services: BTreeMap::new(),
+            ecs_tasks: BTreeMap::new(),
+            ecs_delete_not_found: false,
+            ecs_mutation_error: None,
             api_calls: Vec::new(),
         }));
 
@@ -4281,4 +5111,620 @@ fn status_down_prune_json_report_messaging_resources_and_cleanup() {
             "second prune must omit empty {key}: {second_prune_raw}"
         );
     }
+}
+
+fn ecs_manifest(port: u16, disabled: bool) -> String {
+    let enabled_line = if disabled { "enabled = false\n" } else { "" };
+    format!(
+        r#"
+[sandbox]
+name = "ether"
+
+[[secrets]]
+name = "app/known"
+value = "super-secret-ecs-value"
+
+[cloud.ministack]
+port = {port}
+services = ["s3", "dynamodb"]
+
+[services.ecs]
+{enabled_line}cluster_name = "smoke-cluster"
+subnets = ["subnet-ether"]
+security_groups = ["sg-ether"]
+
+[[services.ecs.task_definitions]]
+family = "web"
+launch = "service"
+desired_count = 1
+network_mode = "bridge"
+
+[[services.ecs.task_definitions.containers]]
+name = "web"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "18080", "--save", ""]
+ports = [18080]
+essential = true
+env = {{ ETHER_ECS_SMOKE = "ok" }}
+secrets = {{ KNOWN = "app/known" }}
+health_check = {{ command = ["CMD-SHELL", "redis-cli -p 18080 ping || exit 1"], interval_seconds = 5, timeout_seconds = 3, retries = 3, start_period_seconds = 0 }}
+
+[[services.ecs.task_definitions]]
+family = "worker"
+launch = "run"
+desired_count = 1
+network_mode = "awsvpc"
+
+[[services.ecs.task_definitions.containers]]
+name = "worker"
+image = "redis:7-alpine"
+command = ["redis-server", "--port", "6379", "--save", ""]
+ports = [6379]
+"#
+    )
+}
+
+#[cfg(unix)]
+fn ecs_socket_env(socket_path: &Path) -> (String, String) {
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    (socket_string.clone(), socket_string)
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_provisions_ecs_cluster_task_definitions_services_and_run_tasks() {
+    let workspace = TempWorkspace::new("ether-cli-up-ecs");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        ecs_manifest(port, false),
+    )
+    .expect("write manifest");
+    let (socket_string, _) = ecs_socket_env(&socket_path);
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(!raw.contains("super-secret-ecs-value"), "{raw}");
+    let value = parse_json(&raw);
+    assert_eq!(value["ok"], true);
+    let data = &value["data"];
+    assert_json_fields_in_order(&raw, "\"data\":{", &["status", "env", "resources", "ecs"]);
+    let ecs = &data["ecs"];
+    assert_eq!(
+        ecs.as_object()
+            .expect("ecs")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["cluster", "services", "task_definitions", "tasks"]
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"ecs\":{",
+        &["cluster", "task_definitions", "services", "tasks"],
+    );
+    assert_eq!(ecs["cluster"]["name"], "smoke-cluster");
+    assert_eq!(ecs["cluster"]["status"], "available");
+    assert_eq!(ecs["cluster"]["available"], true);
+    assert!(ecs["cluster"]["arn"]
+        .as_str()
+        .expect("arn")
+        .starts_with("arn:aws:ecs:"));
+    assert_json_fields_in_order(
+        &raw,
+        "\"cluster\":{",
+        &["name", "arn", "status", "available"],
+    );
+    assert_eq!(
+        ecs["task_definitions"]
+            .as_array()
+            .expect("tds")
+            .iter()
+            .map(|td| td["family"].as_str().expect("family"))
+            .collect::<Vec<_>>(),
+        vec!["web", "worker"]
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"task_definitions\":[{",
+        &["family", "revision", "arn", "status", "available"],
+    );
+    assert_eq!(ecs["services"].as_array().expect("svcs").len(), 1);
+    let web_svc = &ecs["services"][0];
+    assert_json_fields_in_order(
+        &raw,
+        "\"services\":[{",
+        &[
+            "family",
+            "name",
+            "arn",
+            "task_definition",
+            "desired_count",
+            "running_count",
+            "pending_count",
+            "status",
+            "available",
+        ],
+    );
+    assert_eq!(web_svc["name"], "web");
+    assert_eq!(web_svc["running_count"], 1);
+    assert_eq!(web_svc["available"], true);
+    assert_eq!(
+        ecs["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .map(|task| task["family"].as_str().expect("family"))
+            .collect::<Vec<_>>(),
+        vec!["web", "worker"]
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"tasks\":[{",
+        &[
+            "family",
+            "arn",
+            "task_definition",
+            "service_arn",
+            "last_status",
+            "desired_status",
+            "status",
+            "available",
+            "containers",
+        ],
+    );
+    let web_task = &ecs["tasks"][0];
+    let worker_task = &ecs["tasks"][1];
+    assert_eq!(web_task["last_status"], "RUNNING");
+    assert_eq!(web_task["available"], true);
+    assert_eq!(web_task["service_arn"], web_svc["arn"]);
+    assert!(worker_task["service_arn"].is_null());
+    assert_json_fields_in_order(
+        &raw,
+        "\"containers\":[{",
+        &[
+            "name",
+            "image",
+            "arn",
+            "runtime_id",
+            "last_status",
+            "health_status",
+            "exit_code",
+            "private_ip",
+            "ports",
+            "available",
+        ],
+    );
+    assert_json_fields_in_order(
+        &raw,
+        "\"ports\":[{",
+        &["container_port", "host_port", "url"],
+    );
+    assert_eq!(web_task["containers"][0]["ports"][0]["host_port"], 18080);
+    assert_eq!(
+        web_task["containers"][0]["ports"][0]["url"],
+        "http://127.0.0.1:18080"
+    );
+    assert_eq!(worker_task["containers"][0]["private_ip"], "172.18.0.10");
+    assert_eq!(
+        worker_task["containers"][0]["ports"][0]["url"],
+        "http://172.18.0.10:6379"
+    );
+
+    let env_value = &data["env"];
+    let expected_order = [
+        "ECS_CLUSTER",
+        "ECS_CLUSTER_ARN",
+        "ECS_TASK_DEFINITION_WEB",
+        "ECS_SERVICE_WEB",
+        "ECS_SERVICE_WEB_ARN",
+        "ECS_TASK_WEB_ARN",
+        "ECS_SERVICE_URL_WEB",
+        "ECS_TASK_DEFINITION_WORKER",
+        "ECS_TASK_WORKER_ARN",
+        "ECS_TASK_URL_WORKER",
+    ];
+    assert_json_fields_in_order(&raw, "\"env\":{", &expected_order);
+    assert!(
+        raw.find("\"ECS_CLUSTER\":").expect("ecs env")
+            > raw
+                .find("\"ETHER_SECRET_APP_KNOWN_ARN\":")
+                .expect("secret arn env")
+    );
+    assert_eq!(env_value["ECS_CLUSTER"], "smoke-cluster");
+    assert_eq!(env_value["ECS_SERVICE_URL_WEB"], "http://127.0.0.1:18080");
+    assert_eq!(env_value["ECS_TASK_URL_WORKER"], "http://172.18.0.10:6379");
+
+    let checkpoint_raw = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(checkpoint_raw.contains("\"ecs\":{"), "{checkpoint_raw}");
+    assert!(
+        !checkpoint_raw.contains("super-secret-ecs-value"),
+        "{checkpoint_raw}"
+    );
+    assert!(
+        !checkpoint_raw.contains("ETHER_ECS_SMOKE"),
+        "{checkpoint_raw}"
+    );
+    let events_raw =
+        fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+            .expect("events");
+    assert!(
+        !events_raw.contains("super-secret-ecs-value"),
+        "{events_raw}"
+    );
+    let events: Vec<serde_json::Value> = events_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event"))
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind"))
+        .collect();
+    let ecs_pos = kinds
+        .iter()
+        .position(|kind| *kind == "ECS_PROVISIONED")
+        .expect("ecs event");
+    let seed_pos = kinds
+        .iter()
+        .position(|kind| *kind == "SEED_COMPLETED")
+        .expect("seed");
+    assert!(ecs_pos < seed_pos, "{kinds:?}");
+    let calls = state.lock().expect("state").api_calls.clone();
+    let joined = calls.join("\n");
+    for token in [
+        "AmazonEC2ContainerServiceV20141113.CreateCluster",
+        "AmazonEC2ContainerServiceV20141113.RegisterTaskDefinition",
+        "AmazonEC2ContainerServiceV20141113.CreateService",
+        "AmazonEC2ContainerServiceV20141113.RunTask",
+        "AmazonEC2ContainerServiceV20141113.DescribeTasks",
+        "AmazonEC2ContainerServiceV20141113.DescribeServices",
+        "AmazonEC2ContainerServiceV20141113.ListTasks",
+        "\"assignPublicIp\":\"DISABLED\"",
+        "\"subnets\":[\"subnet-ether\"]",
+        "\"securityGroups\":[\"sg-ether\"]",
+        "\"networkMode\":\"bridge\"",
+        "\"hostPort\":18080",
+        "\"interval\":5",
+    ] {
+        assert!(joined.contains(token), "missing {token} in {joined}");
+    }
+    assert!(joined.contains("arn:aws:secretsmanager:us-east-1:000000000000:secret:app/known"));
+    let spec = state.lock().expect("state").sandbox_id.clone();
+    assert_eq!(spec, "ether");
+    let runtime_spec = fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.json"))
+        .expect("checkpoint");
+    assert!(runtime_spec.contains("smoke-cluster"));
+}
+
+#[cfg(unix)]
+#[test]
+fn up_json_ecs_is_idempotent_and_preserves_no_ecs_shape() {
+    let workspace = TempWorkspace::new("ether-cli-up-ecs-idem");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        ecs_manifest(port, false),
+    )
+    .expect("manifest");
+    let (socket_string, _) = ecs_socket_env(&socket_path);
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let first_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let calls_after_first = state.lock().expect("state").api_calls.len();
+    let second_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let first = parse_json(&first_raw);
+    let second = parse_json(&second_raw);
+    assert_eq!(first["data"]["ecs"], second["data"]["ecs"]);
+    for key in [
+        "ECS_CLUSTER",
+        "ECS_CLUSTER_ARN",
+        "ECS_TASK_DEFINITION_WEB",
+        "ECS_SERVICE_WEB",
+        "ECS_SERVICE_WEB_ARN",
+        "ECS_TASK_WEB_ARN",
+        "ECS_SERVICE_URL_WEB",
+        "ECS_TASK_DEFINITION_WORKER",
+        "ECS_TASK_WORKER_ARN",
+        "ECS_TASK_URL_WORKER",
+    ] {
+        assert_eq!(
+            first["data"]["env"][key], second["data"]["env"][key],
+            "{key}"
+        );
+    }
+    let second_calls = state.lock().expect("state").api_calls[calls_after_first..].to_vec();
+    let second_joined = second_calls.join("\n");
+    for action in ["CreateCluster", "RegisterTaskDefinition", "CreateService"] {
+        assert!(
+            !second_joined.contains(&format!("AmazonEC2ContainerServiceV20141113.{action}")),
+            "{second_joined}"
+        );
+    }
+    assert!(
+        second_joined.contains("AmazonEC2ContainerServiceV20141113.DescribeClusters"),
+        "{second_joined}"
+    );
+    assert!(
+        second_joined.contains("AmazonEC2ContainerServiceV20141113.DescribeTaskDefinition"),
+        "{second_joined}"
+    );
+    assert!(
+        second_joined.contains("AmazonEC2ContainerServiceV20141113.DescribeServices"),
+        "{second_joined}"
+    );
+
+    for disabled in [false, true] {
+        let plain_workspace = TempWorkspace::new("ether-cli-no-ecs");
+        let plain_socket = plain_workspace.path().join("runtime.sock");
+        let (plain_port, _plain_state) = mock_support::spawn_mock_server(&plain_socket);
+        let toml = if disabled {
+            format!("[sandbox]\nname = \"ether\"\n[cloud.ministack]\nport = {plain_port}\nservices = [\"s3\"]\n[services.ecs]\nenabled = false\n[[services.ecs.task_definitions]]\nfamily = \"web\"\n[[services.ecs.task_definitions.containers]]\nname = \"web\"\nimage = \"redis:7-alpine\"\n")
+        } else {
+            format!("[sandbox]\nname = \"ether\"\n[cloud.ministack]\nport = {plain_port}\nservices = [\"s3\"]\n")
+        };
+        fs::write(plain_workspace.path().join(".ether.toml"), toml).expect("plain manifest");
+        let plain_socket_string = plain_socket.to_string_lossy().into_owned();
+        let plain_env = [("ETHER_CONTAINER_SOCKET", plain_socket_string.as_str())];
+        let up_raw = stdout(ether_in_with_env(
+            plain_workspace.path(),
+            &["up", "--json"],
+            &plain_env,
+            &["DOCKER_HOST"],
+        ));
+        assert!(!up_raw.contains("\"ecs\""), "{up_raw}");
+        assert!(!up_raw.contains("ECS_CLUSTER"), "{up_raw}");
+        let status_raw = stdout(ether_in_with_env(
+            plain_workspace.path(),
+            &["status", "--json"],
+            &plain_env,
+            &["DOCKER_HOST"],
+        ));
+        assert!(!status_raw.contains("\"ecs\""), "{status_raw}");
+        let down_raw = stdout(ether_in_with_env(
+            plain_workspace.path(),
+            &["down", "--json"],
+            &plain_env,
+            &["DOCKER_HOST"],
+        ));
+        assert!(!down_raw.contains("\"ecs\""), "{down_raw}");
+        let prune_raw = stdout(ether_in_with_env(
+            plain_workspace.path(),
+            &["prune", "--all", "--json"],
+            &plain_env,
+            &["DOCKER_HOST"],
+        ));
+        assert!(!prune_raw.contains("removed_ecs_"), "{prune_raw}");
+        let events_raw = fs::read_to_string(
+            plain_workspace
+                .path()
+                .join(".ether/sandboxes/ether.events.jsonl"),
+        )
+        .expect("events");
+        assert!(!events_raw.contains("ECS_"), "{events_raw}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn status_down_prune_json_report_ecs_cleanup_lists_and_error_tolerance() {
+    let workspace = TempWorkspace::new("ether-cli-ecs-lifecycle");
+    let socket_path = workspace.path().join("runtime.sock");
+    let (port, state) = mock_support::spawn_mock_server(&socket_path);
+    fs::write(
+        workspace.path().join(".ether.toml"),
+        ecs_manifest(port, false),
+    )
+    .expect("manifest");
+    let socket_string = socket_path.to_string_lossy().into_owned();
+    let env = [("ETHER_CONTAINER_SOCKET", socket_string.as_str())];
+    let up_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["up", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let up = parse_json(&up_raw);
+    let status_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["status", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let status = parse_json(&status_raw);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["status"], "RUNNING");
+    assert_eq!(status["data"]["ecs"], up["data"]["ecs"]);
+    let status_ecs = &status["data"]["ecs"];
+    assert_eq!(status_ecs["cluster"]["available"], true);
+    assert_eq!(status_ecs["tasks"][0]["last_status"], "RUNNING");
+
+    let calls_before_down = state.lock().expect("state").api_calls.len();
+    let down_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["down", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let down = parse_json(&down_raw);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["data"]["status"], "STOPPED");
+    for item in down["data"]["ecs"]["services"]
+        .as_array()
+        .expect("services")
+    {
+        assert_eq!(item["status"], "deleted");
+    }
+    for item in down["data"]["ecs"]["task_definitions"]
+        .as_array()
+        .expect("defs")
+    {
+        assert_eq!(item["status"], "deleted");
+    }
+    for item in down["data"]["ecs"]["tasks"].as_array().expect("tasks") {
+        assert_eq!(item["status"], "deleted");
+    }
+    assert_eq!(down["data"]["ecs"]["cluster"]["status"], "deleted");
+    let down_calls = state.lock().expect("state").api_calls[calls_before_down..].to_vec();
+    let down_joined = down_calls.join("\n");
+    for token in [
+        "AmazonEC2ContainerServiceV20141113.StopTask",
+        "AmazonEC2ContainerServiceV20141113.DeleteService",
+        "\"force\":true",
+        "AmazonEC2ContainerServiceV20141113.DeregisterTaskDefinition",
+        "AmazonEC2ContainerServiceV20141113.DeleteCluster",
+    ] {
+        assert!(
+            down_joined.contains(token),
+            "missing {token} in {down_joined}"
+        );
+    }
+    let events_raw =
+        fs::read_to_string(workspace.path().join(".ether/sandboxes/ether.events.jsonl"))
+            .expect("events");
+    let events: Vec<serde_json::Value> = events_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("event"))
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["kind"].as_str().expect("kind"))
+        .collect();
+    let cleaned_pos = kinds
+        .iter()
+        .position(|kind| *kind == "ECS_CLEANED")
+        .expect("ecs cleaned");
+    let stopped_pos = kinds
+        .iter()
+        .position(|kind| *kind == "SANDBOX_STOPPED")
+        .expect("stopped");
+    assert!(cleaned_pos < stopped_pos, "{kinds:?}");
+
+    let prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    let prune = parse_json(&prune_raw);
+    assert_eq!(prune["ok"], true);
+    assert_eq!(
+        prune["data"]["removed_ecs_clusters"],
+        serde_json::json!(["smoke-cluster"])
+    );
+    assert_eq!(
+        prune["data"]["removed_ecs_services"],
+        serde_json::json!(["smoke-cluster/web"])
+    );
+    assert_eq!(
+        prune["data"]["removed_ecs_tasks"]
+            .as_array()
+            .expect("tasks")
+            .len(),
+        2
+    );
+    assert_eq!(
+        prune["data"]["removed_ecs_task_definitions"]
+            .as_array()
+            .expect("defs")
+            .len(),
+        2
+    );
+    assert!(!workspace
+        .path()
+        .join(".ether/sandboxes/ether.json")
+        .exists());
+    let second_prune_raw = stdout(ether_in_with_env(
+        workspace.path(),
+        &["prune", "--all", "--json"],
+        &env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(
+        !second_prune_raw.contains("removed_ecs_"),
+        "{second_prune_raw}"
+    );
+
+    let tolerant_workspace = TempWorkspace::new("ether-cli-ecs-not-found");
+    let tolerant_socket = tolerant_workspace.path().join("runtime.sock");
+    let (tolerant_port, tolerant_state) = mock_support::spawn_mock_server(&tolerant_socket);
+    fs::write(
+        tolerant_workspace.path().join(".ether.toml"),
+        ecs_manifest(tolerant_port, false),
+    )
+    .expect("manifest");
+    let tolerant_socket_string = tolerant_socket.to_string_lossy().into_owned();
+    let tolerant_env = [("ETHER_CONTAINER_SOCKET", tolerant_socket_string.as_str())];
+    stdout(ether_in_with_env(
+        tolerant_workspace.path(),
+        &["up", "--json"],
+        &tolerant_env,
+        &["DOCKER_HOST"],
+    ));
+    tolerant_state.lock().expect("state").ecs_delete_not_found = true;
+    let tolerant_down_raw = stdout(ether_in_with_env(
+        tolerant_workspace.path(),
+        &["down", "--json"],
+        &tolerant_env,
+        &["DOCKER_HOST"],
+    ));
+    let tolerant_down = parse_json(&tolerant_down_raw);
+    assert_eq!(tolerant_down["ok"], true);
+    assert_eq!(tolerant_down["data"]["ecs"]["cluster"]["status"], "deleted");
+    let tolerant_prune_raw = stdout(ether_in_with_env(
+        tolerant_workspace.path(),
+        &["prune", "--all", "--json"],
+        &tolerant_env,
+        &["DOCKER_HOST"],
+    ));
+    assert!(parse_json(&tolerant_prune_raw)["ok"] == true);
+
+    let error_workspace = TempWorkspace::new("ether-cli-ecs-mutation-error");
+    let error_socket = error_workspace.path().join("runtime.sock");
+    let (error_port, error_state) = mock_support::spawn_mock_server(&error_socket);
+    fs::write(
+        error_workspace.path().join(".ether.toml"),
+        ecs_manifest(error_port, false),
+    )
+    .expect("manifest");
+    let error_socket_string = error_socket.to_string_lossy().into_owned();
+    let error_env = [("ETHER_CONTAINER_SOCKET", error_socket_string.as_str())];
+    stdout(ether_in_with_env(
+        error_workspace.path(),
+        &["up", "--json"],
+        &error_env,
+        &["DOCKER_HOST"],
+    ));
+    error_state.lock().expect("state").ecs_mutation_error = Some("ecs mutation failed".to_string());
+    let output = ether_in_with_env(
+        error_workspace.path(),
+        &["down", "--json"],
+        &error_env,
+        &["DOCKER_HOST"],
+    );
+    assert!(!output.status.success());
+    let error_raw = String::from_utf8(output.stdout).expect("stdout");
+    let error_value = parse_json(&error_raw);
+    assert_eq!(error_value["ok"], false);
+    assert_eq!(error_value["command"], "down");
+    assert_eq!(error_value["error"]["code"], "runtime");
+    assert!(error_workspace
+        .path()
+        .join(".ether/sandboxes/ether.json")
+        .exists());
 }

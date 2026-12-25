@@ -1,5 +1,6 @@
 mod cache;
 mod database;
+mod ecs;
 mod edition;
 mod error;
 mod event;
@@ -17,6 +18,21 @@ pub use cache::{
 pub use database::{
     rds_instance_identifier, DatabaseEngine, ExecuteSqlRequest, RdsInstance, RdsInstanceRecord,
     RdsProvisionRequest,
+};
+pub use ecs::{
+    ecs_cluster_name, ecs_default_security_group_id, ecs_default_subnet_id, EcsClusterInstance,
+    EcsClusterRecord, EcsConfig, EcsContainerConfig, EcsContainerDefinitionRequest,
+    EcsContainerInstance, EcsContainerRecord, EcsHealthCheckConfig, EcsHealthCheckRequest,
+    EcsLaunchMode, EcsLaunchRequest, EcsNetworkMode, EcsPortBinding, EcsPortRecord, EcsRecord,
+    EcsServiceInstance, EcsServiceRecord, EcsTaskDefinitionConfig, EcsTaskDefinitionInstance,
+    EcsTaskDefinitionRecord, EcsTaskDefinitionRequest, EcsTaskInstance, EcsTaskRecord,
+    DEFAULT_ECS_ASSIGN_PUBLIC_IP, DEFAULT_ECS_DESIRED_COUNT, DEFAULT_ECS_HEALTH_INTERVAL_SECONDS,
+    DEFAULT_ECS_HEALTH_RETRIES, DEFAULT_ECS_HEALTH_START_PERIOD_SECONDS,
+    DEFAULT_ECS_HEALTH_TIMEOUT_SECONDS, DEFAULT_ECS_LAUNCH, DEFAULT_ECS_NETWORK_MODE,
+    ECS_CLUSTER_LABEL_KEY, ECS_TASK_ARN_LABEL_KEY, ECS_TASK_FAMILY_LABEL_KEY,
+    MAX_ECS_CLUSTER_NAME_LEN, MAX_ECS_CONTAINER_NAME_LEN, MAX_ECS_DESIRED_COUNT,
+    MAX_ECS_FAMILY_LEN, MAX_ECS_IMAGE_LEN, MINISTACK_ECS_CONTAINER_PREFIX, MINISTACK_ECS_LABEL_KEY,
+    MINISTACK_ECS_LABEL_VALUE, MINISTACK_INSTANCE_LABEL_KEY,
 };
 pub use edition::{build_edition, BuildEdition};
 pub use error::EtherError;

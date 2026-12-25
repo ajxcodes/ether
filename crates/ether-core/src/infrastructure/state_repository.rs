@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EtherError, EventBusRecord,
-    EventRuleRecord, EventTargetRecord, QueueRecord, RdsInstanceRecord, ResourcesRecord, SandboxId,
-    SandboxRecord, SandboxState, SecretRecord, SubscriptionRecord, TopicRecord,
+    CacheEndpoint, CacheEngine, CacheInstanceRecord, DatabaseEngine, EcsClusterRecord,
+    EcsContainerRecord, EcsPortRecord, EcsRecord, EcsServiceRecord, EcsTaskDefinitionRecord,
+    EcsTaskRecord, EtherError, EventBusRecord, EventRuleRecord, EventTargetRecord, QueueRecord,
+    RdsInstanceRecord, ResourcesRecord, SandboxId, SandboxRecord, SandboxState, SecretRecord,
+    SubscriptionRecord, TopicRecord,
 };
 use crate::infrastructure::state_paths::sandbox_state_path;
 use crate::ports::SandboxStateRepository;
@@ -42,6 +44,301 @@ struct SandboxRecordDto {
     memcached: Option<CacheInstanceRecordDto>,
     #[serde(default, skip_serializing_if = "ResourcesRecordDto::is_empty")]
     resources: ResourcesRecordDto,
+    #[serde(default, skip_serializing_if = "EcsRecordDto::is_empty")]
+    ecs: EcsRecordDto,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct EcsRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cluster: Option<EcsClusterRecordDto>,
+    #[serde(default)]
+    task_definitions: Vec<EcsTaskDefinitionRecordDto>,
+    #[serde(default)]
+    services: Vec<EcsServiceRecordDto>,
+    #[serde(default)]
+    tasks: Vec<EcsTaskRecordDto>,
+}
+
+impl EcsRecordDto {
+    fn is_empty(&self) -> bool {
+        self.cluster.is_none()
+            && self.task_definitions.is_empty()
+            && self.services.is_empty()
+            && self.tasks.is_empty()
+    }
+
+    fn from_record(record: &EcsRecord) -> Self {
+        Self {
+            cluster: record
+                .cluster
+                .as_ref()
+                .map(EcsClusterRecordDto::from_record),
+            task_definitions: record
+                .task_definitions
+                .iter()
+                .map(EcsTaskDefinitionRecordDto::from_record)
+                .collect(),
+            services: record
+                .services
+                .iter()
+                .map(EcsServiceRecordDto::from_record)
+                .collect(),
+            tasks: record
+                .tasks
+                .iter()
+                .map(EcsTaskRecordDto::from_record)
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> EcsRecord {
+        EcsRecord {
+            cluster: self.cluster.map(EcsClusterRecordDto::into_record),
+            task_definitions: self
+                .task_definitions
+                .into_iter()
+                .map(EcsTaskDefinitionRecordDto::into_record)
+                .collect(),
+            services: self
+                .services
+                .into_iter()
+                .map(EcsServiceRecordDto::into_record)
+                .collect(),
+            tasks: self
+                .tasks
+                .into_iter()
+                .map(EcsTaskRecordDto::into_record)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsClusterRecordDto {
+    name: String,
+    arn: String,
+    status: String,
+}
+
+impl EcsClusterRecordDto {
+    fn from_record(record: &EcsClusterRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            arn: record.arn.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EcsClusterRecord {
+        EcsClusterRecord {
+            name: self.name,
+            arn: self.arn,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsTaskDefinitionRecordDto {
+    family: String,
+    revision: u32,
+    arn: String,
+    status: String,
+}
+
+impl EcsTaskDefinitionRecordDto {
+    fn from_record(record: &EcsTaskDefinitionRecord) -> Self {
+        Self {
+            family: record.family.clone(),
+            revision: record.revision,
+            arn: record.arn.clone(),
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EcsTaskDefinitionRecord {
+        EcsTaskDefinitionRecord {
+            family: self.family,
+            revision: self.revision,
+            arn: self.arn,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsServiceRecordDto {
+    family: String,
+    name: String,
+    arn: String,
+    task_definition: String,
+    desired_count: u16,
+    running_count: u16,
+    pending_count: u16,
+    status: String,
+}
+
+impl EcsServiceRecordDto {
+    fn from_record(record: &EcsServiceRecord) -> Self {
+        Self {
+            family: record.family.clone(),
+            name: record.name.clone(),
+            arn: record.arn.clone(),
+            task_definition: record.task_definition.clone(),
+            desired_count: record.desired_count,
+            running_count: record.running_count,
+            pending_count: record.pending_count,
+            status: record.status.clone(),
+        }
+    }
+
+    fn into_record(self) -> EcsServiceRecord {
+        EcsServiceRecord {
+            family: self.family,
+            name: self.name,
+            arn: self.arn,
+            task_definition: self.task_definition,
+            desired_count: self.desired_count,
+            running_count: self.running_count,
+            pending_count: self.pending_count,
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsTaskRecordDto {
+    family: String,
+    arn: String,
+    task_definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_arn: Option<String>,
+    last_status: String,
+    desired_status: String,
+    status: String,
+    #[serde(default)]
+    containers: Vec<EcsContainerRecordDto>,
+}
+
+impl EcsTaskRecordDto {
+    fn from_record(record: &EcsTaskRecord) -> Self {
+        Self {
+            family: record.family.clone(),
+            arn: record.arn.clone(),
+            task_definition: record.task_definition.clone(),
+            service_arn: record.service_arn.clone(),
+            last_status: record.last_status.clone(),
+            desired_status: record.desired_status.clone(),
+            status: record.status.clone(),
+            containers: record
+                .containers
+                .iter()
+                .map(EcsContainerRecordDto::from_record)
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> EcsTaskRecord {
+        EcsTaskRecord {
+            family: self.family,
+            arn: self.arn,
+            task_definition: self.task_definition,
+            service_arn: self.service_arn,
+            last_status: self.last_status,
+            desired_status: self.desired_status,
+            status: self.status,
+            containers: self
+                .containers
+                .into_iter()
+                .map(EcsContainerRecordDto::into_record)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsContainerRecordDto {
+    name: String,
+    image: String,
+    #[serde(default)]
+    arn: Option<String>,
+    #[serde(default)]
+    runtime_id: Option<String>,
+    last_status: String,
+    #[serde(default)]
+    health_status: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    private_ip: Option<String>,
+    #[serde(default)]
+    ports: Vec<EcsPortRecordDto>,
+}
+
+impl EcsContainerRecordDto {
+    fn from_record(record: &EcsContainerRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            image: record.image.clone(),
+            arn: record.arn.clone(),
+            runtime_id: record.runtime_id.clone(),
+            last_status: record.last_status.clone(),
+            health_status: record.health_status.clone(),
+            exit_code: record.exit_code,
+            private_ip: record.private_ip.clone(),
+            ports: record
+                .ports
+                .iter()
+                .map(EcsPortRecordDto::from_record)
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> EcsContainerRecord {
+        EcsContainerRecord {
+            name: self.name,
+            image: self.image,
+            arn: self.arn,
+            runtime_id: self.runtime_id,
+            last_status: self.last_status,
+            health_status: self.health_status,
+            exit_code: self.exit_code,
+            private_ip: self.private_ip,
+            ports: self
+                .ports
+                .into_iter()
+                .map(EcsPortRecordDto::into_record)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EcsPortRecordDto {
+    container_port: u16,
+    #[serde(default)]
+    host_port: Option<u16>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+impl EcsPortRecordDto {
+    fn from_record(record: &EcsPortRecord) -> Self {
+        Self {
+            container_port: record.container_port,
+            host_port: record.host_port,
+            url: record.url.clone(),
+        }
+    }
+
+    fn into_record(self) -> EcsPortRecord {
+        EcsPortRecord {
+            container_port: self.container_port,
+            host_port: self.host_port,
+            url: self.url,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -553,6 +850,7 @@ impl SandboxRecordDto {
                 .as_ref()
                 .map(CacheInstanceRecordDto::from_record),
             resources: ResourcesRecordDto::from_record(&record.resources),
+            ecs: EcsRecordDto::from_record(&record.ecs),
         }
     }
 
@@ -587,6 +885,7 @@ impl SandboxRecordDto {
             None => None,
         };
         record.resources = self.resources.into_record();
+        record.ecs = self.ecs.into_record();
         Ok(record)
     }
 }
@@ -1079,5 +1378,123 @@ mod tests {
             .expect("load legacy")
             .expect("legacy record");
         assert!(loaded.resources.is_empty());
+    }
+
+    #[test]
+    fn file_repository_round_trips_ecs_records_and_legacy_shape() {
+        use crate::domain::{
+            EcsClusterRecord, EcsContainerRecord, EcsPortRecord, EcsRecord, EcsServiceRecord,
+            EcsTaskDefinitionRecord, EcsTaskRecord,
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut repository = FileSandboxStateRepository::new(dir.path());
+        let id = SandboxId::new("sbx-1").expect("id");
+        let ecs = EcsRecord {
+            cluster: Some(EcsClusterRecord {
+                name: "cluster".to_string(),
+                arn: "cluster-arn".to_string(),
+                status: "available".to_string(),
+            }),
+            task_definitions: vec![EcsTaskDefinitionRecord {
+                family: "web".to_string(),
+                revision: 2,
+                arn: "td-arn".to_string(),
+                status: "available".to_string(),
+            }],
+            services: vec![EcsServiceRecord {
+                family: "web".to_string(),
+                name: "web".to_string(),
+                arn: "svc-arn".to_string(),
+                task_definition: "td-arn".to_string(),
+                desired_count: 1,
+                running_count: 1,
+                pending_count: 0,
+                status: "available".to_string(),
+            }],
+            tasks: vec![EcsTaskRecord {
+                family: "web".to_string(),
+                arn: "task-arn".to_string(),
+                task_definition: "td-arn".to_string(),
+                service_arn: Some("svc-arn".to_string()),
+                last_status: "RUNNING".to_string(),
+                desired_status: "RUNNING".to_string(),
+                status: "available".to_string(),
+                containers: vec![EcsContainerRecord {
+                    name: "web".to_string(),
+                    image: "redis:7-alpine".to_string(),
+                    arn: Some("container-arn".to_string()),
+                    runtime_id: Some("runtime-1".to_string()),
+                    last_status: "RUNNING".to_string(),
+                    health_status: Some("UNKNOWN".to_string()),
+                    exit_code: None,
+                    private_ip: None,
+                    ports: vec![EcsPortRecord {
+                        container_port: 18080,
+                        host_port: Some(18080),
+                        url: Some("http://127.0.0.1:18080".to_string()),
+                    }],
+                }],
+            }],
+        };
+        let record = SandboxRecord::new(id.clone(), SandboxState::Running).with_ecs(ecs.clone());
+        repository.save(&record).expect("save");
+        let raw = fs::read_to_string(dir.path().join(".ether/sandboxes/sbx-1.json"))
+            .expect("read checkpoint");
+        assert!(raw.contains("\"ecs\":{"), "{raw}");
+        assert!(raw.contains("\"cluster\":{\"name\":\"cluster\",\"arn\":\"cluster-arn\",\"status\":\"available\"}"), "{raw}");
+        assert!(raw.contains("\"task_definitions\":[{\"family\":\"web\",\"revision\":2,\"arn\":\"td-arn\",\"status\":\"available\"}]"), "{raw}");
+        assert!(raw.contains("\"services\":[{\"family\":\"web\",\"name\":\"web\",\"arn\":\"svc-arn\",\"task_definition\":\"td-arn\",\"desired_count\":1,\"running_count\":1,\"pending_count\":0,\"status\":\"available\"}]"), "{raw}");
+        assert!(raw.contains("\"tasks\":[{\"family\":\"web\",\"arn\":\"task-arn\",\"task_definition\":\"td-arn\",\"service_arn\":\"svc-arn\",\"last_status\":\"RUNNING\",\"desired_status\":\"RUNNING\",\"status\":\"available\",\"containers\":[{\"name\":\"web\",\"image\":\"redis:7-alpine\",\"arn\":\"container-arn\",\"runtime_id\":\"runtime-1\",\"last_status\":\"RUNNING\",\"health_status\":\"UNKNOWN\",\"exit_code\":null,\"private_ip\":null,\"ports\":[{\"container_port\":18080,\"host_port\":18080,\"url\":\"http://127.0.0.1:18080\"}]}]}]"), "{raw}");
+        assert_eq!(repository.load(&id).expect("load"), Some(record));
+
+        let mut deleted = ecs.clone();
+        deleted.mark_deleted();
+        let deleted_record =
+            SandboxRecord::new(id.clone(), SandboxState::Stopped).with_ecs(deleted);
+        repository.save(&deleted_record).expect("save deleted");
+        let loaded = repository.load(&id).expect("load").expect("record");
+        assert_eq!(
+            loaded.ecs.cluster.as_ref().map(|c| c.status.as_str()),
+            Some("deleted")
+        );
+        assert_eq!(loaded.ecs.tasks[0].status, "deleted");
+
+        let mut failed = ecs;
+        failed.mark_failed();
+        let failed_record =
+            SandboxRecord::new(SandboxId::new("sbx-2").expect("id"), SandboxState::Failed)
+                .with_ecs(failed);
+        repository.save(&failed_record).expect("save failed");
+        let loaded = repository
+            .load(&SandboxId::new("sbx-2").expect("id"))
+            .expect("load")
+            .expect("record");
+        assert_eq!(
+            loaded.ecs.cluster.as_ref().map(|c| c.status.as_str()),
+            Some("failed")
+        );
+
+        let empty_id = SandboxId::new("sbx-3").expect("id");
+        repository
+            .save(&SandboxRecord::new(empty_id.clone(), SandboxState::Stopped))
+            .expect("save empty");
+        let raw =
+            fs::read_to_string(dir.path().join(".ether/sandboxes/sbx-3.json")).expect("read empty");
+        assert!(!raw.contains("\"ecs\""), "{raw}");
+
+        let legacy_dir = tempfile::tempdir().expect("legacy dir");
+        let legacy_path = legacy_dir.path().join(".ether/sandboxes/sbx-1.json");
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("create dir");
+        fs::write(
+            &legacy_path,
+            "{\"schema_version\":1,\"id\":\"sbx-1\",\"state\":\"RUNNING\",\"container_id\":null,\"container_name\":null,\"network_id\":null,\"network_name\":null,\"endpoint_url\":null,\"port\":null,\"image\":null,\"started_at_unix_secs\":null,\"updated_at_unix_secs\":null,\"seeded_buckets\":[],\"seeded_tables\":[]}",
+        )
+        .expect("write legacy");
+        let legacy_repository = FileSandboxStateRepository::new(legacy_dir.path());
+        let loaded = legacy_repository
+            .load(&id)
+            .expect("load legacy")
+            .expect("legacy record");
+        assert!(loaded.ecs.is_empty());
     }
 }

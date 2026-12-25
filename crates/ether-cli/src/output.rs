@@ -1,8 +1,8 @@
 use ether_core::{
-    ministack_container_name, resource_environment_pairs, sandbox_network_name,
-    DatabaseEnvBindings, EtherCliError, EtherCliResponse, EtherManifest, InitOutcome,
-    MemcachedEnvBindings, PruneReport, RedisEnvBindings, ResourcesRecord, RuntimeHealthReport,
-    SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
+    ecs_environment_pairs, ministack_container_name, resource_environment_pairs,
+    sandbox_network_name, DatabaseEnvBindings, EcsRecord, EtherCliError, EtherCliResponse,
+    EtherManifest, InitOutcome, MemcachedEnvBindings, PruneReport, RedisEnvBindings,
+    ResourcesRecord, RuntimeHealthReport, SandboxEnvBindings, SandboxRecord, SandboxStatusReport,
 };
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -35,6 +35,7 @@ pub struct EnvData {
     pub memcached_host: Option<String>,
     pub memcached_port: Option<String>,
     pub resource_pairs: Vec<(String, String)>,
+    pub ecs_pairs: Vec<(String, String)>,
 }
 
 impl Serialize for EnvData {
@@ -66,8 +67,9 @@ impl Serialize for EnvData {
         .into_iter()
         .filter(|present| *present)
         .count();
-        let mut map =
-            serializer.serialize_map(Some(6 + optional_count + self.resource_pairs.len()))?;
+        let mut map = serializer.serialize_map(Some(
+            6 + optional_count + self.resource_pairs.len() + self.ecs_pairs.len(),
+        ))?;
         map.serialize_entry("AWS_ENDPOINT_URL", &self.aws_endpoint_url)?;
         map.serialize_entry("AWS_DEFAULT_REGION", &self.aws_default_region)?;
         map.serialize_entry("AWS_REGION", &self.aws_region)?;
@@ -102,6 +104,9 @@ impl Serialize for EnvData {
         for (key, value) in &self.resource_pairs {
             map.serialize_entry(key, value)?;
         }
+        for (key, value) in &self.ecs_pairs {
+            map.serialize_entry(key, value)?;
+        }
         map.end()
     }
 }
@@ -113,6 +118,7 @@ impl EnvData {
         redis: Option<&RedisEnvBindings>,
         memcached: Option<&MemcachedEnvBindings>,
         resources: &ResourcesRecord,
+        ecs: &EcsRecord,
     ) -> Self {
         let mut data = Self {
             aws_endpoint_url: bindings.aws_endpoint_url.clone(),
@@ -141,6 +147,7 @@ impl EnvData {
             memcached_host: None,
             memcached_port: None,
             resource_pairs: resource_environment_pairs(resources),
+            ecs_pairs: ecs_environment_pairs(ecs),
         };
         if let Some(database) = database {
             for (key, value) in database.env_pairs() {
@@ -421,6 +428,158 @@ impl ResourcesData {
 }
 
 #[derive(Debug, Serialize)]
+pub struct EcsPortData {
+    pub container_port: u16,
+    pub host_port: Option<u16>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsContainerData {
+    pub name: String,
+    pub image: String,
+    pub arn: Option<String>,
+    pub runtime_id: Option<String>,
+    pub last_status: String,
+    pub health_status: Option<String>,
+    pub exit_code: Option<i32>,
+    pub private_ip: Option<String>,
+    pub ports: Vec<EcsPortData>,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsTaskData {
+    pub family: String,
+    pub arn: String,
+    pub task_definition: String,
+    pub service_arn: Option<String>,
+    pub last_status: String,
+    pub desired_status: String,
+    pub status: String,
+    pub available: bool,
+    pub containers: Vec<EcsContainerData>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsServiceData {
+    pub family: String,
+    pub name: String,
+    pub arn: String,
+    pub task_definition: String,
+    pub desired_count: u16,
+    pub running_count: u16,
+    pub pending_count: u16,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsTaskDefinitionData {
+    pub family: String,
+    pub revision: u32,
+    pub arn: String,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsClusterData {
+    pub name: String,
+    pub arn: String,
+    pub status: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EcsData {
+    pub cluster: Option<EcsClusterData>,
+    pub task_definitions: Vec<EcsTaskDefinitionData>,
+    pub services: Vec<EcsServiceData>,
+    pub tasks: Vec<EcsTaskData>,
+}
+
+impl EcsData {
+    pub fn from_record(record: &EcsRecord) -> Option<Self> {
+        if record.is_empty() {
+            return None;
+        }
+        Some(Self {
+            cluster: record.cluster.as_ref().map(|cluster| EcsClusterData {
+                name: cluster.name.clone(),
+                arn: cluster.arn.clone(),
+                status: cluster.status.clone(),
+                available: cluster.is_available(),
+            }),
+            task_definitions: record
+                .task_definitions
+                .iter()
+                .map(|definition| EcsTaskDefinitionData {
+                    family: definition.family.clone(),
+                    revision: definition.revision,
+                    arn: definition.arn.clone(),
+                    status: definition.status.clone(),
+                    available: definition.is_available(),
+                })
+                .collect(),
+            services: record
+                .services
+                .iter()
+                .map(|service| EcsServiceData {
+                    family: service.family.clone(),
+                    name: service.name.clone(),
+                    arn: service.arn.clone(),
+                    task_definition: service.task_definition.clone(),
+                    desired_count: service.desired_count,
+                    running_count: service.running_count,
+                    pending_count: service.pending_count,
+                    status: service.status.clone(),
+                    available: service.is_available(),
+                })
+                .collect(),
+            tasks: record
+                .tasks
+                .iter()
+                .map(|task| EcsTaskData {
+                    family: task.family.clone(),
+                    arn: task.arn.clone(),
+                    task_definition: task.task_definition.clone(),
+                    service_arn: task.service_arn.clone(),
+                    last_status: task.last_status.clone(),
+                    desired_status: task.desired_status.clone(),
+                    status: task.status.clone(),
+                    available: task.is_available(),
+                    containers: task
+                        .containers
+                        .iter()
+                        .map(|container| EcsContainerData {
+                            name: container.name.clone(),
+                            image: container.image.clone(),
+                            arn: container.arn.clone(),
+                            runtime_id: container.runtime_id.clone(),
+                            last_status: container.last_status.clone(),
+                            health_status: container.health_status.clone(),
+                            exit_code: container.exit_code,
+                            private_ip: container.private_ip.clone(),
+                            ports: container
+                                .ports
+                                .iter()
+                                .map(|port| EcsPortData {
+                                    container_port: port.container_port,
+                                    host_port: port.host_port,
+                                    url: port.url.clone(),
+                                })
+                                .collect(),
+                            available: container.is_available(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct UpData {
     pub status: String,
     pub worktree: Option<String>,
@@ -441,6 +600,8 @@ pub struct UpData {
     pub services: Option<ServicesData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<EcsData>,
 }
 
 impl UpData {
@@ -643,6 +804,7 @@ impl UpData {
                 redis_bindings.as_ref(),
                 memcached_bindings.as_ref(),
                 &record.resources,
+                &record.ecs,
             ),
             image: image.clone(),
             nested: NestedData {
@@ -666,6 +828,7 @@ impl UpData {
             warnings: record.warnings.clone(),
             services,
             resources: ResourcesData::from_record(&record.resources),
+            ecs: EcsData::from_record(&record.ecs),
         }
     }
 }
@@ -698,6 +861,8 @@ pub struct StatusData {
     pub memcached: Option<MemcachedStatusData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<EcsData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -814,6 +979,7 @@ impl StatusData {
                     available: memcached.available,
                 }),
             resources: ResourcesData::from_record(&report.resources),
+            ecs: EcsData::from_record(&report.ecs),
         }
     }
 }
@@ -834,6 +1000,8 @@ pub struct DownData {
     pub memcached_instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<EcsData>,
 }
 
 impl DownData {
@@ -864,6 +1032,7 @@ impl DownData {
                 .as_ref()
                 .map(|memcached| memcached.instance_identifier.clone()),
             resources: ResourcesData::from_record(&record.resources),
+            ecs: EcsData::from_record(&record.ecs),
         }
     }
 }
@@ -892,6 +1061,14 @@ pub struct PruneData {
     pub removed_event_rules: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_event_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_ecs_clusters: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_ecs_services: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_ecs_tasks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_ecs_task_definitions: Vec<String>,
 }
 
 impl PruneData {
@@ -918,6 +1095,10 @@ impl PruneData {
             removed_event_buses: report.removed_event_buses.clone(),
             removed_event_rules: report.removed_event_rules.clone(),
             removed_event_targets: report.removed_event_targets.clone(),
+            removed_ecs_clusters: report.removed_ecs_clusters.clone(),
+            removed_ecs_services: report.removed_ecs_services.clone(),
+            removed_ecs_tasks: report.removed_ecs_tasks.clone(),
+            removed_ecs_task_definitions: report.removed_ecs_task_definitions.clone(),
         }
     }
 }
@@ -998,7 +1179,32 @@ pub fn render_up_human(data: &UpData) -> String {
             memcached.status
         ));
     }
+    append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
+}
+
+fn append_ecs_human(rendered: &mut String, ecs: Option<&EcsData>) {
+    let Some(ecs) = ecs else {
+        return;
+    };
+    if let Some(cluster) = &ecs.cluster {
+        rendered.push_str(&format!(
+            "ecs_cluster: {} ({})\n",
+            cluster.name, cluster.status
+        ));
+    }
+    for service in &ecs.services {
+        rendered.push_str(&format!(
+            "ecs_service: {} {} ({})\n",
+            service.family, service.name, service.status
+        ));
+    }
+    for task in &ecs.tasks {
+        rendered.push_str(&format!(
+            "ecs_task: {} {} {} ({})\n",
+            task.family, task.arn, task.last_status, task.status
+        ));
+    }
 }
 
 pub fn render_status_json(data: &StatusData) -> String {
@@ -1045,6 +1251,7 @@ pub fn render_status_human(data: &StatusData) -> String {
             memcached.status
         ));
     }
+    append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
 }
 
@@ -1066,6 +1273,7 @@ pub fn render_down_human(data: &DownData) -> String {
     if let Some(memcached_instance) = &data.memcached_instance {
         rendered.push_str(&format!("memcached_instance: {memcached_instance}\n"));
     }
+    append_ecs_human(&mut rendered, data.ecs.as_ref());
     rendered
 }
 
@@ -1095,6 +1303,18 @@ pub fn render_prune_human(data: &PruneData) -> String {
         rendered.push_str(&format!(
             "removed_cache_instances: {}\n",
             data.removed_cache_instances.join(", ")
+        ));
+    }
+    if !data.removed_ecs_clusters.is_empty() {
+        rendered.push_str(&format!(
+            "removed_ecs_clusters: {}\n",
+            data.removed_ecs_clusters.join(", ")
+        ));
+    }
+    if !data.removed_ecs_services.is_empty() {
+        rendered.push_str(&format!(
+            "removed_ecs_services: {}\n",
+            data.removed_ecs_services.join(", ")
         ));
     }
     rendered

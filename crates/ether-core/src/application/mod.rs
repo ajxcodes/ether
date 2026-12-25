@@ -1,5 +1,6 @@
 mod doctor;
 mod down;
+mod ecs;
 mod init;
 mod lifecycle;
 mod prune;
